@@ -1,0 +1,26 @@
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+secrets/
+
+# Python environment and generated files
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local databases, uploads and backups
+*.sqlite3
+media/
+private_media/
+backups/
+*.dump
+*.backup
+*.log
+
+# Generated static files
+staticfiles/
