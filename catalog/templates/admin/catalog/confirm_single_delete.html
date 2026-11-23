@@ -1,0 +1,20 @@
+{% extends "admin/base_site.html" %}
+{% load admin_urls %}
+
+{% block content %}
+<section class="shop-delete-panel" aria-label="حذف دائم">
+  {% if reason %}
+    <p class="errornote">{{ reason }}</p>
+  {% else %}
+    <p>آیا از حذف دائم {{ opts.verbose_name }} «{{ object }}» مطمئن هستید؟ پس از حذف، بازیابی آن ممکن نیست.</p>
+    <form method="post" id="shop-confirm-delete">
+      {% csrf_token %}
+      <input type="hidden" name="post" value="yes">
+      {% if is_popup %}<input type="hidden" name="{{ is_popup_var }}" value="1">{% endif %}
+      {% if to_field %}<input type="hidden" name="{{ to_field_var }}" value="{{ to_field }}">{% endif %}
+      <input type="submit" class="shop-danger" value="تأیید حذف دائم">
+    </form>
+  {% endif %}
+  <a class="shop-return" href="{% url opts|admin_urlname:'changelist' %}">بازگشت به فهرست {{ opts.verbose_name_plural }}</a>
+</section>
+{% endblock %}

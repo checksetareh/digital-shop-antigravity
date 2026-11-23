@@ -1,0 +1,24 @@
+{% extends "admin/base_site.html" %}
+{% load static %}
+
+{% block dark-mode-vars %}{% endblock %}
+{% block responsive %}
+  {{ block.super }}
+  <link rel="icon" type="image/png" href="{% static 'catalog/shop-mark.png' %}">
+  <link rel="preload" href="{% static 'catalog/fonts/Vazirmatn.woff2' %}" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="{% static 'catalog/css/admin.css' %}">
+{% endblock %}
+
+{% block branding %}
+  <a class="shop-brand" href="{% url 'admin:index' %}">
+    <span class="shop-mark" aria-hidden="true"></span>{{ site_title }}
+  </a>
+{% endblock %}
+
+{% block welcome-msg %}<strong><bdi>{% firstof user.get_short_name user.get_username %}</bdi></strong>{% endblock %}
+{% block userlinks %}
+  {% if user.has_usable_password %}<a href="{% url 'admin:password_change' %}">تغییر گذرواژه</a>{% endif %}
+  <form id="logout-form" method="post" action="{% url 'admin:logout' %}">
+    {% csrf_token %}<button type="submit">خروج از پنل</button>
+  </form>
+{% endblock %}

@@ -1,0 +1,17 @@
+{% if cl.search_fields %}
+<div id="toolbar">
+  <form id="changelist-search" method="get" role="search">
+    <div>
+      <label class="visually-hidden" for="searchbar">جست‌وجو در {{ cl.opts.verbose_name_plural }}</label>
+      <input id="searchbar" type="search" name="{{ search_var }}" value="{{ cl.query }}" placeholder="جست‌وجو در {{ cl.opts.verbose_name_plural }}">
+      <input type="submit" value="جست‌وجو">
+      {% for key, values in cl.filter_params.items %}
+        {% if key != search_var %}{% for value in values %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}{% endif %}
+      {% endfor %}
+      {% if show_result_count or cl.query %}
+        <span class="shop-search-count">{{ cl.result_count }} نتیجه{% if cl.query %} · <a href="{% querystring q=None p=None %}">پاک‌کردن جست‌وجو</a>{% endif %}</span>
+      {% endif %}
+    </div>
+  </form>
+</div>
+{% endif %}

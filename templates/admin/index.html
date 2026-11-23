@@ -1,0 +1,40 @@
+{% extends "admin/index.html" %}
+
+{% block coltype %}shop-overview{% endblock %}
+{% block content_title %}<header class="shop-overview-title"><h1>{{ title }}</h1></header>{% endblock %}
+{% block content %}
+  <div id="content-main">
+    {% for app in app_list %}
+      {% if app.app_label == "catalog" %}
+        <section aria-labelledby="catalog-heading" class="shop-catalog">
+          <h2 id="catalog-heading">کاتالوگ فروشگاه</h2>
+          <div class="shop-cards">
+            {% for model in app.models %}
+              <article class="shop-card shop-card--{{ model.object_name|lower }}">
+                <span class="shop-card-symbol" aria-hidden="true"></span>
+                <h3>{% if model.admin_url %}<a href="{{ model.admin_url }}">{{ model.name }}</a>{% else %}{{ model.name }}{% endif %}</h3>
+                <div class="shop-card-tools">
+                  {% if model.admin_url %}<a href="{{ model.admin_url }}" aria-label="مشاهدهٔ فهرست {{ model.name }}">مشاهدهٔ فهرست <span aria-hidden="true">←</span></a>{% endif %}
+                  {% if model.add_url %}<a class="shop-add" href="{{ model.add_url }}" aria-label="افزودن به {{ model.name }}"><span aria-hidden="true">＋</span> افزودن</a>{% endif %}
+                </div>
+              </article>
+            {% endfor %}
+          </div>
+        </section>
+      {% endif %}
+    {% endfor %}
+    {% for app in app_list %}
+      {% if app.app_label != "catalog" %}
+        <section class="shop-other-app" aria-labelledby="heading-{{ app.app_label }}">
+          <h2 id="heading-{{ app.app_label }}">{{ app.name }}</h2>
+          <ul>{% for model in app.models %}
+            <li>
+              {% if model.admin_url %}<a href="{{ model.admin_url }}">{{ model.name }}</a>{% else %}{{ model.name }}{% endif %}
+              {% if model.add_url %}<a class="shop-add" href="{{ model.add_url }}" aria-label="افزودن {{ model.name }}">＋ افزودن</a>{% endif %}
+            </li>
+          {% endfor %}</ul>
+        </section>
+      {% endif %}
+    {% empty %}<p>برای حساب شما دسترسی به بخش‌های مدیریت تعریف نشده است.</p>{% endfor %}
+  </div>
+{% endblock %}

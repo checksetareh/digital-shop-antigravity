@@ -5,10 +5,16 @@ from django.test import TestCase
 from django.utils import timezone
 
 from catalog.models import Category, Product, ProductPlan
-from catalog.selectors import get_sellable_plans, get_sellable_products
+from catalog.selectors import (
+    get_sellable_categories,
+    get_sellable_plans,
+    get_sellable_products,
+)
 from catalog.services import (
+    archive_categories,
     archive_plans,
     archive_products,
+    restore_categories,
     restore_plans,
     restore_products,
 )
@@ -31,6 +37,105 @@ class CatalogServiceTests(TestCase):
             duration_days=15,
             is_active=False,
         )
+
+    def test_archive_and_restore_category_preserve_children_and_sale_visibility(self):
+        archived_product = Product.objects.create(
+            category=self.category,
+            name="محصول بایگانی‌شده",
+            slug="archived-product",
+            is_active=False,
+        )
+        for active in (True, False):
+            ProductPlan.objects.create(
+                product=archived_product,
+                name="پلن محصول بایگانی‌شده",
+                price=75000,
+                duration_days=20,
+                is_active=active,
+            )
+        children = Product.objects.filter(category=self.category).order_by("pk")
+        plans = ProductPlan.objects.filter(
+            product__category=self.category
+        ).order_by("pk")
+        product_values = list(children.values_list("pk", "is_active", "updated_at"))
+        plan_values = list(plans.values_list(
+            "pk", "product_id", "is_active", "price", "duration_days", "updated_at"
+        ))
+        selected = Category.objects.filter(pk=self.category.pk)
+
+        self.assertEqual(archive_categories(selected), 1)
+        self.category.refresh_from_db()
+        self.assertFalse(self.category.is_active)
+        self.assertFalse(get_sellable_categories().exists())
+        self.assertFalse(get_sellable_products().exists())
+        self.assertFalse(get_sellable_plans().exists())
+        self.assertEqual(
+            list(children.values_list("pk", "is_active", "updated_at")),
+            product_values,
+        )
+        self.assertEqual(list(plans.values_list(
+            "pk", "product_id", "is_active", "price", "duration_days", "updated_at"
+        )), plan_values)
+
+        self.assertEqual(restore_categories(selected), 1)
+        self.category.refresh_from_db()
+        self.assertTrue(self.category.is_active)
+        self.assertQuerySetEqual(get_sellable_categories(), [self.category])
+        self.assertQuerySetEqual(get_sellable_products(), [self.product])
+        self.assertQuerySetEqual(get_sellable_plans(), [self.plan])
+        self.assertEqual(
+            get_sellable_products().get(pk=self.product.pk).sellable_plans,
+            [self.plan],
+        )
+        self.assertEqual(
+            list(children.values_list("pk", "is_active", "updated_at")),
+            product_values,
+        )
+        self.assertEqual(list(plans.values_list(
+            "pk", "product_id", "is_active", "price", "duration_days", "updated_at"
+        )), plan_values)
+
+    def test_category_mutations_are_idempotent(self):
+        selected = Category.objects.filter(pk=self.category.pk)
+        self.assertEqual(archive_categories(selected), 1)
+        self.assertEqual(archive_categories(selected), 0)
+        self.assertEqual(restore_categories(selected), 1)
+        self.assertEqual(restore_categories(selected), 0)
+
+    def test_category_mutations_leave_unselected_categories_unchanged(self):
+        active = Category.objects.create(name="فعال دیگر", slug="other-active")
+        archived = Category.objects.create(
+            name="بایگانی دیگر", slug="other-archived", is_active=False
+        )
+        selected = Category.objects.filter(pk=self.category.pk)
+        unselected = Category.objects.filter(pk__in=[active.pk, archived.pk]).order_by("pk")
+        original_values = list(unselected.values_list("pk", "is_active", "updated_at"))
+        for action in (archive_categories, restore_categories):
+            self.assertEqual(action(selected), 1)
+            self.assertEqual(
+                list(unselected.values_list("pk", "is_active", "updated_at")),
+                original_values,
+            )
+
+    def test_category_archive_and_restore_update_timestamp(self):
+        selected = Category.objects.filter(pk=self.category.pk)
+        old_time = timezone.now() - timedelta(days=1)
+        for action in (archive_categories, restore_categories):
+            selected.update(updated_at=old_time)
+            self.assertEqual(action(selected), 1)
+            self.category.refresh_from_db()
+            self.assertGreater(self.category.updated_at, old_time)
+
+    def test_restore_category_without_sellable_children_does_not_list_it(self):
+        archive_products(Product.objects.filter(pk=self.product.pk))
+        selected = Category.objects.filter(pk=self.category.pk)
+        archive_categories(selected)
+        self.assertEqual(restore_categories(selected), 1)
+        self.category.refresh_from_db()
+        self.assertTrue(self.category.is_active)
+        self.assertFalse(get_sellable_categories().exists())
+        self.assertFalse(get_sellable_products().exists())
+        self.assertFalse(get_sellable_plans().exists())
 
     def test_archive_and_restore_product_preserve_plan_states_and_values(self):
         selected = Product.objects.filter(pk=self.product.pk)
