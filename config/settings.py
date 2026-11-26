@@ -83,5 +83,6 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Importing Django must never initialize a bot or require a Telegram token.
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_PROXY_URL = os.environ.get("TELEGRAM_PROXY_URL", "").strip()
 # Phase one has no checkout or payment integration; env cannot enable it.
 PAYMENTS_ENABLED = False
