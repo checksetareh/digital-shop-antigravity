@@ -5,6 +5,9 @@ from django.db import models
 from django.utils import timezone
 
 
+TOMAN_UNIT = "تومان"
+
+
 class CatalogQuerySet(models.QuerySet):
     def active(self):
         return self.filter(is_active=True)
@@ -93,6 +96,8 @@ class Product(CatalogRecord):
 
 
 class ProductPlan(CatalogRecord):
+    PRICE_UNIT = TOMAN_UNIT
+
     product = models.ForeignKey(
         Product,
         verbose_name="محصول",
@@ -101,7 +106,7 @@ class ProductPlan(CatalogRecord):
     )
     name = models.CharField("نام پلن", max_length=150)
     price = models.DecimalField(
-        "قیمت (تومان)",
+        f"قیمت ({PRICE_UNIT})",
         max_digits=12,
         decimal_places=0,
         validators=[MinValueValidator(Decimal("0"))],

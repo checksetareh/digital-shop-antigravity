@@ -27,7 +27,7 @@ class UnitSuffixMixin:
 
 
 class PriceInput(UnitSuffixMixin, forms.NumberInput):
-    unit = "تومان"
+    unit = ProductPlan.PRICE_UNIT
 
 
 class DurationInput(UnitSuffixMixin, AdminIntegerFieldWidget):

@@ -82,6 +82,14 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Importing Django must never initialize a bot or require a Telegram token.
+BOT_STORE_NAME = (
+    os.environ.get("BOT_STORE_NAME", "").strip()
+    or os.environ.get("STORE_NAME", "").strip()
+    or "فروشگاه دیجیتال"
+)
+BOT_WEBSITE_URL = os.environ.get("BOT_WEBSITE_URL", "").strip()
+BOT_SUPPORT_URL = os.environ.get("BOT_SUPPORT_URL", "").strip()
+STORE_CREDIT_ENABLED = env_bool("STORE_CREDIT_ENABLED", default=False)
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_PROXY_URL = os.environ.get("TELEGRAM_PROXY_URL", "").strip()
 # Phase one has no checkout or payment integration; env cannot enable it.

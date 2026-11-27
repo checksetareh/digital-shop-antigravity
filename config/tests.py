@@ -60,6 +60,9 @@ class EnvironmentTests(SimpleTestCase):
         self.assertFalse(configured["DEBUG"])
         self.assertFalse(configured["PAYMENTS_ENABLED"])
         self.assertEqual(configured["TELEGRAM_BOT_TOKEN"], "")
+        self.assertEqual(configured["BOT_STORE_NAME"], "فروشگاه دیجیتال")
+        self.assertEqual(configured["BOT_WEBSITE_URL"], "")
+        self.assertEqual(configured["BOT_SUPPORT_URL"], "")
 
     def test_django_starts_without_telegram_token(self):
         # Use the current .venv interpreter and synthetic settings only. Never
@@ -73,6 +76,10 @@ class EnvironmentTests(SimpleTestCase):
             "DB_USER": "example_user",
             "TELEGRAM_BOT_TOKEN": "",
             "PAYMENTS_ENABLED": "True",
+            "STORE_NAME": "نام قبلی",
+            "BOT_STORE_NAME": "فروشگاه آزمایشی",
+            "BOT_WEBSITE_URL": " https://shop.example.com/store ",
+            "BOT_SUPPORT_URL": " https://t.me/ExampleHelp ",
         })
         result = subprocess.run(
             [sys.executable, "-c", (
@@ -81,6 +88,9 @@ class EnvironmentTests(SimpleTestCase):
                 "from django.core.checks import run_checks; "
                 "assert not settings.TELEGRAM_BOT_TOKEN; "
                 "assert settings.PAYMENTS_ENABLED is False; "
+                "assert settings.BOT_STORE_NAME == 'فروشگاه آزمایشی'; "
+                "assert settings.BOT_WEBSITE_URL == 'https://shop.example.com/store'; "
+                "assert settings.BOT_SUPPORT_URL == 'https://t.me/ExampleHelp'; "
                 "assert 'aiogram' not in sys.modules; "
                 "assert not run_checks()"
             )],

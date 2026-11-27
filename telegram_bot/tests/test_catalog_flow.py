@@ -10,15 +10,17 @@ from aiogram import Bot
 from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetMe, SendMessage
-from aiogram.types import CallbackQuery, Chat, Message, MessageEntity, Update, User
+from aiogram.types import CallbackQuery, Chat, InlineKeyboardButton, Message, MessageEntity, Update, User
 from asgiref.sync import sync_to_async
 from django.apps import apps
 from django.contrib.auth import get_user_model
 from django.db import connection
-from django.test import TransactionTestCase
+from django.test import TransactionTestCase, override_settings
 from django.urls import reverse
 
 from catalog.models import Category, Product, ProductPlan
+from orders.models import CreditEntry, Customer, Order, OrderSettlement
+from orders.services import record_credit
 from telegram_bot import handlers
 
 
@@ -101,26 +103,29 @@ class CatalogBotFlowTests(TransactionTestCase):
         self.runner.run(self.dispatcher.feed_update(self.bot, update))
         return self.session.methods[offset:]
 
-    def start(self):
-        methods = self.feed(message=Message(
+    def start_message(self, chat):
+        return Message(
             message_id=self.update_id + 1,
             date=datetime.now(timezone.utc),
-            chat=Chat(id=self.chat_id, type="private"),
+            chat=chat,
             from_user=self.telegram_user,
             text="/start",
             entities=[MessageEntity(type="bot_command", offset=0, length=6)],
-        ))
+        )
+
+    def start(self):
+        methods = self.feed(message=self.start_message(Chat(id=self.chat_id, type="private")))
         sends = [method for method in methods if isinstance(method, SendMessage)]
         self.assertEqual(len(sends), 1)
         self.assertEqual(sends[0].chat_id, self.chat_id)
         self.assertIsNotNone(sends[0].reply_markup)
         return sends[0]
 
-    def make_callback(self, data, callback_id, *, source=None, with_message=True):
+    def make_callback(self, data, callback_id, *, source=None, with_message=True, chat=None):
         message = Message(
             message_id=100,
             date=datetime.now(timezone.utc),
-            chat=Chat(id=self.chat_id, type="private"),
+            chat=chat or Chat(id=self.chat_id, type="private"),
             from_user=User(id=self.bot.id, is_bot=True, first_name="ربات آزمایشی"),
             text=source.text if source else "منوی قبلی",
             reply_markup=source.reply_markup if source else None,
@@ -167,6 +172,7 @@ class CatalogBotFlowTests(TransactionTestCase):
         return self.callback(self.find_button(menu, label).callback_data, source=menu)
 
     def assert_summary(self, menu, plan_name, price, duration):
+        self.assertEqual(menu.text.splitlines()[0], "🧾 خلاصهٔ انتخاب")
         self.assertIn(plan_name, menu.text)
         self.assertIn(f"{price} تومان", menu.text)
         self.assertIn(f"{duration} روز", menu.text)
@@ -183,6 +189,21 @@ class CatalogBotFlowTests(TransactionTestCase):
         )
         self.assertEqual(response.status_code, 302)
         instance.refresh_from_db()
+
+    def admin_edit_plan(self, *, name, price, duration_days):
+        response = self.client.post(
+            reverse("admin:catalog_productplan_change", args=[self.plan.pk]),
+            {
+                "product": self.plan.product_id, "name": name, "price": price,
+                "duration_days": duration_days, "sort_order": self.plan.sort_order,
+                "is_active": "on", "_save": "ذخیره",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        self.plan.refresh_from_db()
+        self.assertEqual(
+            (self.plan.name, self.plan.price, self.plan.duration_days), (name, Decimal(price), duration_days)
+        )
 
     def assert_unavailable(self, data, source=None):
         menu = self.callback(data, source=source)
@@ -205,6 +226,307 @@ class CatalogBotFlowTests(TransactionTestCase):
         self.assertIn(self.product.name, summary.text)
         self.assert_summary(summary, self.plan.name, "۱۰۰٬۰۰۰", "۳۰")
         self.assertEqual(self.tap(summary, "بازگشت").reply_markup, home.reply_markup)
+
+    @override_settings(BOT_STORE_NAME="فروشگاه <تست> & 🛍")
+    def test_configured_store_title_is_bold_on_start_and_after_editing_back_home(self):
+        title = "🛍️ فروشگاه <تست> & 🛍"
+        expected = (
+            title + "\nاشتراک‌های هوش مصنوعی و محصولات دیجیتال\n\n"
+            "برای دیدن قیمت و مدت، محصول دلخواهت را انتخاب کن."
+        )
+        home = self.start()
+        summary = self.tap(home, self.product.name)
+        fields = [self.product.name, self.plan.name, "۳۰ روز", "۱۰۰٬۰۰۰ تومان"]
+        lines = summary.text.splitlines()
+        positions = [next(i for i, line in enumerate(lines) if field in line) for field in fields]
+        self.assertEqual(len(set(positions)), 4)
+        self.find_button(summary, "↩️ بازگشت")
+        for message in (home, self.tap(summary, "🏠 خانه")):
+            self.assertEqual(message.text, expected)
+            self.assertIsNone(message.parse_mode)
+            bold = [
+                entity.extract_from(message.text)
+                for entity in message.entities or []
+                if entity.type == "bold"
+            ]
+            self.assertIn(title, bold)
+
+    @override_settings(BOT_WEBSITE_URL="https://shop.example.com", BOT_SUPPORT_URL="https://t.me/ExampleHelp")
+    def test_home_previews_first_three_sellable_products_and_opens_all_in_place(self):
+        products = [self.product]
+        footer = [["👤 حساب من"], ["🌐 سایت فروشگاه", "💬 پشتیبانی"]]
+        for order in range(1, 4):
+            item = Product.objects.create(
+                category=self.category, name=f"گزینه {order}", slug=f"item-{order}",
+                sort_order=order,
+            )
+            ProductPlan.objects.create(product=item, name="کوتاه", duration_days=3, price=25000)
+            products.append(item)
+            home = self.start()
+            labels = [[button.text for button in row] for row in home.reply_markup.inline_keyboard]
+            expected = [[product.name] for product in products[:3]] + footer
+            if len(products) > 3:
+                expected.insert(0, ["🛍️ همهٔ محصولات"])
+            self.assertEqual(labels, expected)
+
+        all_button = self.find_button(home, "🛍️ همهٔ محصولات")
+        if "style" in InlineKeyboardButton.model_fields:
+            self.assertEqual(all_button.style, "primary")
+        listing = self.tap(home, "🛍️ همهٔ محصولات")
+        detail = self.tap(listing, products[-1].name)
+        self.assert_summary(detail, "کوتاه", "۲۵٬۰۰۰", "۳")
+        self.assertEqual(self.tap(detail, "↩️ بازگشت").reply_markup, listing.reply_markup)
+        self.assertEqual(self.tap(detail, "🏠 خانه").reply_markup, home.reply_markup)
+
+    def test_home_contact_links_have_exact_urls_and_are_independently_optional(self):
+        website = "https://shop.example.com:8443/store/?source=telegram#plans"
+        support = "https://t.me/Example_Help"
+        site_button = ("🌐 سایت فروشگاه", website)
+        help_button = ("💬 پشتیبانی", support)
+        cases = (
+            (website, support, [site_button, help_button]),
+            (website, "", [site_button]),
+            ("", support, [help_button]),
+            ("", "", []),
+            ("http://shop.example.com", "https://t.me/+invite", []),
+            ("https://shop.example.com:99999", support, [help_button]),
+            ("://", support, [help_button]),
+            (website, "https://t.me.example.com/Example_Help", [site_button]),
+            (website, "https://t.me/Example_Help/42", [site_button]),
+            (website, "https://t.me/Example_Help?profile", [site_button]),
+            (website, "https://t.me/share", [site_button]),
+        )
+        for site, chat, expected in cases:
+            with self.subTest(site=site, chat=chat), override_settings(BOT_WEBSITE_URL=site, BOT_SUPPORT_URL=chat):
+                rows = self.start().reply_markup.inline_keyboard
+                self.assertTrue(all(rows))
+                contacts = [button for row in rows for button in row if button.url]
+                self.assertEqual([(b.text, b.url) for b in contacts], expected)
+                self.assertTrue(all(b.callback_data is None for b in contacts))
+                if expected:
+                    self.assertEqual(rows[-1], contacts)
+                account_row = rows[-2] if expected else rows[-1]
+                self.assertEqual([button.text for button in account_row], ["👤 حساب من"])
+                labels = [b.text for row in rows for b in row if b.url is None]
+                self.assertNotIn(site_button[0], labels)
+                self.assertNotIn(help_button[0], labels)
+
+    @override_settings(BOT_WEBSITE_URL="https://shop.example.com", BOT_SUPPORT_URL="")
+    def test_old_contact_callbacks_refresh_the_existing_message(self):
+        home = self.start()
+        for data in ("catalog:support", "catalog:website"):
+            self.assertEqual(self.callback(data).reply_markup, home.reply_markup)
+
+    @override_settings(STORE_CREDIT_ENABLED=True)
+    def test_private_start_and_account_update_one_profile_and_display_its_credit(self):
+        self.chat_id = 8_000_000_321
+        self.telegram_user = User(id=self.chat_id, first_name="مینا", is_bot=False)
+        home = self.start()
+        customer = Customer.objects.get(telegram_id=self.chat_id)
+        self.assertFalse(customer.username)
+        joined_at = customer.joined_at
+
+        self.telegram_user = self.telegram_user.model_copy(update={"username": "ExampleCustomer"})
+        self.start()
+        customer.refresh_from_db()
+        self.assertEqual(customer.username, "ExampleCustomer")
+        self.assertIn("اعتبار فروشگاه · ۰ تومان", self.tap(home, "👤 حساب من").text.splitlines())
+        record_credit(customer=customer, amount=500000, unit="تومان", reference="confirmed-credit")
+        record_credit(customer=customer, amount=-150000, unit="تومان", reference="confirmed-debit")
+        credit_history = list(customer.credit_entries.values())
+
+        self.telegram_user = self.telegram_user.model_copy(update={
+            "username": "RenamedCustomer", "last_name": "<نمونه>",
+        })
+        account = self.tap(home, "👤 حساب من")
+        lines = account.text.splitlines()
+        self.assertEqual(lines[0], "👤 حساب من")
+        self.assertIn("نام · مینا <نمونه>", lines)
+        self.assertRegex(next(line for line in lines if line.startswith("عضو از")), r"[۰-۹]")
+        self.assertIn("اعتبار فروشگاه · ۳۵۰٬۰۰۰ تومان", lines)
+        self.assertIsNone(account.parse_mode)
+        self.assertEqual([button.text for button in self.buttons(account)], ["🧾 خریدهای من", "🏠 خانه"])
+        self.assertEqual(self.tap(account, "🏠 خانه").reply_markup, home.reply_markup)
+
+        self.assertEqual(Customer.objects.count(), 1)
+        customer.refresh_from_db()
+        self.assertEqual(customer.joined_at, joined_at)
+        self.assertEqual(customer.display_name, self.telegram_user.full_name)
+        self.assertEqual(customer.username, "RenamedCustomer")
+        self.assertEqual(list(customer.credit_entries.values()), credit_history)
+
+    @override_settings(STORE_CREDIT_ENABLED=False)
+    def test_account_with_inactive_credit_shows_notice_and_still_opens_from_an_old_button(self):
+        account = self.callback("catalog:account")
+        self.assertIn("اعتبار فروشگاه هنوز فعال نشده است", account.text.splitlines())
+        self.assertNotIn("تومان", account.text)
+        self.assertEqual(Customer.objects.get().telegram_id, self.telegram_user.id)
+        self.find_button(account, "🏠 خانه")
+
+    @override_settings(STORE_CREDIT_ENABLED=True)
+    def test_different_private_sender_sees_only_their_own_account(self):
+        home = self.start()
+        owner = Customer.objects.get(telegram_id=self.chat_id)
+        record_credit(customer=owner, amount=78000, unit="تومان", reference="first-customer")
+        other_id = self.chat_id + 1
+        self.telegram_user = User(id=other_id, is_bot=False, first_name="مشتری دوم")
+        self.chat_id = other_id
+        account = self.tap(home, "👤 حساب من")
+        self.assertIn("نام · مشتری دوم", account.text.splitlines())
+        self.assertIn("اعتبار فروشگاه · ۰ تومان", account.text.splitlines())
+        self.assertNotIn(owner.display_name, account.text)
+        self.assertEqual(Customer.objects.count(), 2)
+
+        query = self.make_callback(f"catalog:account:{owner.telegram_id}", "forged")
+        for method in self.feed(callback_query=query):
+            text = getattr(method, "text", "") or ""
+            self.assertNotIn(owner.display_name, text)
+            self.assertNotIn("۷۸٬۰۰۰", text)
+
+    def test_account_is_private_and_rejects_callbacks_in_another_users_chat(self):
+        for chat in (Chat(id=-12345, type="supergroup"), Chat(id=self.chat_id + 1, type="private")):
+            with self.subTest(chat_type=chat.type):
+                self.feed(message=self.start_message(chat))
+                query = self.make_callback("catalog:account", f"denied-{chat.type}", chat=chat)
+                methods = self.feed(callback_query=query)
+                self.assertEqual([type(method) for method in methods], [AnswerCallbackQuery])
+                self.assertEqual(methods[0].callback_query_id, query.id)
+                self.assertIn("خصوصی", methods[0].text)
+                self.assertFalse(Customer.objects.exists())
+
+    def saved_order(self, customer, number, **overrides):
+        fields = dict(
+            customer=customer, number=number, status=Order.Status.CONFIRMED,
+            product_name=self.product.name, plan_name=self.plan.name,
+            duration_days=self.plan.duration_days, amount=self.plan.price, unit=self.plan.PRICE_UNIT,
+        )
+        return Order.objects.create(**(fields | overrides))
+
+    def test_purchase_snapshot_survives_catalog_price_name_and_archive_changes(self):
+        self.plan.price = Decimal("350000")
+        self.plan.save(update_fields=["price"])
+        home = self.start()
+        summary = self.tap(home, self.product.name)
+        self.assertIn("۳۵۰٬۰۰۰ تومان", summary.text)
+        account = self.tap(self.tap(summary, "🏠 خانه"), "👤 حساب من")
+        empty = self.tap(account, "🧾 خریدهای من")
+        self.assertIn("هنوز خرید تأییدشده‌ای ثبت نشده است", empty.text.splitlines())
+        self.assertFalse(Order.objects.exists())
+        self.assertFalse(OrderSettlement.objects.exists())
+        self.assertEqual(self.tap(empty, "بازگشت به حساب").text, account.text)
+
+        owner = Customer.objects.get(telegram_id=self.chat_id)
+        order = self.saved_order(owner, "SHOP-ALPHA", placed_at=datetime(2022, 11, 10, tzinfo=timezone.utc))
+        self.admin_edit_plan(name="پلن تازه", price=420000, duration_days=90)
+        self.product.name = "محصول تازه"
+        self.product.save(update_fields=["name"])
+        listing = self.tap(account, "🧾 خریدهای من")
+        before_archive = self.tap(listing, order.product_name)
+        self.assertIn("مبلغ سفارش · ۳۵۰٬۰۰۰ تومان", before_archive.text)
+        self.assertNotIn("۴۲۰٬۰۰۰", before_archive.text)
+        self.admin_action(self.product, "archive_selected")
+        detail = self.tap(listing, order.product_name)
+        listing = self.tap(account, "🧾 خریدهای من")
+        for menu in (listing, detail):
+            self.assertIn(order.product_name, menu.text)
+            self.assertIn("۲۰۲۲", menu.text)
+            self.assertIn("۳۵۰٬۰۰۰ تومان", menu.text)
+            self.assertNotIn("۴۲۰٬۰۰۰", menu.text)
+            self.assertNotIn("محصول تازه", menu.text)
+            self.assertNotIn("مبلغ پرداخت‌شده", menu.text)
+            self.assertEqual(self.tap(menu, "بازگشت به حساب").text, account.text)
+        self.assertIn(order.number, detail.text)
+        self.assertIn(order.plan_name, detail.text)
+        self.assertIn("۳۰ روز", detail.text)
+        self.assertNotIn("پلن تازه", detail.text)
+        self.assertIn("مبلغ سفارش · ۳۵۰٬۰۰۰ تومان", detail.text)
+        self.assertEqual(self.tap(detail, "فهرست خریدها").reply_markup, listing.reply_markup)
+
+    def test_purchase_list_and_detail_are_owner_scoped_and_pending_is_not_a_purchase(self):
+        first_account = self.tap(self.start(), "👤 حساب من")
+        first = Customer.objects.get(telegram_id=self.chat_id)
+        paid = self.saved_order(first, "PRIVATE-ORDER", product_name="خرید اختصاصی اول", amount=788500)
+        listing = self.tap(first_account, "🧾 خریدهای من")
+        first_detail_data = self.find_button(listing, paid.product_name).callback_data
+
+        self.chat_id += 1
+        self.telegram_user = User(id=self.chat_id, first_name="مشتری دوم", is_bot=False)
+        second_account = self.tap(self.start(), "👤 حساب من")
+        second = Customer.objects.get(telegram_id=self.chat_id)
+        pending = self.saved_order(
+            second, "NOT-YET-PAID", status=Order.Status.PENDING, product_name="در انتظار پرداخت"
+        )
+        empty = self.tap(second_account, "🧾 خریدهای من")
+        self.assertIn("هنوز خرید تأییدشده‌ای ثبت نشده است", empty.text.splitlines())
+        unknown = self.callback(first_detail_data)
+        for field in (paid.number, paid.product_name, "۷۸۸٬۵۰۰", pending.product_name):
+            self.assertNotIn(field, empty.text + unknown.text)
+        self.assertEqual(self.tap(unknown, "بازگشت به حساب").text, second_account.text)
+
+        own = self.saved_order(second, "SECOND-ORDER", product_name="خرید مشتری دوم")
+        own_list = self.tap(second_account, "🧾 خریدهای من")
+        own_button = self.find_button(own_list, own.product_name)
+        self.assertNotIn(paid.product_name, own_list.text)
+        self.assertNotIn(pending.product_name, own_list.text)
+        self.assertIn(own.number, self.callback(own_button.callback_data).text)
+        Order.objects.filter(pk=own.pk).update(status=Order.Status.PENDING)
+        self.assertEqual(self.callback(own_button.callback_data).text, unknown.text)
+
+        for data in ("catalog:purchases", first_detail_data):
+            for chat in (Chat(id=-1234, type="group"), Chat(id=first.telegram_id, type="private")):
+                query = self.make_callback(data, "outside-private-account", chat=chat)
+                methods = self.feed(callback_query=query)
+                self.assertEqual([type(method) for method in methods], [AnswerCallbackQuery])
+                self.assertIn("خصوصی", methods[0].text)
+                self.assertNotIn(paid.product_name, methods[0].text)
+
+    def test_purchase_history_uses_source_date_and_distinguishes_order_settlement_and_refund(self):
+        account = self.tap(self.start(), "👤 حساب من")
+        owner = Customer.objects.get(telegram_id=self.chat_id)
+        newer = self.saved_order(
+            owner, "RECENT", product_name="اشتراک جدید", amount=350000, discount_amount=50000,
+            placed_at=datetime(2024, 2, 1, tzinfo=timezone.utc),
+        )
+        self.saved_order(owner, "OLDER", product_name="اشتراک قبلی", placed_at=datetime(2023, 1, 1, tzinfo=timezone.utc))
+        settlement = OrderSettlement.objects.create(
+            order=newer, reference="TEST-SETTLED", settled_at=datetime(2024, 2, 2, tzinfo=timezone.utc),
+            amount=320000, refunded_amount=20000,
+        )
+        listing = self.tap(account, "🧾 خریدهای من")
+        self.assertLess(listing.text.index(newer.product_name), listing.text.index("اشتراک قبلی"))
+        detail = self.tap(listing, newer.product_name)
+        for line in (
+            "مبلغ سفارش · ۳۵۰٬۰۰۰ تومان", "مبلغ پرداخت‌شده · ۳۲۰٬۰۰۰ تومان",
+            "تخفیف · ۵۰٬۰۰۰ تومان", "مبلغ بازگشتی · ۲۰٬۰۰۰ تومان",
+        ):
+            self.assertIn(line, detail.text.splitlines())
+        self.assertIn("بازگشت بخشی از وجه", listing.text)
+        self.assertIn("وضعیت · بازگشت بخشی از وجه", detail.text)
+
+        settlement.refunded_amount = settlement.amount
+        settlement.save(update_fields=["refunded_amount"])
+        refunded = self.tap(listing, newer.product_name)
+        self.assertIn("مبلغ بازگشتی · ۳۲۰٬۰۰۰ تومان", refunded.text)
+        self.assertIn("وضعیت · بازگشت کامل وجه", refunded.text)
+
+    def test_purchase_history_paging_preserves_source_unit_and_returns_to_same_page(self):
+        account = self.tap(self.start(), "👤 حساب من")
+        owner = Customer.objects.get(telegram_id=self.chat_id)
+        oldest = self.saved_order(
+            owner, "FIRST", product_name="خرید قدیمی", amount=1234, unit="ریال",
+            placed_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        )
+        for index in range(8):
+            self.saved_order(owner, f"NEW-{index}")
+        first_page = self.tap(account, "🧾 خریدهای من")
+        self.assertNotIn(oldest.product_name, first_page.text)
+        last_page = self.tap(first_page, "بعدی")
+        self.assertIn("مبلغ سفارش · ۱٬۲۳۴ ریال", last_page.text)
+        detail = self.tap(last_page, oldest.product_name)
+        self.assertIn("مبلغ سفارش · ۱٬۲۳۴ ریال", detail.text)
+        self.assertNotIn("تومان", detail.text)
+        self.assertEqual(self.tap(detail, "فهرست خریدها").text, last_page.text)
+        self.assertEqual(self.tap(last_page, "بازگشت به حساب").text, account.text)
 
     def test_equal_product_names_have_independent_buttons_ordered_by_admin(self):
         self.product.sort_order = 10
@@ -230,25 +552,18 @@ class CatalogBotFlowTests(TransactionTestCase):
         yearly = self.add_yearly_plan()
         home = self.start()
         choices = self.tap(home, self.product.name)
+        self.assertEqual(choices.text.splitlines()[0], f"📦 {self.product.name}")
+        self.assertIn(self.product.description, choices.text)
         monthly_button = self.find_button(choices, self.plan.name)
         yearly_button = self.find_button(choices, yearly.name)
         self.assertLess(self.buttons(choices).index(yearly_button), self.buttons(choices).index(monthly_button))
-        self.assertIn("۱۰۰٬۰۰۰ تومان", monthly_button.text)
-        self.assertIn("۳۰ روز", monthly_button.text)
-        self.assertIn("۸۹۰٬۰۰۰ تومان", yearly_button.text)
-        self.assertIn("۳۶۵ روز", yearly_button.text)
+        self.assertEqual(monthly_button.text, f"{self.plan.name} · ۳۰ روزه · ۱۰۰٬۰۰۰ تومان")
+        self.assertEqual(yearly_button.text, f"{yearly.name} · ۳۶۵ روزه · ۸۹۰٬۰۰۰ تومان")
+        rows = choices.reply_markup.inline_keyboard
+        self.assertIn([monthly_button], rows)
+        self.assertIn([yearly_button], rows)
         self.assertNotEqual(monthly_button.callback_data, yearly_button.callback_data)
-        response = self.client.post(
-            reverse("admin:catalog_productplan_change", args=[self.plan.pk]),
-            {
-                "product": self.product.pk, "name": "اشتراک تازه",
-                "price": "275000", "duration_days": "45", "is_active": "on",
-                "sort_order": "7", "_save": "ذخیره",
-            },
-        )
-        self.assertEqual(response.status_code, 302)
-        self.plan.refresh_from_db()
-        self.assertEqual(self.plan.price, Decimal("275000"))
+        self.admin_edit_plan(name="اشتراک تازه", price=275000, duration_days=45)
 
         summary = self.callback(monthly_button.callback_data, source=choices)
         self.assert_summary(summary, "اشتراک تازه", "۲۷۵٬۰۰۰", "۴۵")
@@ -337,6 +652,11 @@ class CatalogBotFlowTests(TransactionTestCase):
         home = self.start()
         self.find_button(home, self.product.name)
         self.find_button(home, books[0].name)
+        all_products = self.tap(home, "🛍️ همهٔ محصولات")
+        all_page_two = self.tap(all_products, "بعدی")
+        detail = self.tap(all_page_two, books[8].name)
+        self.assertEqual(self.tap(detail, "↩️ بازگشت").reply_markup, all_page_two.reply_markup)
+        self.assertEqual(self.tap(all_page_two, "🏠 خانه").reply_markup, home.reply_markup)
         page = self.callback(f"catalog:category:{category.pk}:2")
         names = [button.text for button in self.buttons(page)]
         book_names = {book.name for book in books}
@@ -399,6 +719,7 @@ class CatalogBotFlowTests(TransactionTestCase):
         self.admin_action(self.product, "archive_selected")
         old_product = self.find_button(home, self.product.name)
         unavailable = self.assert_unavailable(old_product.callback_data, home)
+        self.assertEqual(unavailable.text, "این محصول فعلاً در دسترس نیست")
         self.assert_unavailable(self.find_button(choices, self.plan.name).callback_data, choices)
         returned = self.tap(unavailable, "بازگشت")
         self.assertNotIn(self.product.name, [button.text for button in self.buttons(returned)])
@@ -463,8 +784,9 @@ class CatalogBotFlowTests(TransactionTestCase):
     def test_empty_store_and_malformed_callbacks_offer_working_navigation(self):
         self.admin_action(self.product, "archive_selected")
         empty = self.start()
-        self.assertTrue(empty.text)
+        self.assertEqual(empty.text, "فعلاً محصولی برای نمایش نداریم")
         self.assertNotIn(self.product.name, [button.text for button in self.buttons(empty)])
+        self.assertNotIn("🛍️ همهٔ محصولات", [button.text for button in self.buttons(empty)])
         for data in (
             "catalog:", "catalog:unknown", "catalog:home:extra",
             "catalog:product:-1", "catalog:plan:999999999999999999999999",
@@ -476,6 +798,9 @@ class CatalogBotFlowTests(TransactionTestCase):
                 menu = self.callback(data)
                 returned = self.tap(menu, "بازگشت")
                 self.assertEqual(returned.reply_markup, empty.reply_markup)
+        self.admin_action(self.product, "restore_selected")
+        refreshed = self.tap(empty, "🏠 خانه")
+        self.assertEqual(self.find_button(refreshed, self.product.name).text, self.product.name)
 
     def test_callbacks_without_catalog_data_are_safely_ignored(self):
         for data in (None, "", "unrelated:action"):
@@ -485,18 +810,46 @@ class CatalogBotFlowTests(TransactionTestCase):
     def test_catalog_callback_without_message_is_acknowledged(self):
         self.callback("catalog:home", with_message=False)
 
-    def test_callback_is_acknowledged_once_before_catalog_read(self):
+    @override_settings(STORE_CREDIT_ENABLED=True)
+    def test_purchase_history_is_loaded_only_when_requested(self):
+        reads = set()
+        tables = {model._meta.db_table for model in (Product, CreditEntry, Order, OrderSettlement)}
+
+        def record_tables(execute, sql, params, many, context):
+            reads.update(table for table in tables if f'"{table}"' in sql)
+            return execute(sql, params, many, context)
+
+        stack = ExitStack()
+
+        @sync_to_async
+        def watch_worker_queries():
+            stack.enter_context(connection.execute_wrapper(record_tables))
+
+        self.runner.run(watch_worker_queries())
+        self.addCleanup(lambda: self.runner.run(sync_to_async(stack.close)()))
         home = self.start()
-        offset = len(self.session.methods)
+        self.tap(home, self.product.name)
+        account = self.tap(home, "👤 حساب من")
+        self.assertIn(Product._meta.db_table, reads)
+        self.assertIn(CreditEntry._meta.db_table, reads)
+        self.assertNotIn(Order._meta.db_table, reads)
+        self.assertNotIn(OrderSettlement._meta.db_table, reads)
+        self.tap(account, "🧾 خریدهای من")
+        self.assertIn(Order._meta.db_table, reads)
+
+    def test_callbacks_are_acknowledged_once_before_catalog_account_and_history_reads(self):
+        home = self.start()
         read_menu = handlers.read_menu
 
-        async def checked_read(data):
-            self.assertEqual([type(m) for m in self.session.methods[offset:]], [AnswerCallbackQuery])
-            return await read_menu(data)
+        async def checked_read(data, **kwargs):
+            self.assertIsInstance(self.session.methods[-1], AnswerCallbackQuery)
+            return await read_menu(data, **kwargs)
 
         with patch.object(handlers, "read_menu", new_callable=AsyncMock, side_effect=checked_read) as read:
             self.tap(home, self.product.name)
-        read.assert_awaited_once()
+            account = self.tap(home, "👤 حساب من")
+            self.tap(account, "🧾 خریدهای من")
+        self.assertEqual(read.await_count, 3)
 
     def test_worker_reuses_connection_for_fresh_reads_and_closes_it_at_shutdown(self):
         @sync_to_async
@@ -535,34 +888,36 @@ class CatalogBotFlowTests(TransactionTestCase):
 
     def test_simultaneous_repeated_taps_only_edit_the_original_message(self):
         home = self.start()
-        product = self.find_button(home, self.product.name)
-        self.tap(home, self.product.name)
+        account = self.tap(home, "👤 حساب من")
         self.session.edit_error = "Bad Request: message is not modified"
-        offset = len(self.session.methods)
 
-        async def tap_together():
+        async def tap_together(source, button):
             updates = []
             for _ in range(3):
                 self.update_id += 1
-                query = self.make_callback(product.callback_data, f"quick-{self.update_id}", source=home)
+                query = self.make_callback(button.callback_data, f"quick-{self.update_id}", source=source)
                 updates.append(Update(update_id=self.update_id, callback_query=query))
             await asyncio.gather(*(self.dispatcher.feed_update(self.bot, update) for update in updates))
             return [update.callback_query.id for update in updates]
 
-        ids = self.runner.run(tap_together())
-        operations = self.session.methods[offset:]
-        self.assertCountEqual(
-            [method.callback_query_id for method in operations if isinstance(method, AnswerCallbackQuery)], ids,
-        )
-        self.assertFalse(any(isinstance(method, SendMessage) for method in operations))
-        for method in operations:
-            if isinstance(method, EditMessageText):
-                self.assertEqual((method.chat_id, method.message_id), (self.chat_id, 100))
+        for source, label in ((home, self.product.name), (home, "👤 حساب من"), (account, "🧾 خریدهای من")):
+            with self.subTest(page=label):
+                button = self.find_button(source, label)
+                offset = len(self.session.methods)
+                ids = self.runner.run(tap_together(source, button))
+                operations = self.session.methods[offset:]
+                self.assertCountEqual(
+                    [m.callback_query_id for m in operations if isinstance(m, AnswerCallbackQuery)], ids,
+                )
+                self.assertFalse(any(isinstance(m, SendMessage) for m in operations))
+                edits = [m for m in operations if isinstance(m, EditMessageText)]
+                self.assertTrue(edits)
+                self.assertEqual({(m.chat_id, m.message_id) for m in edits}, {(self.chat_id, 100)})
 
     def test_browsing_only_reads_catalog_and_orders_and_offers_no_checkout(self):
         self.add_yearly_plan()
-        before = self.catalog_snapshot()
         home = self.start()
+        before = self.catalog_snapshot()
         choices = self.tap(home, self.product.name)
         summary = self.tap(choices, self.plan.name)
         returned = self.tap(summary, "بازگشت")
@@ -570,6 +925,9 @@ class CatalogBotFlowTests(TransactionTestCase):
         for menu in (home, choices, summary, returned):
             for button in self.buttons(menu):
                 self.assertFalse(button.pay)
-                self.assertIsNone(button.url)
+                if button.url:
+                    self.assertIn(button.text, ("🌐 سایت فروشگاه", "💬 پشتیبانی"))
+                    self.assertIsNone(button.callback_data)
+                    continue
                 self.assertTrue(button.callback_data.startswith("catalog:"))
                 self.assertLessEqual(len(button.callback_data.encode("utf-8")), 64)
