@@ -1,0 +1,10 @@
+{% extends "admin/change_form.html" %}
+
+{% block object-tools-items %}
+  {% if perms.orders.view_deliveryjob or perms.orders.change_deliveryjob %}
+    {% if original.delivery_job %}
+      <li><a href="{% url 'admin:orders_deliveryjob_change' original.pk %}">پیگیری تحویل</a></li>
+    {% endif %}
+  {% endif %}
+  {{ block.super }}
+{% endblock %}

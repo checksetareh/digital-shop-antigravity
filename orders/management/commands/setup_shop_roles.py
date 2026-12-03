@@ -1,0 +1,40 @@
+from django.contrib.auth.models import Group, Permission
+from django.core.management.base import BaseCommand, CommandError
+from django.db import transaction
+
+
+SUPPORT = "پشتیبانی فروشگاه"
+CATALOG = "مدیر کاتالوگ"
+OPERATIONS = "مدیر عملیات"
+
+
+class Command(BaseCommand):
+    help = "Create or synchronize the three shop admin groups without changing user memberships."
+
+    @transaction.atomic
+    def handle(self, *args, **options):
+        sales_read = {"orders.view_order", "orders.view_deliveryjob"}
+        catalog_read = {f"catalog.view_{model}" for model in ("category", "product", "productplan", "stockunit")}
+        catalog_write = {
+            f"catalog.{verb}_{model}" for verb in ("add", "change")
+            for model in ("category", "product", "productplan", "stockunit")
+        }
+        roles = {
+            SUPPORT: sales_read,
+            CATALOG: catalog_read | catalog_write,
+            OPERATIONS: sales_read | catalog_read | {
+                "orders.retry_deliveryjob", "orders.view_ordersettlement", "orders.view_paymentreceipt",
+                "orders.view_paymentattempt",
+            },
+        }
+        permissions = {
+            f"{perm.content_type.app_label}.{perm.codename}": perm
+            for perm in Permission.objects.filter(content_type__app_label__in=["catalog", "orders"])
+            .select_related("content_type")
+        }
+        if set.union(*roles.values()) - permissions.keys():
+            raise CommandError("ابتدا migrationهای پروژه را اجرا کنید تا مجوزهای فروشگاه ساخته شوند.")
+        for name, codes in roles.items():
+            group, _ = Group.objects.get_or_create(name=name)
+            group.permissions.set(permissions[code] for code in codes)
+        self.stdout.write(self.style.SUCCESS("مجوزهای سه گروه فروشگاه تنظیم شد."))

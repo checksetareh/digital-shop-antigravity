@@ -1,0 +1,10 @@
+<details open>
+  <summary>{{ title }}</summary>
+  <form method="get" class="order-period-form">
+    {% for key, value in spec.preserved %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}
+    {% for field in spec.form %}
+      <p>{{ field.label_tag }} {{ field }} {{ field.errors }}</p>
+    {% endfor %}
+    <button type="submit">اعمال فیلتر</button>
+  </form>
+</details>

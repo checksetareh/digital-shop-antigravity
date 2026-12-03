@@ -8,6 +8,7 @@ from decimal import Decimal
 from struct import Struct
 from urllib.parse import urlsplit
 
+import emoji
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -17,7 +18,8 @@ from django.core.validators import URLValidator
 from django.utils import formats, timezone
 
 from catalog import selectors
-from orders.models import CreditEntry, Customer
+from catalog.models import StockUnit
+from orders.models import CreditEntry, Customer, DeliveryJob
 from orders.selectors import confirmed_purchases
 
 
@@ -29,6 +31,11 @@ MAX_OBJECT_ID = (1 << 63) - 1
 # A category selection has three IDs, two page numbers and a 12-digit toman price.
 # Its 45 bytes become exactly 60 base64 characters, leaving four bytes for the prefix.
 CATEGORY_SELECTION_PREFIX = "cat:"
+SEARCH_SELECTION_PREFIX = "src:"
+SEARCH = "catalog:find"
+SEARCH_FROM = "catalog:find:"
+RESULTS = "catalog:results:"
+SEARCH_LABEL = "🔎 جست‌وجوی محصول"
 _CATEGORY_SELECTION = Struct(">QQQQQ5s")
 _PERSIAN_DIGITS = str.maketrans("0123456789,", "۰۱۲۳۴۵۶۷۸۹٬")
 HOME = "catalog:home"
@@ -41,6 +48,7 @@ ACCOUNT = "catalog:account"
 ACCOUNT_LABEL = "👤 حساب من"
 PURCHASES = "catalog:purchases"
 PURCHASES_LABEL = "🧾 خریدهای من"
+RESEND_PREFIX = PURCHASES + ":resend:"
 _validate_https = URLValidator(schemes=["https"])
 _SUPPORT_URL = re.compile(r"https://t\.me/([a-z][a-z0-9_]{2,30}[a-z0-9])", re.ASCII | re.IGNORECASE)
 # These Telegram deep links open features instead of username conversations.
@@ -62,28 +70,67 @@ class StorePage:
     # Zero identifies the three-product home; positive numbers belong to a full list.
     number: int = 0
     category_id: int | None = None
+    search_id: int | None = None
 
     def link(self, number=None):
         number = self.number if number is None else number
+        if self.search_id is not None:
+            return f"{RESULTS}{self.search_id}:{number}"
         if self.category_id is not None:
             return f"catalog:category:{self.category_id}:{number}"
         return HOME if number == 0 else f"catalog:all:{number}"
 
-    def selection(self, product_id, plan_page=0, plan=None):
-        if self.category_id is None:
-            if plan is None:
+    def selection(self, product_id, plan_page=0, plan_id=None, price=0):
+        if self.category_id is None and self.search_id is None:
+            if plan_id is None:
                 return _compact_link("P", product_id, self.number, plan_page)
-            return _compact_link("S", product_id, plan.pk, self.number, plan_page, int(plan.price))
+            return _compact_link("S", product_id, plan_id, self.number, plan_page, int(price))
         packed = _CATEGORY_SELECTION.pack(
-            self.category_id, product_id, plan.pk if plan else 0, self.number, plan_page,
-            int(plan.price if plan else 0).to_bytes(5, "big"),
+            self.search_id or self.category_id, product_id, plan_id or 0, self.number, plan_page,
+            int(price).to_bytes(5, "big"),
         )
-        return CATEGORY_SELECTION_PREFIX + urlsafe_b64encode(packed).decode("ascii")
+        prefix = SEARCH_SELECTION_PREFIX if self.search_id is not None else CATEGORY_SELECTION_PREFIX
+        return prefix + urlsafe_b64encode(packed).decode("ascii")
+
+    def search_button(self):
+        if self.search_id is not None:
+            origin = f"s{b62_encode(self.search_id)}."
+        elif self.category_id is not None:
+            origin = f"c{b62_encode(self.category_id)}."
+        else:
+            origin = "a"
+        return _button(SEARCH_LABEL, SEARCH_FROM + origin + b62_encode(self.number))
+
+
+def search_back(data):
+    match = re.fullmatch(r"([acs])([0-9A-Za-z]{1,11})(?:\.([0-9A-Za-z]{1,11}))?",
+                         data.removeprefix(SEARCH_FROM))
+    if not match:
+        return HOME
+    kind, first, second = match.groups()
+    value = b62_decode(first)
+    if not 0 < value <= MAX_OBJECT_ID:
+        return HOME
+    if kind == "a" and second is None:
+        return StorePage(value).link()
+    if kind in ("c", "s") and second is not None:
+        page = b62_decode(second)
+        if 0 < page <= MAX_OBJECT_ID:
+            return (StorePage(page, value) if kind == "c" else StorePage(page, search_id=value)).link()
+    return HOME
 
 
 def _number(value: int | Decimal) -> str:
     formatted = format(value, ",d") if isinstance(value, int) else format(value, ",.0f")
     return formatted.translate(_PERSIAN_DIGITS)
+
+
+def _stock_label(count: int) -> str:
+    return f"{_number(count)} عدد" if count else "ناموجود"
+
+
+def _stock_heading(count: int) -> str:
+    return f"📦 موجودی قابل خرید · {_number(count)} عدد" + ("" if count else " · ناموجود")
 
 
 def _date(value) -> str:
@@ -115,6 +162,12 @@ def _message(title: str, *sections: str, description: str = "") -> str:
 
 
 def _button(text: str, callback: str) -> InlineKeyboardButton:
+    # Catalog names can contain flags, keycaps and multi-codepoint ZWJ emoji.
+    # Keep one visual marker on the button; detail text retains the stored name.
+    matches = emoji.emoji_list(text)
+    if len(matches) > 1:
+        end = matches[0]["match_end"]
+        text = text[:end] + emoji.replace_emoji(text[end:], replace="")
     return InlineKeyboardButton(text=text, callback_data=callback)
 
 
@@ -203,16 +256,43 @@ def _purchase_account_button():
     return _button("👤 بازگشت به حساب", ACCOUNT)
 
 
+def _purchase_status(order):
+    settlement = getattr(order, "settlement", None)
+    if settlement is None:
+        payment = "سفارش تأیید شد"
+    elif settlement.refunded_amount:
+        payment = order.purchase_status_label
+    else:
+        payment = "پرداخت تأیید شد"
+    job = getattr(order, "delivery_job", None)
+    delivery = job.get_status_display() if job else "سابقهٔ تحویل ثبت نشده است"
+    if job and job.status == DeliveryJob.Status.DELIVERED:
+        delivery += " · دریافت دوباره"
+    status = f"{payment} · {delivery}"
+    if order.payment_unknown or order.has_review_receipt:
+        status += " · نیازمند بررسی مالی"
+    return status
+
+
+def _needs_support(order):
+    job = getattr(order, "delivery_job", None)
+    return order.payment_unknown or order.has_review_receipt or (job is not None and job.status == DeliveryJob.Status.FAILED)
+
+
 def _purchase_list(orders, number):
     page = _page(orders, number)
     sections = [PURCHASES_LABEL]
     rows = []
+    show_support = False
     for index, order in enumerate(page.object_list, start=page.start_index()):
         name = " ".join(order.product_name.split())
         sections.append(
-            f"{_number(index)}. {_shorten(name, 90)}\n{_date(order.placed_at)} · {order.purchase_status_label}\n"
-            f"مبلغ سفارش · {_number(order.amount)} {order.unit}"
+            f"{_number(index)}. {_shorten(name, 90)}\n{_date(order.placed_at)}\n"
+            f"مبلغ سفارش · {_number(order.amount)} {order.unit}\n{_purchase_status(order)}"
         )
+        if _needs_support(order):
+            sections[-1] += f"\nشمارهٔ سفارش · {order.number}"
+            show_support = True
         label = f"جزئیات {_number(index)} · {_shorten(name, 32)}"
         rows.append([_button(label, f"{PURCHASES}:detail:{order.pk}:{page.number}")])
     if not rows:
@@ -220,11 +300,13 @@ def _purchase_list(orders, number):
     if page.paginator.num_pages > 1:
         sections.append(_page_label(page))
     rows.extend(_pagination_rows(page, _purchase_page_link))
+    if show_support and (support := _support_button()):
+        rows.append([support])
     rows.append([_purchase_account_button()])
     return CatalogMenu("\n\n".join(sections), InlineKeyboardMarkup(inline_keyboard=rows))
 
 
-def _purchase_detail(order, page_number):
+def _purchase_detail(order, page_number, notice=""):
     lines = [
         "🧾 جزئیات خرید",
         f"شمارهٔ سفارش · {order.number}",
@@ -232,7 +314,7 @@ def _purchase_detail(order, page_number):
         f"پلن · {' '.join(order.plan_name.split())}",
         f"مدت · {_number(order.duration_days)} روز",
         f"تاریخ · {_date(order.placed_at)}",
-        f"وضعیت · {order.purchase_status_label}",
+        f"وضعیت · {_purchase_status(order)}",
         f"مبلغ سفارش · {_number(order.amount)} {order.unit}",
     ]
     if order.discount_amount:
@@ -242,14 +324,32 @@ def _purchase_detail(order, page_number):
         lines.append(f"مبلغ پرداخت‌شده · {_number(settlement.amount)} {order.unit}")
         if settlement.refunded_amount:
             lines.append(f"مبلغ بازگشتی · {_number(settlement.refunded_amount)} {order.unit}")
-    rows = [
-        [_button("↩️ فهرست خریدها", _purchase_page_link(page_number))],
-        [_purchase_account_button()],
-    ]
+    if notice:
+        lines.extend(["", notice])
+    rows = []
+    job = getattr(order, "delivery_job", None)
+    if job and job.status in (DeliveryJob.Status.DELIVERED, DeliveryJob.Status.FAILED):
+        # The attempt number makes a button from an earlier delivery single-use.
+        values = ".".join(b62_encode(n) for n in (order.pk, page_number, job.attempts))
+        rows.append([_button("📦 دریافت دوباره", RESEND_PREFIX + values)])
+    if _needs_support(order) and (support := _support_button()):
+        rows.append([support])
+    rows.append([_button("↩️ فهرست خریدها", _purchase_page_link(page_number))])
+    rows.append([_purchase_account_button()])
     return CatalogMenu("\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
 
 
-def render_purchases(customer: Customer, data: str) -> CatalogMenu:
+def parse_redelivery(data):
+    values = data.removeprefix(RESEND_PREFIX)
+    if not re.fullmatch(r"[a-zA-Z0-9]{1,11}(\.[a-zA-Z0-9]{1,11}){2}", values):
+        return None
+    pk, number, attempt = (b62_decode(value) for value in values.split("."))
+    if 0 < pk <= MAX_OBJECT_ID and 0 < number <= MAX_OBJECT_ID and attempt <= MAX_OBJECT_ID:
+        return pk, number, attempt
+    return None
+
+
+def render_purchases(customer: Customer, data: str, *, notice="") -> CatalogMenu:
     orders = confirmed_purchases(customer)
     if data == PURCHASES:
         return _purchase_list(orders, 1)
@@ -264,7 +364,7 @@ def render_purchases(customer: Customer, data: str) -> CatalogMenu:
                 if pk and number:
                     order = orders.filter(pk=pk).first()
                     if order is not None:
-                        return _purchase_detail(order, number)
+                        return _purchase_detail(order, number, notice)
     rows = [[_button("↩️ فهرست خریدها", PURCHASES)], [_purchase_account_button()]]
     return CatalogMenu("این خرید در دسترس نیست.", InlineKeyboardMarkup(inline_keyboard=rows))
 
@@ -277,16 +377,12 @@ def _compact_link(kind, *values):
 def _product_rows(products, origin):
     rows = []
     for product in products:
-        plans = product.sellable_plans
-        if not plans:
-            continue
-        link = origin.selection(product.pk, plan=plans[0] if len(plans) == 1 else None)
-        rows.append([_button(_shorten(product.name, 48), link)])
+        if product.first_plan_id == product.last_plan_id:
+            link = origin.selection(product.pk, plan_id=product.first_plan_id, price=product.plan_price)
+        else:
+            link = origin.selection(product.pk)
+        rows.append([_button(f"{_shorten(product.name, 48)} · {_stock_label(product.available_count)}", link)])
     return rows
-
-
-def _products():
-    return selectors.get_sellable_products().select_related(None).only("name")
 
 
 def _valid_website(url: str) -> bool:
@@ -300,20 +396,26 @@ def _valid_website(url: str) -> bool:
         return False
 
 
+def _support_button():
+    url = settings.BOT_SUPPORT_URL
+    match = _SUPPORT_URL.fullmatch(url)
+    if match and match[1].lower() not in _TELEGRAM_ROUTES:
+        return InlineKeyboardButton(text="💬 پشتیبانی", url=url)
+    return None
+
+
 def _contact_buttons():
     buttons = []
     website = settings.BOT_WEBSITE_URL
     if _valid_website(website):
         buttons.append(InlineKeyboardButton(text="🌐 سایت فروشگاه", url=website))
-    support = settings.BOT_SUPPORT_URL
-    match = _SUPPORT_URL.fullmatch(support)
-    if match and match[1].lower() not in _TELEGRAM_ROUTES:
-        buttons.append(InlineKeyboardButton(text="💬 پشتیبانی", url=support))
+    if support := _support_button():
+        buttons.append(support)
     return buttons
 
 
 def _home():
-    preview = list(_products()[: FEATURED_LIMIT + 1])
+    preview = list(selectors.storefront_products()[: FEATURED_LIMIT + 1])
     rows = _product_rows(preview[:FEATURED_LIMIT], StorePage())
     entities = None
     if rows:
@@ -326,6 +428,7 @@ def _home():
     if len(preview) > FEATURED_LIMIT:
         options = {"style": "primary"} if "style" in InlineKeyboardButton.model_fields else {}
         rows.insert(0, [InlineKeyboardButton(text=ALL_PRODUCTS, callback_data=StorePage(1).link(), **options)])
+    rows.append([_button(SEARCH_LABEL, SEARCH)])
     rows.append([_button(ACCOUNT_LABEL, ACCOUNT)])
     contacts = _contact_buttons()
     if contacts:
@@ -334,7 +437,7 @@ def _home():
 
 
 def _product_list(page_number, category=None):
-    products = _products()
+    products = selectors.storefront_products()
     if category is not None:
         products = products.filter(category_id=category.pk)
     page = _page(products, page_number)
@@ -343,21 +446,77 @@ def _product_list(page_number, category=None):
     title = category.name if category else ALL_PRODUCTS
     text = _message(title, _page_label(page)) if rows else EMPTY
     rows.extend(_pagination_rows(page, origin.link))
+    rows.append([origin.search_button()])
     rows.append(_navigation(origin.link(page.number - 1) if page.number > 1 else HOME))
     return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+def search_prompt(back, *, invalid=False):
+    text = "نام محصول یا بخشی از آن را در همین گفت‌وگو بنویس."
+    if invalid:
+        text = "عبارت جست‌وجو باید بین ۱ تا ۲۰۰ نویسه باشد."
+    return CatalogMenu(f"{SEARCH_LABEL}\n\n{text}", InlineKeyboardMarkup(inline_keyboard=[_navigation(back)]))
+
+
+def search_results(term, search_id, number, back):
+    page = _page(selectors.storefront_products(search=term), number)
+    origin = StorePage(page.number, search_id=search_id)
+    products = page.object_list
+    rows = _product_rows(products, origin)
+    full_names = []
+    for index, (product, row) in enumerate(zip(products, rows), start=page.start_index()):
+        button = row[0]
+        if product.name not in button.text:
+            marker = f"{_number(index)}. "
+            full_names.append(marker + product.name)
+            row[0] = button.model_copy(update={"text": marker + button.text})
+    text = _message(f"نتایج جست‌وجو · {term}", _page_label(page) if rows else "محصولی با این نام پیدا نشد.",
+                    "\n".join(full_names))
+    rows.extend(_pagination_rows(page, origin.link))
+    rows.append([origin.search_button()])
+    rows.append(_navigation(origin.link(page.number - 1) if page.number > 1 else back))
+    return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+def expired_search():
+    return CatalogMenu(
+        "این جست‌وجو به پایان رسیده است. نام محصول را دوباره جست‌وجو کن.",
+        InlineKeyboardMarkup(inline_keyboard=[[_button(SEARCH_LABEL, SEARCH)], [_button(HOME_LABEL, HOME)]]),
+    )
+
+
+def _delivery_methods(plans):
+    kinds = {kind for plan in plans for kind in plan.delivery_kinds}
+    labels = [label for kind, label in StockUnit.Kind.choices if kind in kinds]
+    return "روش دریافت · " + " یا ".join(labels) + " در گفت‌وگوی خصوصی" if labels else ""
+
+
+def _guide_preview(plan):
+    return _shorten(" ".join(plan.activation_guide.split()), 160)
+
+
+def _term_range(values, unit):
+    low, high = min(values), max(values)
+    span = _number(low) if low == high else f"{_number(low)} تا {_number(high)}"
+    return f"{span} {unit}"
 
 
 def _summary(plan, store_page, plan_page, quoted_price=None):
     back = store_page.selection(plan.product_id, plan_page) if plan_page else store_page.link()
     changed = quoted_price is not None and plan.price != quoted_price
+    title = "🧾 خلاصهٔ انتخاب"
+    name_prefix = title + "\n\nمحصول · "
+    guide = _guide_preview(plan)
     text = _message(
-        "🧾 خلاصهٔ انتخاب",
-        f"محصول: {plan.product.name}\nپلن: {plan.name}\nمدت: {_number(plan.duration_days)} روز\n"
-        f"قیمت: {_number(plan.price)} {plan.PRICE_UNIT}",
+        title, "محصول · " + plan.product.name,
+        _shorten(" ".join(plan.product.description.split()), 200),
+        f"پلن · {plan.name}\nمدت · {_number(plan.duration_days)} روز\n"
+        f"قیمت · {_number(plan.price)} {plan.PRICE_UNIT}\n{_stock_heading(plan.available_count)}",
         "قیمت این پلن تغییر کرده است." if changed else "",
-        description=_shorten(plan.product.description.strip(), 240),
+        _delivery_methods([plan]), f"راهنمای فعال‌سازی · {guide}" if guide else "",
     )
-    return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=[_navigation(back)]))
+    bold = MessageEntity(type="bold", offset=_text_length(name_prefix), length=_text_length(plan.product.name))
+    return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=[_navigation(back)]), [bold])
 
 
 def _available_plans(product_id, store_page):
@@ -368,29 +527,52 @@ def _available_plans(product_id, store_page):
 
 
 def _product(product_id, store_page, plan_page=0, *, quoted_plan_id=None, quoted_price=None):
-    # The plan selector also checks the current product and category, and joins both.
-    page = _page(_available_plans(product_id, store_page), plan_page or 1)
-    plans = list(page.object_list)
+    # Use one database snapshot for the total and every plan, including other pages.
+    plans = list(_available_plans(product_id, store_page))
     if not plans:
         return _unavailable(UNAVAILABLE_PRODUCT, store_page)
-    if not plan_page and page.paginator.count == 1:
+    if not plan_page and len(plans) == 1:
         plan = plans[0]
         return _summary(plan, store_page, 0, quoted_price if quoted_plan_id == plan.pk else None)
 
+    page = Paginator(plans, PAGE_SIZE).get_page(plan_page or 1)
     rows = []
-    names = [_shorten(plan.name, 28) for plan in plans]
-    for position, (plan, name) in enumerate(zip(plans, names), start=1):
+    long_choices = []
+    names = [_shorten(plan.name, 28) for plan in page.object_list]
+    for position, (plan, name) in enumerate(zip(page.object_list, names), start=1):
         if names.count(name) > 1:
             # Show the distinguishing suffix when long names share a prefix.
             suffix = name if name == plan.name else "…" + plan.name[-16:]
             name = f"{_number(position)}. {suffix}"
-        label = f"{name} · {_number(plan.duration_days)} روزه · {_number(plan.price)} {plan.PRICE_UNIT}"
-        rows.append([_button(label, store_page.selection(product_id, page.number, plan))])
+        terms = f"{_number(plan.duration_days)} روزه · {_number(plan.price)} {plan.PRICE_UNIT} · {_stock_label(plan.available_count)}"
+        label = f"{name} · {terms}"
+        if _text_length(label) > 46 or name != plan.name:
+            # Telegram buttons cannot wrap. Also show wide choices as wrapping message text.
+            long_choices.append(f"{_shorten(plan.name, 220)}\n{terms}")
+        rows.append([_button(label, store_page.selection(product_id, page.number, plan.pk, plan.price))])
     rows.extend(_pagination_rows(page, lambda number: store_page.selection(product_id, number)))
     rows.append(_navigation(store_page.link()))
     product = plans[0].product
-    text = _message(f"📦 {product.name}", _shorten(product.description.strip(), 240), _page_label(page))
-    return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=rows))
+    total = sum(plan.available_count for plan in plans)
+    offered = [plan for plan in plans if plan.available_count] or plans
+    title = f"📦 {product.name}"
+    price = _term_range([plan.price for plan in offered], plans[0].PRICE_UNIT)
+    duration = _term_range([plan.duration_days for plan in offered], "روز")
+    guides = {_guide_preview(plan) for plan in page.object_list}
+    guide = ""
+    if len(guides) == 1:
+        common = next(iter(guides))
+        if common:
+            guide = f"راهنمای فعال‌سازی · {common}"
+    elif any(guides):
+        guide = "برای دیدن راهنمای فعال‌سازی، پلن دلخواهت را انتخاب کن."
+    text = _message(
+        title, _shorten(" ".join(product.description.split()), 200),
+        f"قیمت · {price}\nمدت · {duration}\n{_stock_heading(total)}",
+        _delivery_methods(plans), guide, "\n\n".join(long_choices), _page_label(page),
+    )
+    bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+    return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=rows), [bold])
 
 
 def _plan(plan_id, store_page, plan_page, *, product_id=None, quoted_price=None):
@@ -412,7 +594,7 @@ def _priced_selection(product_id, plan_id, origin, plan_page, price):
     return _plan(plan_id, origin, plan_page, product_id=product_id, quoted_price=price)
 
 
-def _category_selection(payload):
+def _scoped_selection(payload, *, search=False):
     try:
         packed = b64decode(payload, altchars=b"-_", validate=True)
     except Base64Error:
@@ -424,7 +606,7 @@ def _category_selection(payload):
         return None
     if max(category_id, product_id, plan_id, store_page, plan_page) > MAX_OBJECT_ID:
         return None
-    origin = StorePage(store_page, category_id)
+    origin = StorePage(store_page, search_id=category_id) if search else StorePage(store_page, category_id)
     if plan_id == 0:
         return _product(product_id, origin, plan_page)
     return _priced_selection(product_id, plan_id, origin, plan_page, int.from_bytes(price, "big"))
@@ -457,7 +639,9 @@ def render_menu(data: str = "catalog:home") -> CatalogMenu:
     if data in (HOME, "catalog:website", "catalog:support"):
         return _home()
     if data.startswith(CATEGORY_SELECTION_PREFIX):
-        return _category_selection(data[len(CATEGORY_SELECTION_PREFIX):]) or _unavailable(invalid)
+        return _scoped_selection(data[len(CATEGORY_SELECTION_PREFIX):]) or _unavailable(invalid)
+    if data.startswith(SEARCH_SELECTION_PREFIX):
+        return _scoped_selection(data[len(SEARCH_SELECTION_PREFIX):], search=True) or _unavailable(invalid)
     if data.startswith(("catalog:P", "catalog:S")):
         return _compact_menu(data[len("catalog:"):]) or _unavailable(invalid)
 

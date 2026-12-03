@@ -1,0 +1,11 @@
+{% extends "admin/change_form.html" %}
+
+{% block object-tools-items %}
+  {% if perms.orders.retry_deliveryjob and original.status == "failed" %}
+    <li><a href="{% url 'admin:orders_deliveryjob_retry' original.pk %}">تلاش مجدد تحویل</a></li>
+  {% endif %}
+  {% if perms.orders.view_order or perms.orders.change_order %}
+    <li><a href="{% url 'admin:orders_order_change' original.pk %}">جزئیات سفارش</a></li>
+  {% endif %}
+  {{ block.super }}
+{% endblock %}

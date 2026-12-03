@@ -1,11 +1,19 @@
 from django.test import TestCase
+from emoji import emoji_count
 
 from catalog.models import Category, Product, ProductPlan
 from catalog.services import archive_plans, archive_products
-from telegram_bot.catalog import render_menu
+from telegram_bot.catalog import MAX_OBJECT_ID, StorePage, render_menu, search_back
 
 
 class CatalogMenuPagingTests(TestCase):
+    def test_search_prompt_recovers_maximum_category_and_search_coordinates(self):
+        for origin in (StorePage(MAX_OBJECT_ID), StorePage(MAX_OBJECT_ID, MAX_OBJECT_ID),
+                       StorePage(MAX_OBJECT_ID, search_id=MAX_OBJECT_ID)):
+            data = origin.search_button().callback_data
+            self.assertLessEqual(len(data.encode()), 64)
+            self.assertEqual(search_back(data), origin.link())
+
     @staticmethod
     def buttons(menu):
         return [button for row in menu.markup.inline_keyboard for button in row]
@@ -14,6 +22,9 @@ class CatalogMenuPagingTests(TestCase):
         matches = [button for button in self.buttons(menu) if button.text == label]
         self.assertEqual(len(matches), 1, f"Expected exactly one {label!r} button")
         return render_menu(matches[0].callback_data)
+
+    def follow_unstocked_product(self, menu, product):
+        return self.follow(menu, f"{product.name} · ناموجود")
 
     def assert_telegram_limits(self, *menus):
         for menu in menus:
@@ -46,21 +57,21 @@ class CatalogMenuPagingTests(TestCase):
         for size in (1, 3, 4, 7, 10):
             with self.subTest(size=size):
                 Product.objects.filter(sort_order__lt=size).update(is_active=True)
-                with self.assertNumQueries(2):
+                with self.assertNumQueries(1):
                     home = render_menu()
                 shown = [b.text for b in self.buttons(home) if b.text.startswith("محصول ")]
-                self.assertEqual(shown, [p.name for p in products[:min(size, 3)]])
+                self.assertEqual(shown, [f"{p.name} · ناموجود" for p in products[:min(size, 3)]])
                 self.assertEqual("🛍️ همهٔ محصولات" in [b.text for b in self.buttons(home)], size > 3)
 
-        with self.assertNumQueries(3):
+        with self.assertNumQueries(2):
             first = self.follow(home, "🛍️ همهٔ محصولات")
         self.assertIn("صفحهٔ ۱ از ۲", first.text)
-        with self.assertNumQueries(3):
+        with self.assertNumQueries(2):
             second = self.follow(first, "بعدی")
         self.assertIn("صفحهٔ ۲ از ۲", second.text)
         self.assertEqual(
             [b.text for b in self.buttons(second) if b.text.startswith("محصول ")],
-            [p.name for p in products[8:]],
+            [f"{p.name} · ناموجود" for p in products[8:]],
         )
         self.assertEqual(render_menu("catalog:home:2"), second)
 
@@ -71,10 +82,11 @@ class CatalogMenuPagingTests(TestCase):
         )
         home = render_menu()
         with self.assertNumQueries(1):
-            summary = self.follow(home, single.name)
+            summary = self.follow_unstocked_product(home, single)
         self.assertIn("۱۰۰٬۰۰۰ تومان", summary.text)
+        self.assertIn("ناموجود", summary.text)
         with self.assertNumQueries(1):
-            choices = self.follow(home, multiple.name)
+            choices = self.follow_unstocked_product(home, multiple)
         old_button = next(b for b in self.buttons(choices) if yearly.name in b.text)
         self.assertIn("۹۰۰٬۰۰۰ تومان", old_button.text)
 
@@ -98,20 +110,20 @@ class CatalogMenuPagingTests(TestCase):
         first_page = self.follow(home, "🛍️ همهٔ محصولات")
         second_page = self.follow(first_page, "بعدی")
         self.assertEqual(self.follow(second_page, "قبلی"), first_page)
-        first_summary = self.follow(first_page, products[0].name)
+        first_summary = self.follow_unstocked_product(first_page, products[0])
         self.assertEqual(self.follow(first_summary, "↩️ بازگشت"), first_page)
         self.assertEqual(self.follow(first_summary, "🏠 خانه"), home)
-        preview_summary = self.follow(home, products[0].name)
+        preview_summary = self.follow_unstocked_product(home, products[0])
         self.assertEqual(self.follow(preview_summary, "↩️ بازگشت"), home)
         for page, expected in ((first_page, products[:8]), (second_page, products[8:])):
             rows = [row for row in page.markup.inline_keyboard if row[0].text.startswith("محصول ")]
-            self.assertEqual([[button.text for button in row] for row in rows], [[p.name] for p in expected])
+            self.assertEqual([[button.text for button in row] for row in rows], [[f"{p.name} · ناموجود"] for p in expected])
 
-        single_summary = self.follow(second_page, products[9].name)
+        single_summary = self.follow_unstocked_product(second_page, products[9])
         self.assertIn("۱۰۰٬۰۰۰ تومان", single_summary.text)
         self.assertEqual(self.follow(single_summary, "↩️ بازگشت"), second_page)
 
-        plans_page_one = self.follow(second_page, products[8].name)
+        plans_page_one = self.follow_unstocked_product(second_page, products[8])
         plans_page_two = self.follow(plans_page_one, "بعدی")
         self.assertEqual(self.follow(plans_page_two, "قبلی"), plans_page_one)
         selected = next(button for button in self.buttons(plans_page_two) if "گزینه 9" in button.text)
@@ -131,14 +143,14 @@ class CatalogMenuPagingTests(TestCase):
         )
 
         self.assertEqual(archive_plans(products[8].plans.filter(sort_order__gte=8)), 2)
-        self.assertEqual(self.follow(detail, "↩️ بازگشت"), self.follow(second_page, products[8].name))
+        self.assertEqual(self.follow(detail, "↩️ بازگشت"), self.follow_unstocked_product(second_page, products[8]))
 
     def test_archiving_last_page_clamps_old_back_and_next_buttons_to_remaining_products(self):
         products = self.make_paged_catalog()
         home = render_menu()
         first_page = self.follow(home, "🛍️ همهٔ محصولات")
         second_page = self.follow(first_page, "بعدی")
-        summary = self.follow(second_page, products[-1].name)
+        summary = self.follow_unstocked_product(second_page, products[-1])
         self.assertEqual(archive_products(Product.objects.filter(pk__in=[p.pk for p in products[8:]])), 2)
 
         current = self.follow(render_menu(), "🛍️ همهٔ محصولات")
@@ -147,7 +159,7 @@ class CatalogMenuPagingTests(TestCase):
         self.assertFalse(any(b.text in ("قبلی", "بعدی") for b in self.buttons(current)))
         self.assertEqual(
             [b.text for b in self.buttons(current) if b.text.startswith("محصول ")],
-            [p.name for p in products[:8]],
+            [f"{p.name} · ناموجود" for p in products[:8]],
         )
 
     def test_plans_with_the_same_shortened_name_and_price_remain_distinguishable(self):
@@ -158,7 +170,7 @@ class CatalogMenuPagingTests(TestCase):
             ProductPlan.objects.create(
                 product=product, name=prefix + suffix, duration_days=30, price=350000
             )
-        choices = self.follow(render_menu(), product.name)
+        choices = self.follow_unstocked_product(render_menu(), product)
         for suffix in ("شخصی", "تیمی"):
             label = next(button.text for button in self.buttons(choices) if suffix in button.text)
             self.assertIn("۳۰ روزه · ۳۵۰٬۰۰۰ تومان", label)
@@ -180,10 +192,14 @@ class CatalogMenuPagingTests(TestCase):
         home = render_menu()
         product_button = next(b for b in self.buttons(home) if b.text.startswith("📦"))
         self.assertLess(len(product_button.text), len(product.name))
+        self.assertTrue(product_button.text.endswith(" · ناموجود"))
         plans = render_menu(product_button.callback_data)
         self.assertIn(product.name, plans.text)
         self.assertTrue(any(short.name in b.text and "۱۰۰٬۰۰۰ تومان" in b.text for b in self.buttons(plans)))
         selected = next(b for b in self.buttons(plans) if "۱٬۲۳۴٬۵۶۷ تومان" in b.text)
+        for menu in (home, plans):
+            self.assertTrue(all(emoji_count(button.text) <= 1 for button in self.buttons(menu)))
+        self.assertIn([selected], plans.markup.inline_keyboard)
         self.assertIn("۳۷ روز", selected.text)
         self.assertNotIn(long.name, selected.text)
         detail = render_menu(selected.callback_data)

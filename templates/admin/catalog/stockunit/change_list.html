@@ -1,0 +1,11 @@
+{% extends "admin/catalog/change_list.html" %}
+{% block object-tools-items %}
+  {% if has_add_permission %}<li><a href="{% url 'admin:catalog_stockunit_import' %}">ثبت گروهی کد</a></li>{% endif %}
+  {{ block.super }}
+{% endblock %}
+{% block content_title %}
+  {{ block.super }}
+  <p aria-label="تعداد واحدها در این فهرست">
+    آزاد: {{ stock_counts.available }} · رزروشده: {{ stock_counts.reserved }} · فروخته‌شده: {{ stock_counts.sold }}
+  </p>
+{% endblock %}

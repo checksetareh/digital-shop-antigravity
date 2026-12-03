@@ -114,6 +114,7 @@ class ProductPlan(CatalogRecord):
     duration_days = models.PositiveIntegerField(
         "مدت اشتراک (روز)", validators=[MinValueValidator(1)]
     )
+    activation_guide = models.TextField("راهنمای مشترک فعال‌سازی", blank=True)
 
     objects = ProductPlanQuerySet.as_manager()
 
@@ -132,3 +133,52 @@ class ProductPlan(CatalogRecord):
 
     def __str__(self):
         return f"{self.product.name} — {self.name}"
+
+
+class StockKeyIdentity(models.Model):
+    """Pin the stock key at first use so a misconfigured worker cannot create duplicate capacity."""
+
+    digest = models.CharField(max_length=64, editable=False)
+
+    class Meta:
+        default_permissions = ()
+        constraints = [models.CheckConstraint(condition=models.Q(pk=1), name="catalog_stock_single_key")]
+
+
+class StockUnit(models.Model):
+    class Status(models.TextChoices):
+        AVAILABLE = "available", "آزاد"
+        RESERVED = "reserved", "رزروشده"
+        SOLD = "sold", "فروخته‌شده"
+        ARCHIVED = "archived", "بایگانی‌شده"
+
+    class Kind(models.TextChoices):
+        CODE = "code", "کد"
+        TEXT = "text", "متن اختصاصی"
+        LINK = "link", "لینک خصوصی"
+
+    plan = models.ForeignKey(ProductPlan, on_delete=models.PROTECT, related_name="stock_units", verbose_name="پلن")
+    kind = models.CharField("نوع تحویل", max_length=8, choices=Kind)
+    status = models.CharField("وضعیت", max_length=10, choices=Status, default=Status.AVAILABLE, editable=False)
+    ciphertext = models.TextField(editable=False)
+    fingerprint = models.CharField(max_length=64, editable=False)
+    order = models.OneToOneField(
+        "orders.Order", on_delete=models.PROTECT, related_name="stock_unit",
+        null=True, blank=True, editable=False, verbose_name="سفارش",
+    )
+
+    class Meta:
+        verbose_name = "واحد موجودی"
+        verbose_name_plural = "واحدهای موجودی"
+        indexes = [models.Index(fields=["plan", "status"], name="catalog_stock_plan_status")]
+        constraints = [
+            models.UniqueConstraint(fields=["fingerprint"], name="catalog_stock_fingerprint_unique"),
+            models.CheckConstraint(
+                condition=models.Q(status__in=["available", "archived"], order__isnull=True)
+                | models.Q(status__in=["reserved", "sold"], order__isnull=False),
+                name="catalog_stock_status_order",
+            ),
+        ]
+
+    def __str__(self):
+        return f"واحد {self.pk} — {self.get_status_display()}"

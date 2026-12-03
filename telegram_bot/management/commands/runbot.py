@@ -1,8 +1,6 @@
 import asyncio
-from urllib.parse import urlsplit
 
 from aiogram import Bot
-from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import (
     TelegramNetworkError, TelegramNotFound, TelegramRetryAfter, TelegramUnauthorizedError,
 )
@@ -10,36 +8,9 @@ from aiogram.utils.token import TokenValidationError
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
+from config.operations import logger
 from telegram_bot.handlers import create_dispatcher
-
-
-def make_session(proxy_url):
-    if not proxy_url:
-        return AiohttpSession()
-
-    try:
-        from aiohttp_socks import ProxyConnectionError, ProxyError, ProxyTimeoutError
-    except ImportError:
-        raise CommandError("برای استفاده از پروکسی، وابستگی‌های requirements.txt را در .venv نصب کنید.") from None
-
-    try:
-        proxy = urlsplit(proxy_url)
-        if (proxy.scheme not in {"http", "socks5"} or not proxy.hostname or not proxy.port
-                or proxy.path not in {"", "/"} or proxy.query or proxy.fragment):
-            raise ValueError
-        session = AiohttpSession(proxy=proxy_url)
-    except ValueError:
-        raise CommandError("در TELEGRAM_PROXY_URL نوع http یا socks5، آدرس و پورت پروکسی را وارد کنید.") from None
-
-    # aiogram logs polling errors. Proxy responses can include connection details.
-    @session.middleware()
-    async def handle_proxy_errors(make_request, bot, method):
-        try:
-            return await make_request(bot, method)
-        except (ProxyConnectionError, ProxyError, ProxyTimeoutError, TelegramNetworkError):
-            raise TelegramNetworkError(method=method, message="پاسخ تلگرام از طریق پروکسی دریافت نشد.") from None
-
-    return session
+from telegram_bot.transport import make_session
 
 
 class Command(BaseCommand):
@@ -74,6 +45,11 @@ class Command(BaseCommand):
             ) from None
         except KeyboardInterrupt:
             pass
+        except CommandError:
+            raise
+        except Exception:
+            logger.error("event=bot.runtime outcome=error")
+            raise CommandError("اجرای ربات با خطای غیرمنتظره متوقف شد.") from None
 
     async def startup_request(self, request, *, check_only):
         while True:

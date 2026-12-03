@@ -5,6 +5,7 @@ from decimal import Decimal
 from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator
 from django.db import models
+from django.db.models.functions import Now
 from django.utils import timezone
 
 from catalog.models import TOMAN_UNIT
@@ -65,8 +66,13 @@ class Order(models.Model):
         PENDING = "pending", "در انتظار پرداخت"
         CONFIRMED = "confirmed", "تأییدشده"
         CANCELLED = "cancelled", "لغوشده"
+        EXPIRED = "expired", "منقضی"
 
     customer = models.ForeignKey(Customer, on_delete=models.PROTECT, related_name="orders", verbose_name="مشتری")
+    plan = models.ForeignKey("catalog.ProductPlan", on_delete=models.PROTECT, null=True, blank=True)
+    attempt_key = models.CharField(max_length=128, null=True, blank=True)
+    reserved_until = models.DateTimeField(null=True, blank=True)
+    payment_unknown = models.BooleanField(default=False)
     number = models.CharField("شمارهٔ سفارش", max_length=80, unique=True)
     product_name = models.CharField("نام محصول در زمان سفارش", max_length=200)
     plan_name = models.CharField("نام پلن در زمان سفارش", max_length=150)
@@ -90,10 +96,20 @@ class Order(models.Model):
                 condition=models.Q(amount__gte=0, discount_amount__gte=0), name="orders_amounts_nonnegative",
             ),
             models.CheckConstraint(
-                condition=models.Q(status__in=["pending", "confirmed", "cancelled"]), name="orders_status_valid",
+                condition=models.Q(status__in=["pending", "confirmed", "cancelled", "expired"]), name="orders_status_valid",
+            ),
+            models.UniqueConstraint(fields=["customer", "attempt_key"], name="orders_unique_purchase_attempt"),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(plan__isnull=True, attempt_key__isnull=True, reserved_until__isnull=True)
+                    | models.Q(plan__isnull=False, attempt_key__isnull=False, reserved_until__isnull=False)
+                ),
+                name="orders_reservation_fields_together",
             ),
         ]
         indexes = [
+            models.Index(fields=["reserved_until"], condition=models.Q(status="pending", payment_unknown=False),
+                         name="orders_expiry_scan_idx"),
             models.Index(
                 fields=["customer", "-placed_at", "-id"], condition=models.Q(status="confirmed"),
                 name="orders_confirmed_history_idx",
@@ -129,3 +145,166 @@ class OrderSettlement(models.Model):
                 name="orders_refund_within_settled",
             ),
         ]
+
+
+class PaymentAttempt(models.Model):
+    """One checkout with one merchant account. An authority can precede the charge ID."""
+
+    class Channel(models.TextChoices):
+        WEB = "web", "فروشگاه وب"
+        TELEGRAM = "telegram", "تلگرام"
+
+    class Status(models.TextChoices):
+        CREATED = "created", "ایجادشده"
+        PENDING = "pending", "در انتظار نتیجه"
+        CONFIRMED = "confirmed", "تأییدشده"
+        FAILED = "failed", "شکست قطعی"
+        REVIEW = "review", "نیازمند بررسی"
+
+    order = models.ForeignKey(Order, on_delete=models.PROTECT, related_name="payment_attempts")
+    attempt_key = models.CharField("کلید تلاش", max_length=128)
+    channel = models.CharField("کانال", max_length=16, choices=Channel)
+    provider = models.CharField("ارائه‌دهنده", max_length=32)
+    environment = models.CharField("محیط", max_length=32)
+    merchant_account = models.CharField("نام داخلی حساب پذیرنده", max_length=128)
+    expected_amount = WholeAmountField("مبلغ مورد انتظار درگاه", max_digits=24, decimal_places=0)
+    expected_unit = models.CharField("واحد مورد انتظار درگاه", max_length=32)
+    provider_reference = models.CharField("شناسهٔ درخواست درگاه", max_length=160, null=True, blank=True)
+    status = models.CharField("وضعیت تلاش", max_length=16, choices=Status, default=Status.CREATED)
+    reason = models.CharField("علت وضعیت", max_length=64, blank=True, default="")
+    created_at = models.DateTimeField("زمان ایجاد", auto_now_add=True)
+    updated_at = models.DateTimeField("آخرین تغییر", auto_now=True)
+
+    class Meta:
+        verbose_name = "تلاش پرداخت"
+        verbose_name_plural = "تلاش‌های پرداخت"
+        constraints = [
+            models.UniqueConstraint(fields=["order", "attempt_key"], name="orders_attempt_key_per_order"),
+            models.UniqueConstraint(
+                fields=["order"], condition=models.Q(status__in=["created", "pending"]),
+                name="orders_one_open_attempt",
+            ),
+            models.UniqueConstraint(
+                fields=["provider", "environment", "merchant_account", "provider_reference"],
+                condition=models.Q(provider_reference__isnull=False), name="orders_attempt_scoped_authority",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    attempt_key__regex=r"\S", provider__regex=r"\S", environment__regex=r"\S",
+                    merchant_account__regex=r"\S", expected_unit__regex=r"\S", expected_amount__gte=0,
+                    channel__in=["web", "telegram"], status__in=["created", "pending", "confirmed", "failed", "review"],
+                ) & (models.Q(provider_reference__isnull=True) | models.Q(provider_reference__regex=r"\S")),
+                name="orders_attempt_valid_fields",
+            ),
+        ]
+
+
+class PaymentReceipt(models.Model):
+    """Verified provider event, including funds requiring financial reconciliation."""
+
+    class Outcome(models.TextChoices):
+        APPLIED = "applied", "ثبت فروش"
+        REVIEW = "review", "نیازمند بررسی مالی"
+
+    order = models.ForeignKey(Order, on_delete=models.PROTECT, related_name="payment_receipts")
+    # Older receipts have only the globally unique shop ledger reference.
+    # New receipts also retain the original identifiers for provider reconciliation.
+    attempt = models.ForeignKey(PaymentAttempt, on_delete=models.PROTECT, null=True, blank=True, related_name="receipts")
+    provider = models.CharField(max_length=32, blank=True, default="", db_default="")
+    environment = models.CharField(max_length=32, blank=True, default="", db_default="")
+    merchant_account = models.CharField(max_length=128, blank=True, default="", db_default="")
+    transaction_reference = models.CharField(max_length=160, null=True, blank=True)
+    reported_customer_id = models.BigIntegerField()
+    reference = models.CharField(max_length=160, unique=True)
+    amount = WholeAmountField(max_digits=18, decimal_places=0)
+    unit = models.CharField(max_length=32)
+    settled_amount = models.DecimalField(max_digits=32, decimal_places=8)
+    settled_unit = models.CharField(max_length=32)
+    settled_at = models.DateTimeField()
+    recorded_at = models.DateTimeField(auto_now_add=True)
+    outcome = models.CharField(max_length=8, choices=Outcome)
+    reason = models.CharField(max_length=160, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["provider", "environment", "merchant_account", "transaction_reference"],
+                condition=models.Q(transaction_reference__isnull=False), name="orders_receipt_scoped_charge",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(attempt__isnull=True, transaction_reference__isnull=True,
+                             provider="", environment="", merchant_account="")
+                    | models.Q(attempt__isnull=False, transaction_reference__isnull=False,
+                               transaction_reference__regex=r"\S", provider__regex=r"\S",
+                               environment__regex=r"\S", merchant_account__regex=r"\S")
+                ),
+                name="orders_receipt_scope_together",
+            ),
+        ]
+
+
+class DeliveryError(models.TextChoices):
+    NETWORK = "network", "اختلال شبکه"
+    RATE_LIMITED = "rate_limited", "محدودیت موقت تلگرام"
+    TELEGRAM_SERVER = "telegram_server", "اختلال سرور تلگرام"
+    FORBIDDEN = "forbidden", "ارسال به خریدار مسدود است"
+    INVALID_DESTINATION = "invalid_destination", "گفت‌وگوی خصوصی در دسترس نیست"
+    INVALID_DELIVERY = "invalid_delivery", "اطلاعات سفارش یا واحد تحویل نیازمند بررسی است"
+    TELEGRAM_REJECTED = "telegram_rejected", "تلگرام ارسال را رد کرد"
+    INVALID_RESPONSE = "invalid_response", "پاسخ تحویل معتبر نیست"
+    FILE_TOO_LARGE = "file_too_large", "اندازهٔ محتوای تحویل بیش از حد مجاز است"
+
+
+class DeliveryJob(models.Model):
+    """Transactional delivery outbox. The worker resolves the sold unit using the order."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "در انتظار تحویل"
+        PROCESSING = "processing", "در حال ارسال"
+        DELIVERED = "delivered", "تحویل شد"
+        FAILED = "failed", "نیاز به پیگیری"
+
+    Error = DeliveryError
+    order = models.OneToOneField(
+        Order, primary_key=True, on_delete=models.PROTECT, related_name="delivery_job", verbose_name="سفارش",
+    )
+    status = models.CharField("وضعیت", max_length=16, choices=Status, default=Status.PENDING)
+    attempts = models.PositiveBigIntegerField("تعداد تلاش‌ها", default=0)
+    automatic_retries = models.PositiveBigIntegerField("تکرارهای خودکار", default=0, db_default=0)
+    queued_at = models.DateTimeField("شروع چرخهٔ تحویل", db_default=Now(), null=True, editable=False)
+    available_at = models.DateTimeField("زمان مجاز شروع تلاش", default=timezone.now)
+    lease_token = models.UUIDField("شناسهٔ تلاش جاری", null=True, editable=False)
+    lease_until = models.DateTimeField("مهلت تلاش جاری", null=True, editable=False)
+    delivered_at = models.DateTimeField("زمان آخرین تحویل موفق", null=True, editable=False)
+    telegram_message_id = models.PositiveBigIntegerField("شناسهٔ آخرین پیام تحویل", null=True, editable=False)
+    last_error = models.CharField("علت آخرین خطا", max_length=32, choices=DeliveryError, blank=True)
+    last_error_at = models.DateTimeField("زمان آخرین خطا", null=True, editable=False)
+
+    class Meta:
+        verbose_name = "کار تحویل"
+        verbose_name_plural = "کارهای تحویل"
+        permissions = [("retry_deliveryjob", "تلاش مجدد برای تحویل ناموفق")]
+        indexes = [
+            models.Index(fields=["available_at", "order"], condition=models.Q(status="pending"),
+                         name="orders_delivery_ready_idx"),
+            models.Index(fields=["lease_until"], condition=models.Q(status="processing"),
+                         name="orders_delivery_lease_idx"),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(status="processing", lease_token__isnull=False, lease_until__isnull=False)
+                | models.Q(status__in=["pending", "delivered", "failed"], lease_token__isnull=True, lease_until__isnull=True),
+                name="orders_delivery_lease_state",
+            ),
+            models.CheckConstraint(
+                condition=(~models.Q(status="delivered") & models.Q(delivered_at__isnull=True, telegram_message_id__isnull=True))
+                | models.Q(delivered_at__isnull=False, telegram_message_id__isnull=False, telegram_message_id__gt=0),
+                name="orders_delivery_message_state",
+            ),
+            models.CheckConstraint(condition=models.Q(last_error__in=["", *DeliveryError.values]),
+                                   name="orders_delivery_safe_error"),
+        ]
+
+    def __str__(self):
+        return f"تحویل سفارش {self.order_id}"

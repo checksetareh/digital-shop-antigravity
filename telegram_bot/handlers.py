@@ -1,47 +1,50 @@
 """Telegram transport for the storefront and private customer account."""
 
+from functools import partial
+from secrets import randbelow
+
 from aiogram import Dispatcher, F
+from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
 from aiogram.types import CallbackQuery, Message, User
-from asgiref.sync import sync_to_async
-from django.db import DEFAULT_DB_ALIAS, close_old_connections, connections
+from aiogram.types.update import UpdateTypeLookupError
+from django.core.cache import cache
+from django.db import close_old_connections
 
+from config.operations import logger, observe
+from catalog.selectors import normalize_product_search
+from orders.delivery import request_redelivery
 from orders.services import get_credit_balance, get_or_update_customer
 
 from .catalog import (
-    ACCOUNT, CATEGORY_SELECTION_PREFIX, HOME, PURCHASES,
-    render_account, render_menu, render_purchases,
+    ACCOUNT, CATEGORY_SELECTION_PREFIX, HOME, MAX_OBJECT_ID, PURCHASES, RESEND_PREFIX,
+    RESULTS, SEARCH, SEARCH_FROM, SEARCH_SELECTION_PREFIX, expired_search, parse_redelivery,
+    render_account, render_menu, render_purchases, search_back, search_prompt, search_results,
 )
+from .menu_threads import MenuThreads
 
 
 UNAVAILABLE_MESSAGE = "این پیام در دسترس نیست. برای باز کردن ویترین /start را بفرستید."
 PRIVATE_ACCOUNT_NOTICE = "حساب من را در گفت‌وگوی خصوصی خودتان با ربات باز کنید."
+PRIVATE_SEARCH_NOTICE = "برای جست‌وجو، ویترین را در گفت‌وگوی خصوصی ربات باز کن."
+SEARCH_TTL = 3600
 
 
 def _purchase_callback(data: str) -> bool:
     return data == PURCHASES or data.startswith(PURCHASES + ":")
 
 
-@sync_to_async
-def _configure_worker_connection():
-    # The ORM worker has its own thread-local wrapper. Keep Django's web settings separate.
-    db = connections[DEFAULT_DB_ALIAS]
-    db.settings_dict = {**db.settings_dict, "CONN_MAX_AGE": 60, "CONN_HEALTH_CHECKS": True}
+async def read_menu(data, *, threads, chat_id, owner=None, search=None):
+    return await threads.run(chat_id, _read_menu, data, owner=owner, search=search)
 
 
-@sync_to_async
-def _close_worker_connection():
-    db = connections[DEFAULT_DB_ALIAS]
-    db.close()
-    db.settings_dict = connections.settings[DEFAULT_DB_ALIAS]
-
-
-@sync_to_async
-def read_menu(data: str, *, owner: User | None = None):
+def _read_menu(data: str, *, owner: User | None = None, search=None):
     # The polling worker doesn't pass through Django's HTTP connection lifecycle.
     close_old_connections()
     try:
+        if search is not None:
+            return search_results(*search)
         if owner is not None:
             customer = get_or_update_customer(
                 telegram_id=owner.id, display_name=owner.full_name, username=owner.username,
@@ -49,7 +52,15 @@ def read_menu(data: str, *, owner: User | None = None):
             if data == ACCOUNT:
                 return render_account(customer, get_credit_balance(customer))
             if _purchase_callback(data):
-                return render_purchases(customer, data)
+                notice = ""
+                if data.startswith(RESEND_PREFIX):
+                    selection = parse_redelivery(data)
+                    if selection:
+                        order_id, page, attempt = selection
+                        if request_redelivery(customer=customer, order_id=order_id, expected_attempts=attempt):
+                            notice = "درخواست دریافت دوباره ثبت شد."
+                        data = f"{PURCHASES}:detail:{order_id}:{page}"
+                return render_purchases(customer, data, notice=notice)
         return render_menu(data)
     finally:
         close_old_connections()
@@ -59,21 +70,78 @@ def _own_private_chat(message: Message, user: User | None) -> bool:
     return user is not None and message.chat.type == "private" and message.chat.id == user.id
 
 
-async def start(message: Message):
+async def _observe_handler(handler, event, data):
+    message = event.message if isinstance(event, CallbackQuery) else event
+    # Inline-only callbacks are acknowledged without a catalog read.
+    chat_id = message.chat.id if message is not None else event.from_user.id
+    data["menu_reader"] = partial(read_menu, threads=data["menu_threads"], chat_id=chat_id)
+    operation = "bot.search" if data["handler"].callback is search_input else "bot.start"
+    if isinstance(event, CallbackQuery):
+        callback = event.data or ""
+        if _purchase_callback(callback):
+            operation = "bot.purchases"
+        elif callback == ACCOUNT:
+            operation = "bot.account"
+        elif callback.startswith((SEARCH, RESULTS)):
+            operation = "bot.search"
+        elif callback == HOME:
+            operation = "bot.home"
+        elif callback.startswith(("catalog:P", "catalog:S", "catalog:product:", "catalog:plan:", CATEGORY_SELECTION_PREFIX)):
+            operation = "bot.selection"
+        else:
+            operation = "bot.catalog"
+    with observe(operation):
+        return await handler(event, data)
+
+
+async def start(message: Message, menu_reader):
     owner = message.from_user if _own_private_chat(message, message.from_user) else None
-    menu = await read_menu(HOME, owner=owner)
+    if owner:
+        cache.delete(_pending_key(message))
+    menu = await menu_reader(HOME, owner=owner)
     await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
 
 
-async def navigate(query: CallbackQuery):
+def _pending_key(message):
+    return f"store-search:{message.bot.id}:{message.chat.id}:input"
+
+
+def _results_key(message, target, token):
+    return f"store-search:{message.bot.id}:{message.chat.id}:{target}:{token}"
+
+
+async def pending_search(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    pending = cache.get(_pending_key(message))
+    return {"search_target": pending} if pending else False
+
+
+async def search_input(message: Message, search_target, menu_reader):
+    target, back = search_target
+    term = " ".join(message.text.split())
+    if not normalize_product_search(term) or len(term) > 200:
+        menu = search_prompt(back, invalid=True)
+    else:
+        cache.delete(_pending_key(message))
+        token = 1 + randbelow(MAX_OBJECT_ID)
+        cache.set(_results_key(message, target, token), (term, back), SEARCH_TTL)
+        menu = await menu_reader(RESULTS, search=(term, token, 1, back))
+    await _edit_menu(message.bot, message.chat.id, target, menu)
+
+
+async def navigate(query: CallbackQuery, menu_reader):
     message = query.message
     data = query.data or ""
     private_page = data == ACCOUNT or _purchase_callback(data)
+    search_page = data.startswith((SEARCH, RESULTS, SEARCH_SELECTION_PREFIX))
     notice = None
     if not isinstance(message, Message):
         notice = UNAVAILABLE_MESSAGE
     elif private_page and not _own_private_chat(message, query.from_user):
         notice = PRIVATE_ACCOUNT_NOTICE
+    elif search_page and not _own_private_chat(message, query.from_user):
+        notice = PRIVATE_SEARCH_NOTICE
     try:
         await query.answer(text=notice, show_alert=notice is not None)
     except TelegramBadRequest as exc:
@@ -83,12 +151,34 @@ async def navigate(query: CallbackQuery):
     if notice is not None:
         return
 
-    if private_page:
-        menu = await read_menu(data, owner=query.from_user)
+    if _own_private_chat(message, query.from_user):
+        pending = cache.get(_pending_key(message))
+        if pending and pending[0] == message.message_id:
+            cache.delete(_pending_key(message))
+    if data == SEARCH or data.startswith(SEARCH_FROM):
+        back = search_back(data)
+        cache.set(_pending_key(message), (message.message_id, back), SEARCH_TTL)
+        menu = search_prompt(back)
+    elif data.startswith(RESULTS):
+        fields = data[len(RESULTS):].split(":")
+        menu = expired_search()
+        if len(fields) == 2 and all(v.isascii() and v.isdecimal() and len(v) <= 19 for v in fields):
+            token, page = map(int, fields)
+            saved = cache.get(_results_key(message, message.message_id, token))
+            if saved and 0 < page <= MAX_OBJECT_ID:
+                term, back = saved
+                menu = await menu_reader(data, search=(term, token, page, back))
+    elif private_page:
+        menu = await menu_reader(data, owner=query.from_user)
     else:
-        menu = await read_menu(data)
+        menu = await menu_reader(data)
+    await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+
+
+async def _edit_menu(bot, chat_id, message_id, menu):
     try:
-        await message.edit_text(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+        await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=menu.text,
+                                    entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
     except TelegramBadRequest as exc:
         # Repeated taps and old, uneditable messages need no further Telegram request.
         detail = exc.message.lower()
@@ -100,16 +190,31 @@ async def navigate(query: CallbackQuery):
 
 
 def create_dispatcher() -> Dispatcher:
-    dispatcher = Dispatcher(disable_fsm=True)
+    threads = MenuThreads()
+    threads.open()  # Executors acquire threads and database connections on first use.
+    dispatcher = Dispatcher(disable_fsm=True, menu_threads=threads)
+    dispatcher.message.middleware(_observe_handler)
+    dispatcher.callback_query.middleware(_observe_handler)
+
+    @dispatcher.update.outer_middleware()
+    async def ignore_unknown_update(handler, event, data):
+        # aiogram's fallback RuntimeWarning embeds the entire unrecognized Update.
+        try:
+            event.event_type
+        except UpdateTypeLookupError:
+            logger.warning("event=telegram.unknown_update outcome=rejected")
+            return UNHANDLED
+        return await handler(event, data)
 
     @dispatcher.startup()
     async def open_catalog():
-        await _configure_worker_connection()
+        threads.open()
 
     @dispatcher.shutdown()
     async def close_catalog():
-        await _close_worker_connection()
+        await threads.close()
 
     dispatcher.message.register(start, CommandStart())
-    dispatcher.callback_query.register(navigate, F.data.startswith(("catalog:", CATEGORY_SELECTION_PREFIX)))
+    dispatcher.message.register(search_input, F.text, pending_search)
+    dispatcher.callback_query.register(navigate, F.data.startswith(("catalog:", CATEGORY_SELECTION_PREFIX, SEARCH_SELECTION_PREFIX)))
     return dispatcher

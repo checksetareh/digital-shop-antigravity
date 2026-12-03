@@ -1,0 +1,20 @@
+{% extends "admin/base_site.html" %}
+
+{% block breadcrumbs %}
+  <div class="breadcrumbs">
+    <a href="{% url 'admin:index' %}">خانه</a> ›
+    <a href="{% url 'admin:orders_deliveryjob_changelist' %}">کارهای تحویل</a> ›
+    <a href="{{ detail }}">سفارش <bdi>{{ number }}</bdi></a>
+  </div>
+{% endblock %}
+{% block content %}
+  <p>واحد فروخته‌شدهٔ سفارش <bdi>{{ number }}</bdi> برای ارسال دوباره به همان خریدار در صف قرار بگیرد؟</p>
+  <form method="post">
+    {% csrf_token %}
+    <input type="hidden" name="token" value="{{ token }}">
+    <div class="submit-row">
+      <input type="submit" class="default" value="تأیید تلاش مجدد">
+      <a href="{{ detail }}">بازگشت به سفارش</a>
+    </div>
+  </form>
+{% endblock %}

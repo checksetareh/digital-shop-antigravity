@@ -3,19 +3,36 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
+from django.core.exceptions import ImproperlyConfigured
 
-from .environment import env_bool, env_list, required_env
+from .environment import env_bool, env_list, env_positive_int, required_env
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-# utf-8-sig also accepts .env files written with a BOM by Windows editors.
-load_dotenv(BASE_DIR / ".env", override=False, encoding="utf-8-sig")
+SHOP_ENVIRONMENT = os.environ.get("SHOP_ENVIRONMENT", "development")
+if SHOP_ENVIRONMENT not in ("development", "staging", "production"):
+    raise ImproperlyConfigured("Invalid SHOP_ENVIRONMENT.")
+deployed = SHOP_ENVIRONMENT != "development"
+default_file = f".env.{SHOP_ENVIRONMENT}" if deployed else ".env"
+env_file = BASE_DIR / os.environ.get("SHOP_ENV_FILE", default_file)
+if "SHOP_ENV_FILE" in os.environ and not env_file.is_file():
+    raise ImproperlyConfigured("SHOP_ENV_FILE must identify a readable environment file.")
+load_dotenv(env_file, override=False, encoding="utf-8-sig")
 
 SECRET_KEY = required_env("DJANGO_SECRET_KEY")
 DEBUG = env_bool("DJANGO_DEBUG", default=False)
-ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost")
+ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "" if deployed else "127.0.0.1,localhost")
+if deployed:
+    if DEBUG or not ALLOWED_HOSTS or "*" in ALLOWED_HOSTS:
+        raise ImproperlyConfigured("Deployment requires DEBUG=False and explicit DJANGO_ALLOWED_HOSTS.")
+    SECURE_SSL_REDIRECT = True
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = env_positive_int("DJANGO_HSTS_SECONDS", 3600)
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = env_bool("DJANGO_HSTS_INCLUDE_SUBDOMAINS")
+    SECURE_HSTS_PRELOAD = env_bool("DJANGO_HSTS_PRELOAD")
 
 INSTALLED_APPS = [
-    "django.contrib.admin",
+    "config.apps.StoreAdminConfig",
     "django.contrib.auth",
     "django.contrib.contenttypes",
     "django.contrib.sessions",
@@ -27,6 +44,7 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    "config.http_monitoring.admin_timing",
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -90,7 +108,31 @@ BOT_STORE_NAME = (
 BOT_WEBSITE_URL = os.environ.get("BOT_WEBSITE_URL", "").strip()
 BOT_SUPPORT_URL = os.environ.get("BOT_SUPPORT_URL", "").strip()
 STORE_CREDIT_ENABLED = env_bool("STORE_CREDIT_ENABLED", default=False)
+STOCK_MASTER_KEY = os.environ.get("STOCK_MASTER_KEY", "").strip()
+RESERVATION_TTL_MINUTES = env_positive_int("RESERVATION_TTL_MINUTES", 10)
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_PROXY_URL = os.environ.get("TELEGRAM_PROXY_URL", "").strip()
 # Phase one has no checkout or payment integration; env cannot enable it.
 PAYMENTS_ENABLED = False
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "http_safe": {"()": "config.http_monitoring.SafeHttpFormatter"},
+        "telegram_safe": {"()": "config.operations.TelegramRuntimeFormatter"},
+        "operation": {"format": "{asctime} {levelname} {message}", "style": "{"},
+    },
+    "handlers": {
+        name: {"class": "logging.StreamHandler", "formatter": name}
+        for name in ("operation", "http_safe", "telegram_safe")
+    },
+    "loggers": {
+        "shop.operations": {"handlers": ["operation"], "level": "INFO", "propagate": False},
+        "aiogram": {"handlers": ["telegram_safe"], "level": "WARNING", "propagate": False},
+        **{
+            name: {"handlers": ["http_safe"], "level": "WARNING", "propagate": False}
+            for name in ("django.request", "django.security", "django.server", "waitress")
+        },
+    },
+}

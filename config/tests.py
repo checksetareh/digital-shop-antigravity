@@ -3,6 +3,8 @@ import os
 import subprocess
 import sys
 from unittest.mock import patch
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
@@ -12,6 +14,29 @@ from .environment import env_bool, env_list, required_env
 
 
 class EnvironmentTests(SimpleTestCase):
+    def test_release_profiles_choose_separate_files_and_secure_cookies(self):
+        for profile in ("staging", "production"):
+            env = {"SHOP_ENVIRONMENT": profile, "DJANGO_ALLOWED_HOSTS": "admin.example.test",
+                   "DJANGO_SECRET_KEY": "fixture", "DB_NAME": "fixture", "DB_USER": "fixture"}
+            with self.subTest(profile=profile), patch.dict(os.environ, env, clear=True), patch("dotenv.load_dotenv") as load:
+                spec = importlib.util.spec_from_file_location("config._release_settings", settings.BASE_DIR / "config/settings.py")
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                self.assertEqual(load.call_args.args[0], settings.BASE_DIR / f".env.{profile}")
+                self.assertTrue(module.SECURE_SSL_REDIRECT and module.CSRF_COOKIE_SECURE and module.SESSION_COOKIE_SECURE)
+                self.assertFalse(module.DEBUG or module.PAYMENTS_ENABLED)
+
+    def test_deployment_fails_closed_for_typo_missing_file_and_debug(self):
+        env = {"DJANGO_SECRET_KEY": "fixture", "DB_NAME": "fixture", "DB_USER": "fixture",
+               "DJANGO_ALLOWED_HOSTS": "admin.example.test", "SHOP_ENVIRONMENT": "staging"}
+        with TemporaryDirectory() as tmp:
+            explicit = Path(tmp) / "settings.env"
+            for change in ({"SHOP_ENVIRONMENT": "unknown"}, {"SHOP_ENV_FILE": str(explicit)}, {"DJANGO_DEBUG": "True"}):
+                with patch.dict(os.environ, env | change, clear=True), patch("dotenv.load_dotenv"):
+                    spec = importlib.util.spec_from_file_location("config._bad_release", settings.BASE_DIR / "config/settings.py")
+                    with self.assertRaises(ImproperlyConfigured):
+                        spec.loader.exec_module(importlib.util.module_from_spec(spec))
+
     def test_missing_required_value_does_not_expose_secrets(self):
         with patch.dict(os.environ, {"PRIVATE_SETTING": " "}):
             with self.assertRaisesMessage(ImproperlyConfigured, "PRIVATE_SETTING"):

@@ -4,6 +4,20 @@
 {% block content_title %}<header class="shop-overview-title"><h1>{{ title }}</h1></header>{% endblock %}
 {% block content %}
   <div id="content-main">
+    {% if operation_cards %}
+      <section class="shop-operations" aria-labelledby="operations-heading">
+        <h2 id="operations-heading">پیگیری عملیات</h2>
+        <div class="shop-operation-links">
+          {% for card in operation_cards %}
+            <a href="{{ card.url }}" class="shop-operation-link">
+              <span>{{ card.label }}</span>
+              <strong>{{ card.count }}</strong>
+              <span class="shop-operation-open">مشاهدهٔ فهرست ←</span>
+            </a>
+          {% endfor %}
+        </div>
+      </section>
+    {% endif %}
     {% for app in app_list %}
       {% if app.app_label == "catalog" %}
         <section aria-labelledby="catalog-heading" class="shop-catalog">

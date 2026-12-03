@@ -2,12 +2,14 @@ from decimal import Decimal
 
 from django.test import TestCase
 
-from catalog.models import Category, Product, ProductPlan
+from catalog.models import Category, Product, ProductPlan, StockUnit
 from catalog.selectors import (
     get_sellable_categories,
     get_sellable_plans,
     get_sellable_products,
+    storefront_products,
 )
+from orders.models import Customer, Order
 
 
 class CatalogSelectorTests(TestCase):
@@ -82,6 +84,40 @@ class CatalogSelectorTests(TestCase):
             products = list(get_sellable_products())
             self.assertEqual(products[0].category.name, "اشتراک")
             self.assertEqual(products[0].sellable_plans, [self.second_plan, self.plan])
+
+    def test_stock_counts_include_only_available_units_and_preserve_empty_plans(self):
+        customer = Customer.objects.create(telegram_id=7_123_456_789, display_name="آزمایشی")
+        for index, status in enumerate((
+            StockUnit.Status.AVAILABLE, StockUnit.Status.AVAILABLE, StockUnit.Status.ARCHIVED,
+            StockUnit.Status.RESERVED, StockUnit.Status.SOLD,
+        )):
+            order = None
+            if status in (StockUnit.Status.RESERVED, StockUnit.Status.SOLD):
+                order = Order.objects.create(
+                    customer=customer, number=f"stock-count-{index}", product_name="تستی",
+                    plan_name="ماهانه", duration_days=30, unit=ProductPlan.PRICE_UNIT, amount=100000,
+                )
+            StockUnit.objects.create(
+                plan=self.plan, kind=StockUnit.Kind.CODE, status=status, order=order,
+                fingerprint=f"{index:064x}", ciphertext="synthetic",
+            )
+        expected = [(self.second_plan.pk, 0), (self.plan.pk, 2)]
+        with self.assertNumQueries(1):
+            plans = get_sellable_plans(self.product.pk)
+            self.assertEqual([(p.pk, p.available_count) for p in plans], expected)
+        with self.assertNumQueries(2):
+            product = get_sellable_products().get(pk=self.product.pk)
+            self.assertEqual([(p.pk, p.available_count) for p in product.sellable_plans], expected)
+        StockUnit.objects.create(plan=self.archived_plan, status=StockUnit.Status.AVAILABLE, kind=StockUnit.Kind.CODE,
+                                 fingerprint="f" * 64, ciphertext="synthetic")
+        with self.assertNumQueries(1):
+            overview = storefront_products().get(pk=self.product.pk)
+            self.assertEqual(overview.available_count, 2)
+            self.assertNotEqual(overview.first_plan_id, overview.last_plan_id)
+        ProductPlan.objects.filter(pk=self.second_plan.pk).archive()
+        overview = storefront_products().get(pk=self.product.pk)
+        self.assertEqual((overview.first_plan_id, overview.last_plan_id, overview.plan_price),
+                         (self.plan.pk, self.plan.pk, self.plan.price))
 
     def test_products_follow_database_display_order(self):
         first = Product.objects.create(

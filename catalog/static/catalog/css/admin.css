@@ -137,6 +137,37 @@ a.shop-add { background: #e4f3ee; padding: 0 10px; border-radius: 6px; font-weig
 #content-related .actionlist li { line-height: 1.7; overflow-wrap: anywhere; }
 
 /* Lists, search and filters */
+.shop-operations { margin-block-end: 26px; }
+.shop-operation-links { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 12px; }
+.shop-operation-link {
+    display: grid; align-content: space-between; gap: 6px; min-width: 0;
+    background: var(--body-bg); border: 1px solid var(--hairline-color);
+    border-block-start: 3px solid var(--teal); border-radius: 9px; padding: 14px;
+    color: var(--body-fg); overflow-wrap: anywhere;
+}
+.shop-operation-link:hover { border-color: var(--teal); }
+.shop-operation-link strong { font-size: 1.65rem; line-height: 1.35; color: var(--navy); }
+.shop-operation-open { font-size: .82rem; }
+.order-financial-summary { margin-block: 0 16px; padding: 10px 14px; background: var(--body-bg); border: 1px solid var(--hairline-color); border-radius: 9px; overflow-x: auto; }
+.order-financial-summary > a { font-weight: 650; color: var(--link-fg); }
+.order-financial-summary table { width: 100%; margin-block: 8px; }
+.order-period-form { display: grid; gap: 6px; padding: 8px 12px; }
+.order-period-form label, .order-period-form input { display: block; min-width: 0; box-sizing: border-box; }
+.order-period-form input, .order-period-form button { min-height: 38px; width: 100%; }
+.model-order .field-number a, .model-deliveryjob .field-order_number a { direction: ltr; unicode-bidi: isolate; overflow-wrap: anywhere; }
+@media (max-width: 767px) {
+    .shop-operation-links { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .model-order #result_list .field-number, .model-deliveryjob #result_list .field-order_number {
+        position: sticky; inset-inline-start: 0; z-index: 1; background: var(--body-bg);
+        white-space: normal; min-width: 6.5rem; max-width: 9rem;
+    }
+    .model-order #result_list :is(.column-placed_at, .field-placed_at, .column-delivery_state, .field-delivery_state),
+    .model-deliveryjob #result_list :is(.column-attempts, .field-attempts, .column-available_at, .field-available_at,
+                                      .column-delivered_at, .field-delivered_at, .column-error_label, .field-error_label) {
+        display: none;
+    }
+    .model-deliveryjob #result_list .field-retry_link a { display: inline-block; padding: 8px 2px; }
+}
 .object-tools, [dir=rtl] .object-tools { float: none; display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; padding: 0; }
 .object-tools:empty { display: none; }
 .object-tools li, [dir=rtl] .object-tools li + li { margin: 0; padding: 0; height: auto; }

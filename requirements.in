@@ -1,5 +1,8 @@
 Django>=5.2.8,<5.3
 aiogram[proxy]>=3,<4
+emoji>=2,<3
 psycopg[binary]>=3.2,<4
 python-dotenv>=1,<2
 Pillow
+cryptography>=50,<51
+waitress>=3.0.2,<4

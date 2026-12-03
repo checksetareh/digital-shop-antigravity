@@ -25,3 +25,13 @@ def env_bool(name, default=False):
 
 def env_list(name, default=""):
     return [part.strip() for part in os.environ.get(name, default).split(",") if part.strip()]
+
+
+def env_positive_int(name, default):
+    try:
+        value = int(os.environ.get(name, default))
+        if value > 0:
+            return value
+    except ValueError:
+        pass
+    raise ImproperlyConfigured(f"{name} must be a positive integer.")

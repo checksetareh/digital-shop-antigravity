@@ -20,6 +20,10 @@ private_media/
 backups/
 *.dump
 *.backup
+*.sql
+*.sql.gz
+*.pgpass
+pgpass.conf
 *.log
 
 # Generated static files

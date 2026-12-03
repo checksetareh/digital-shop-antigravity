@@ -1,0 +1,20 @@
+{% extends "admin/base_site.html" %}
+{% block breadcrumbs %}
+  <div class="breadcrumbs"><a href="{% url 'admin:index' %}">خانه</a> › <a href="{% url 'admin:catalog_stockunit_changelist' %}">واحدهای موجودی</a> › ثبت گروهی کد</div>
+{% endblock %}
+{% block content %}
+  {% if errors %}<ul class="errorlist" role="alert">{% for error in errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+  <form method="post">
+    {% csrf_token %}
+    {% if token %}
+      <h2>پیش‌نمایش ثبت</h2>
+      <p>{{ plan }} · {{ count }} واحد آزاد · کدها پوشیده‌اند.</p>
+      <input type="hidden" name="confirm" value="{{ token }}">
+      <div class="submit-row"><input type="submit" class="default" value="تأیید و ثبت"><a href="{% url 'admin:catalog_stockunit_import' %}">بازگشت</a></div>
+    {% else %}
+      <p>تا ۲۰۰ کد برای یک پلن وارد کنید. ثبت نهایی همهٔ ردیف‌ها پس از تأیید پیش‌نمایش انجام می‌شود.</p>
+      {{ form.as_p }}
+      <div class="submit-row"><input type="submit" class="default" value="پیش‌نمایش"></div>
+    {% endif %}
+  </form>
+{% endblock %}

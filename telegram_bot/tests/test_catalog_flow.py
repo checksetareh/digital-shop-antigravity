@@ -1,6 +1,7 @@
 """Exercise real aiogram routing and Django admin against synthetic test data."""
 
 import asyncio
+import base64
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -11,15 +12,19 @@ from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetMe, SendMessage
 from aiogram.types import CallbackQuery, Chat, InlineKeyboardButton, Message, MessageEntity, Update, User
-from asgiref.sync import sync_to_async
 from django.apps import apps
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
 from django.db import connection
 from django.test import TransactionTestCase, override_settings
 from django.urls import reverse
 
-from catalog.models import Category, Product, ProductPlan
-from orders.models import CreditEntry, Customer, Order, OrderSettlement
+from catalog.models import Category, Product, ProductPlan, StockUnit
+from catalog.stock import create_stock_unit
+from orders.delivery import claim_delivery, fail_delivery, finish_delivery
+from orders.models import CreditEntry, Customer, DeliveryJob, Order, OrderSettlement
+from orders.payments import VerifiedPayment, finalize_payment
+from orders.reservations import start_purchase
 from orders.services import record_credit
 from telegram_bot import handlers
 
@@ -163,6 +168,9 @@ class CatalogBotFlowTests(TransactionTestCase):
     def buttons(self, menu):
         return [button for row in menu.reply_markup.inline_keyboard for button in row]
 
+    def names_before_stock_labels(self, menu):
+        return [button.text.rsplit(" · ", 1)[0] for button in self.buttons(menu)]
+
     def find_button(self, menu, label):
         matches = [button for button in self.buttons(menu) if label in button.text]
         self.assertEqual(len(matches), 1, (label, [button.text for button in self.buttons(menu)]))
@@ -220,8 +228,8 @@ class CatalogBotFlowTests(TransactionTestCase):
 
     def test_start_lists_products_and_single_sellable_plan_opens_summary(self):
         home = self.start()
-        self.assertEqual(self.find_button(home, self.product.name).text, self.product.name)
-        self.assertNotIn(self.category.name, [button.text for button in self.buttons(home)])
+        self.assertEqual(self.find_button(home, self.product.name).text, f"{self.product.name} · ناموجود")
+        self.assertNotIn(self.category.name, self.names_before_stock_labels(home))
         summary = self.tap(home, self.product.name)
         self.assertIn(self.product.name, summary.text)
         self.assert_summary(summary, self.plan.name, "۱۰۰٬۰۰۰", "۳۰")
@@ -254,7 +262,7 @@ class CatalogBotFlowTests(TransactionTestCase):
     @override_settings(BOT_WEBSITE_URL="https://shop.example.com", BOT_SUPPORT_URL="https://t.me/ExampleHelp")
     def test_home_previews_first_three_sellable_products_and_opens_all_in_place(self):
         products = [self.product]
-        footer = [["👤 حساب من"], ["🌐 سایت فروشگاه", "💬 پشتیبانی"]]
+        footer = [["🔎 جست‌وجوی محصول"], ["👤 حساب من"], ["🌐 سایت فروشگاه", "💬 پشتیبانی"]]
         for order in range(1, 4):
             item = Product.objects.create(
                 category=self.category, name=f"گزینه {order}", slug=f"item-{order}",
@@ -264,7 +272,7 @@ class CatalogBotFlowTests(TransactionTestCase):
             products.append(item)
             home = self.start()
             labels = [[button.text for button in row] for row in home.reply_markup.inline_keyboard]
-            expected = [[product.name] for product in products[:3]] + footer
+            expected = [[f"{product.name} · ناموجود"] for product in products[:3]] + footer
             if len(products) > 3:
                 expected.insert(0, ["🛍️ همهٔ محصولات"])
             self.assertEqual(labels, expected)
@@ -277,6 +285,67 @@ class CatalogBotFlowTests(TransactionTestCase):
         self.assert_summary(detail, "کوتاه", "۲۵٬۰۰۰", "۳")
         self.assertEqual(self.tap(detail, "↩️ بازگشت").reply_markup, listing.reply_markup)
         self.assertEqual(self.tap(detail, "🏠 خانه").reply_markup, home.reply_markup)
+
+    def type_search(self, text):
+        message = Message(
+            message_id=self.update_id + 100, date=datetime.now(timezone.utc),
+            chat=Chat(id=self.chat_id, type="private"), from_user=self.telegram_user, text=text,
+        )
+        return self.feed(message=message)
+
+    def test_search_matches_catalog_spelling_and_restores_result_and_browse_pages(self):
+        long_name = "پلن كاربري‌۱۲ Pro " + "آزمایشی " * 12 + "تیمی"
+        for n in range(10):
+            product = Product.objects.create(
+                category=self.category, name=f"پلن كاربري‌۱۲ Pro {n}" if n else long_name,
+                slug=f"search-{n}", sort_order=n,
+            )
+            ProductPlan.objects.create(product=product, name="ماهانه", duration_days=30, price=350000)
+        home = self.start()
+        listing = self.tap(self.tap(home, "همهٔ محصولات"), "بعدی")
+        self.tap(listing, "جست‌وجوی محصول")
+        [results] = self.type_search("کاربری ١2 pro")
+        self.assertIsInstance(results, EditMessageText)
+        self.assertEqual(results.message_id, 100)
+        self.assertIn("کاربری ١2 pro", results.text)
+        self.assertIn("صفحهٔ ۱ از ۲", results.text)
+        self.assertIn(long_name, results.text)
+        second = self.tap(results, "بعدی")
+        prompt = self.tap(second, "جست‌وجوی محصول")
+        self.assertEqual(self.tap(prompt, "↩️ بازگشت").reply_markup, second.reply_markup)
+        self.tap(second, "جست‌وجوی محصول")
+        [nested] = self.type_search("عبارت تازه")
+        self.assertEqual(self.tap(nested, "↩️ بازگشت").text, second.text)
+        product_button = self.find_button(second, "كاربري‌۱۲ Pro 9")
+        self.assertLessEqual(len(product_button.callback_data.encode()), 64)
+        detail = self.callback(product_button.callback_data)
+        self.assertIn("۳۵۰٬۰۰۰ تومان", detail.text)
+        restored = self.tap(detail, "↩️ بازگشت")
+        self.assertEqual(restored.text, second.text)
+        self.assertEqual(restored.reply_markup, second.reply_markup)
+        first = self.tap(restored, "قبلی")
+        self.assertEqual(self.tap(first, "↩️ بازگشت").reply_markup, listing.reply_markup)
+        product.is_active = False
+        product.save(update_fields=["is_active"])
+        self.assertIn("دسترس نیست", self.callback(product_button.callback_data).text)
+
+    def test_search_empty_invalid_input_isolation_and_old_buttons(self):
+        home = self.start()
+        self.tap(home, "جست‌وجوی محصول")
+        self.assertIn("۲۰۰", self.type_search("x" * 201)[0].text)
+        [empty] = self.type_search("پیدا نمی‌شود")
+        self.assertIn("پیدا نشد", empty.text)
+        self.assertEqual(self.tap(empty, "↩️ بازگشت").reply_markup, home.reply_markup)
+        self.tap(home, "جست‌وجوی محصول")
+        self.tap(home, "👤 حساب من")
+        self.assertEqual(self.type_search("موسیقی"), [])
+        self.tap(home, "جست‌وجوی محصول")
+        self.chat_id += 1
+        self.telegram_user = User(id=self.chat_id, is_bot=False, first_name="کاربر دیگر")
+        self.assertEqual(self.type_search("پیام دیگر"), [])
+        expired = self.callback("catalog:results:9000000000:1")
+        self.assertIn("به پایان", expired.text)
+        self.assertIsNotNone(self.find_button(expired, "جست‌وجوی محصول"))
 
     def test_home_contact_links_have_exact_urls_and_are_independently_optional(self):
         website = "https://shop.example.com:8443/store/?source=telegram#plans"
@@ -402,6 +471,121 @@ class CatalogBotFlowTests(TransactionTestCase):
         )
         return Order.objects.create(**(fields | overrides))
 
+    def make_delivery_order(self):
+        owner = Customer.objects.create(telegram_id=self.chat_id, display_name="خریدار آزمایشی")
+        self.plan.activation_guide = "راهنمای ساختگی و محرمانهٔ تست"
+        self.plan.save(update_fields=["activation_guide"])
+        unit = create_stock_unit(plan=self.plan, kind=StockUnit.Kind.CODE, payload="TEST-PRIVATE-CODE")
+        order = start_purchase(customer=owner, plan=self.plan, attempt_key="purchase-history")
+        finalize_payment(VerifiedPayment(
+            order_id=order.pk, customer_id=owner.pk, reference="test-history-receipt",
+            amount=order.amount, unit=order.unit, settled_amount=order.amount, settled_unit=order.unit,
+            settled_at=datetime.now(timezone.utc),
+        ))
+        return order, unit
+
+    @override_settings(
+        STOCK_MASTER_KEY=base64.urlsafe_b64encode(b"h" * 32).decode("ascii"),
+        BOT_SUPPORT_URL="https://t.me/ShopTestSupport",
+    )
+    def test_delivery_status_and_owner_only_private_redelivery(self):
+        order, unit = self.make_delivery_order()
+        account = self.tap(self.start(), "👤 حساب من")
+        listing = self.tap(account, "🧾 خریدهای من")
+        detail = self.tap(listing, self.product.name)
+        self.assertIn("پرداخت تأیید شد · در انتظار تحویل", listing.text)
+        self.assertIn("پرداخت تأیید شد · در انتظار تحویل", detail.text)
+        self.assertFalse(any(b.text == "💬 پشتیبانی" for b in self.buttons(detail)))
+        self.assertFalse(any("دریافت دوباره" in b.text for b in self.buttons(detail)))
+        first = claim_delivery()
+        self.assertIn("پرداخت تأیید شد · در حال ارسال", self.tap(listing, self.product.name).text)
+        finish_delivery(first, message_id=10)
+        self.assertIn("تحویل شد", self.tap(account, "🧾 خریدهای من").text)
+        delivered = self.tap(listing, self.product.name)
+        self.assertIn("تحویل شد · دریافت دوباره", delivered.text)
+        old_button = self.find_button(delivered, "دریافت دوباره").callback_data
+        self.assertLessEqual(len(old_button.encode()), 64)
+
+        query = self.make_callback(old_button, "group-resend", chat=Chat(id=-456, type="supergroup"))
+        methods = self.feed(callback_query=query)
+        self.assertEqual([type(method) for method in methods], [AnswerCallbackQuery])
+        self.assertIn("خصوصی", methods[0].text)
+        original_user = self.telegram_user
+        self.chat_id += 1
+        self.telegram_user = User(id=self.chat_id, first_name="مشتری دیگر", is_bot=False)
+        denied = self.callback(old_button)
+        self.assertIn("این خرید در دسترس نیست", denied.text)
+        self.assertNotIn(order.number, denied.text)
+        self.assertEqual(DeliveryJob.objects.get(pk=order.pk).status, DeliveryJob.Status.DELIVERED)
+        self.chat_id = original_user.id
+        self.telegram_user = original_user
+
+        queued = self.callback(old_button)
+        self.assertIn("در انتظار تحویل", queued.text)
+        self.assertFalse(any("دریافت دوباره" in b.text for b in self.buttons(queued)))
+        second = claim_delivery()
+        fail_delivery(second, DeliveryJob.Error.FORBIDDEN)
+        failed = self.callback(old_button)
+        self.assertIn("نیاز به پیگیری", failed.text)
+        for view in (failed, self.tap(account, "🧾 خریدهای من")):
+            self.assertIn(f"شمارهٔ سفارش · {order.number}", view.text)
+            self.assertEqual(self.find_button(view, "💬 پشتیبانی").url, "https://t.me/ShopTestSupport")
+        current = self.find_button(failed, "دریافت دوباره").callback_data
+        self.assertNotEqual(old_button, current)
+        self.assertIn("در انتظار تحویل", self.callback(current).text)
+        self.assertEqual(DeliveryJob.objects.count(), 1)
+        unit.refresh_from_db()
+        self.assertEqual((unit.order_id, unit.status), (order.pk, StockUnit.Status.SOLD))
+        for view in (listing, detail, delivered, queued, failed, denied):
+            self.assertNotIn("TEST-PRIVATE-CODE", view.text)
+            self.assertNotIn(self.plan.activation_guide, view.text)
+
+    @override_settings(
+        STOCK_MASTER_KEY=base64.urlsafe_b64encode(b"h" * 32).decode("ascii"),
+        BOT_SUPPORT_URL="https://t.me/ShopTestSupport",
+    )
+    def test_second_payment_flag_shows_support_and_order_number_for_owner(self):
+        order, _ = self.make_delivery_order()
+        finalize_payment(VerifiedPayment(
+            order_id=order.pk, customer_id=order.customer_id, reference="test-extra-charge",
+            amount=order.amount, unit=order.unit, settled_amount=order.amount, settled_unit=order.unit,
+            settled_at=datetime.now(timezone.utc),
+        ))
+        account = self.tap(self.start(), "👤 حساب من")
+        listing = self.tap(account, "🧾 خریدهای من")
+        detail = self.tap(listing, self.product.name)
+        for view in (listing, detail):
+            self.assertIn("نیازمند بررسی مالی", view.text)
+            self.assertIn(f"شمارهٔ سفارش · {order.number}", view.text)
+            self.assertEqual(self.find_button(view, "💬 پشتیبانی").url, "https://t.me/ShopTestSupport")
+        with override_settings(BOT_SUPPORT_URL="https://t.me/joinchat"):
+            no_support = self.tap(listing, self.product.name)
+        self.assertIn(order.number, no_support.text)
+        self.assertFalse(any(button.url for button in self.buttons(no_support)))
+
+    @override_settings(STOCK_MASTER_KEY=base64.urlsafe_b64encode(b"h" * 32).decode("ascii"))
+    def test_delivery_admin_is_read_only_and_limits_fields_to_tracking(self):
+        order, unit = self.make_delivery_order()
+        fail_delivery(claim_delivery(), DeliveryJob.Error.FORBIDDEN)
+        list_url = reverse("admin:orders_deliveryjob_changelist")
+        detail_url = reverse("admin:orders_deliveryjob_change", args=[order.pk])
+        staff = get_user_model().objects.create_user(username="delivery-test-staff", is_staff=True)
+        self.client.force_login(staff)
+        self.assertEqual(self.client.get(list_url).status_code, 403)
+        staff.user_permissions.add(Permission.objects.get(content_type__app_label="orders", codename="view_deliveryjob"))
+        for url in (list_url, detail_url):
+            response = self.client.get(url)
+            self.assertContains(response, order.number)
+            self.assertContains(response, "نیاز به پیگیری")
+            self.assertContains(response, DeliveryJob.Error.FORBIDDEN.label)
+            for secret in ("TEST-PRIVATE-CODE", unit.ciphertext, unit.fingerprint, self.plan.activation_guide):
+                self.assertNotContains(response, secret)
+        self.client.force_login(self.admin_user)
+        for path in (detail_url, reverse("admin:orders_deliveryjob_delete", args=[order.pk]),
+                     reverse("admin:orders_deliveryjob_add")):
+            self.assertEqual(self.client.post(path, {"status": "pending"}).status_code, 403)
+        self.assertEqual(DeliveryJob.objects.get(pk=order.pk).status, DeliveryJob.Status.FAILED)
+
     def test_purchase_snapshot_survives_catalog_price_name_and_archive_changes(self):
         self.plan.price = Decimal("350000")
         self.plan.save(update_fields=["price"])
@@ -422,6 +606,7 @@ class CatalogBotFlowTests(TransactionTestCase):
         self.product.save(update_fields=["name"])
         listing = self.tap(account, "🧾 خریدهای من")
         before_archive = self.tap(listing, order.product_name)
+        self.assertIn("سابقهٔ تحویل ثبت نشده است", before_archive.text)
         self.assertIn("مبلغ سفارش · ۳۵۰٬۰۰۰ تومان", before_archive.text)
         self.assertNotIn("۴۲۰٬۰۰۰", before_archive.text)
         self.admin_action(self.product, "archive_selected")
@@ -539,7 +724,7 @@ class CatalogBotFlowTests(TransactionTestCase):
             product=other, name="اشتراک کوتاه", price=99, duration_days=7,
         )
         home = self.start()
-        rows = [row for row in home.reply_markup.inline_keyboard if row[0].text == self.product.name]
+        rows = [row for row in home.reply_markup.inline_keyboard if row[0].text == f"{self.product.name} · ناموجود"]
         self.assertEqual([len(row) for row in rows], [1, 1])
         first, second = [row[0].callback_data for row in rows]
         self.assertNotEqual(first, second)
@@ -557,8 +742,8 @@ class CatalogBotFlowTests(TransactionTestCase):
         monthly_button = self.find_button(choices, self.plan.name)
         yearly_button = self.find_button(choices, yearly.name)
         self.assertLess(self.buttons(choices).index(yearly_button), self.buttons(choices).index(monthly_button))
-        self.assertEqual(monthly_button.text, f"{self.plan.name} · ۳۰ روزه · ۱۰۰٬۰۰۰ تومان")
-        self.assertEqual(yearly_button.text, f"{yearly.name} · ۳۶۵ روزه · ۸۹۰٬۰۰۰ تومان")
+        self.assertEqual(monthly_button.text, f"{self.plan.name} · ۳۰ روزه · ۱۰۰٬۰۰۰ تومان · ناموجود")
+        self.assertEqual(yearly_button.text, f"{yearly.name} · ۳۶۵ روزه · ۸۹۰٬۰۰۰ تومان · ناموجود")
         rows = choices.reply_markup.inline_keyboard
         self.assertIn([monthly_button], rows)
         self.assertIn([yearly_button], rows)
@@ -658,7 +843,7 @@ class CatalogBotFlowTests(TransactionTestCase):
         self.assertEqual(self.tap(detail, "↩️ بازگشت").reply_markup, all_page_two.reply_markup)
         self.assertEqual(self.tap(all_page_two, "🏠 خانه").reply_markup, home.reply_markup)
         page = self.callback(f"catalog:category:{category.pk}:2")
-        names = [button.text for button in self.buttons(page)]
+        names = self.names_before_stock_labels(page)
         book_names = {book.name for book in books}
         self.assertEqual([name for name in names if name in book_names], [books[8].name, books[9].name])
         self.assertNotIn(self.product.name, names)
@@ -699,14 +884,14 @@ class CatalogBotFlowTests(TransactionTestCase):
         stale_plan = self.assert_unavailable(plan_button.callback_data, plans)
         recovered = self.tap(stale_plan, "بازگشت")
         self.find_button(recovered, remaining.name)
-        self.assertNotIn(other.name, [button.text for button in self.buttons(recovered)])
+        self.assertNotIn(other.name, self.names_before_stock_labels(recovered))
 
         self.product.category = other_category
         self.product.save(update_fields=["category"])
         stale_product = self.assert_unavailable(product_button.callback_data, page)
         scoped = self.tap(stale_product, "بازگشت")
         self.find_button(scoped, remaining.name)
-        self.assertNotIn(self.product.name, [button.text for button in self.buttons(scoped)])
+        self.assertNotIn(self.product.name, self.names_before_stock_labels(scoped))
 
         self.admin_action(self.category, "archive_selected")
         archived = self.assert_unavailable(product_button.callback_data, page)
@@ -722,7 +907,7 @@ class CatalogBotFlowTests(TransactionTestCase):
         self.assertEqual(unavailable.text, "این محصول فعلاً در دسترس نیست")
         self.assert_unavailable(self.find_button(choices, self.plan.name).callback_data, choices)
         returned = self.tap(unavailable, "بازگشت")
-        self.assertNotIn(self.product.name, [button.text for button in self.buttons(returned)])
+        self.assertNotIn(self.product.name, self.names_before_stock_labels(returned))
         self.assertEqual(returned.reply_markup, self.start().reply_markup)
         self.admin_action(self.product, "restore_selected")
         restored = self.callback(old_product.callback_data, source=home)
@@ -773,7 +958,7 @@ class CatalogBotFlowTests(TransactionTestCase):
             product=self.product, name="پلن بایگانی", price=75000, duration_days=20, is_active=False,
         )
         home = self.start()
-        names = [button.text for button in self.buttons(home)]
+        names = self.names_before_stock_labels(home)
         self.assertNotIn(hidden.name, names)
         self.assertNotIn(empty.name, names)
         summary = self.tap(home, self.product.name)
@@ -785,7 +970,7 @@ class CatalogBotFlowTests(TransactionTestCase):
         self.admin_action(self.product, "archive_selected")
         empty = self.start()
         self.assertEqual(empty.text, "فعلاً محصولی برای نمایش نداریم")
-        self.assertNotIn(self.product.name, [button.text for button in self.buttons(empty)])
+        self.assertNotIn(self.product.name, self.names_before_stock_labels(empty))
         self.assertNotIn("🛍️ همهٔ محصولات", [button.text for button in self.buttons(empty)])
         for data in (
             "catalog:", "catalog:unknown", "catalog:home:extra",
@@ -800,7 +985,7 @@ class CatalogBotFlowTests(TransactionTestCase):
                 self.assertEqual(returned.reply_markup, empty.reply_markup)
         self.admin_action(self.product, "restore_selected")
         refreshed = self.tap(empty, "🏠 خانه")
-        self.assertEqual(self.find_button(refreshed, self.product.name).text, self.product.name)
+        self.assertEqual(self.find_button(refreshed, self.product.name).text, f"{self.product.name} · ناموجود")
 
     def test_callbacks_without_catalog_data_are_safely_ignored(self):
         for data in (None, "", "unrelated:action"):
@@ -821,12 +1006,12 @@ class CatalogBotFlowTests(TransactionTestCase):
 
         stack = ExitStack()
 
-        @sync_to_async
         def watch_worker_queries():
             stack.enter_context(connection.execute_wrapper(record_tables))
 
-        self.runner.run(watch_worker_queries())
-        self.addCleanup(lambda: self.runner.run(sync_to_async(stack.close)()))
+        workers = self.dispatcher["menu_threads"]
+        self.runner.run(workers.run(self.chat_id, watch_worker_queries))
+        self.addCleanup(lambda: self.runner.run(workers.run(self.chat_id, stack.close)))
         home = self.start()
         self.tap(home, self.product.name)
         account = self.tap(home, "👤 حساب من")
@@ -852,26 +1037,37 @@ class CatalogBotFlowTests(TransactionTestCase):
         self.assertEqual(read.await_count, 3)
 
     def test_worker_reuses_connection_for_fresh_reads_and_closes_it_at_shutdown(self):
-        @sync_to_async
         def worker_connection():
             return connection.connection
 
+        workers = self.dispatcher["menu_threads"]
         home = self.start()
-        raw = self.runner.run(worker_connection())
+        raw = self.runner.run(workers.run(self.chat_id, worker_connection))
         self.assertIsNotNone(raw)
         self.plan.price = Decimal("350000")
         self.plan.save(update_fields=["price"])
         summary = self.tap(home, self.product.name)
         self.assert_summary(summary, self.plan.name, "۳۵۰٬۰۰۰", "۳۰")
-        self.assertIs(self.runner.run(worker_connection()), raw)
+        self.assertIs(self.runner.run(workers.run(self.chat_id, worker_connection)), raw)
         self.assertEqual(
             (connection.settings_dict["CONN_MAX_AGE"], connection.settings_dict["CONN_HEALTH_CHECKS"]),
             self.web_connection_options,
         )
 
+        def backend():
+            connection.ensure_connection()
+            return connection.connection
+
+        async def open_all():
+            return await asyncio.gather(*(workers.run(self.chat_id + i, backend) for i in range(8)))
+
+        connections_used = self.runner.run(open_all())
+        self.assertIs(connections_used[0], raw)
+        self.assertEqual(len({db.info.backend_pid for db in connections_used}), 4)
+        for i in range(4):
+            self.assertIs(connections_used[i], connections_used[i + 4])
         self.worker_lifecycle.close()
-        self.assertTrue(raw.closed)
-        self.assertIsNone(self.runner.run(worker_connection()))
+        self.assertTrue(all(db.closed for db in connections_used))
 
     def test_uneditable_message_is_acknowledged_once_without_sending_a_copy(self):
         home = self.start()
