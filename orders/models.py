@@ -214,6 +214,7 @@ class PaymentReceipt(models.Model):
     environment = models.CharField(max_length=32, blank=True, default="", db_default="")
     merchant_account = models.CharField(max_length=128, blank=True, default="", db_default="")
     transaction_reference = models.CharField(max_length=160, null=True, blank=True)
+    bank_reference = models.CharField("مرجع بانکی", max_length=160, blank=True, default="", db_default="")
     reported_customer_id = models.BigIntegerField()
     reference = models.CharField(max_length=160, unique=True)
     amount = WholeAmountField(max_digits=18, decimal_places=0)

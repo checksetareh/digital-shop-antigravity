@@ -73,6 +73,7 @@ def main():
                            DJANGO_SECRET_KEY=secrets.token_urlsafe(64), DJANGO_ALLOWED_HOSTS="admin.example.test",
                            DJANGO_HSTS_SECONDS="31536000", DJANGO_HSTS_INCLUDE_SUBDOMAINS="True",
                            DJANGO_HSTS_PRELOAD="True", TELEGRAM_BOT_TOKEN="", TELEGRAM_PROXY_URL="",
+                           ZIBAL_SANDBOX_ENABLED="False",
                            DB_HOST="127.0.0.1", DB_NAME="unused_deploy_check", DB_USER="unused",
                            DB_PASSWORD="", STOCK_MASTER_KEY="")
         manage("check", "--deploy", "--fail-level", "WARNING", env=sandbox_env)

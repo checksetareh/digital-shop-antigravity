@@ -100,6 +100,7 @@ class EnvironmentTests(SimpleTestCase):
             "DB_NAME": "example_database",
             "DB_USER": "example_user",
             "TELEGRAM_BOT_TOKEN": "",
+            "ZIBAL_SANDBOX_ENABLED": "False",
             "PAYMENTS_ENABLED": "True",
             "STORE_NAME": "نام قبلی",
             "BOT_STORE_NAME": "فروشگاه آزمایشی",

@@ -46,11 +46,13 @@ class PaymentAttemptAdmin(SalesReadOnlyAdmin):
     list_filter = ("channel", "status")
     list_select_related = ("order",)
     ordering = ("-pk",)
-    search_fields = ("order__number__exact", "provider_reference__exact", "receipts__transaction_reference__exact")
+    search_fields = ("order__number__exact", "provider_reference__exact", "receipts__transaction_reference__exact",
+                     "receipts__bank_reference__exact")
     list_per_page = 50
     fields = readonly_fields = (
         "order_number", "channel", "provider", "environment", "merchant_account", "status", "reason",
-        "expected_amount", "expected_unit", "provider_reference", "charge_references", "created_at", "updated_at",
+        "expected_amount", "expected_unit", "provider_reference", "charge_references", "bank_references",
+        "created_at", "updated_at",
     )
 
     @admin.display(description="شمارهٔ سفارش")
@@ -60,6 +62,11 @@ class PaymentAttemptAdmin(SalesReadOnlyAdmin):
     @admin.display(description="مراجع تراکنش")
     def charge_references(self, attempt):
         return "، ".join(attempt.receipts.order_by("pk").values_list("transaction_reference", flat=True)) or "—"
+
+    @admin.display(description="مراجع بانکی")
+    def bank_references(self, attempt):
+        references = attempt.receipts.exclude(bank_reference="").order_by("pk").values_list("bank_reference", flat=True)
+        return "، ".join(references) or "—"
 
 
 class FinancialReviewFilter(admin.SimpleListFilter):

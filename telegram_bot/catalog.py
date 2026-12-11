@@ -59,10 +59,19 @@ _TELEGRAM_ROUTES = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
+class PlanSelection:
+    plan_id: int
+    price: Decimal
+    back: str
+    quoted_price: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class CatalogMenu:
     text: str
     markup: InlineKeyboardMarkup
     entities: list[MessageEntity] | None = None
+    selection: PlanSelection | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +182,10 @@ def _button(text: str, callback: str) -> InlineKeyboardButton:
 
 def _navigation(back):
     return [_button(BACK, back), _button(HOME_LABEL, HOME)]
+
+
+def render_zibal_notice(text, back=HOME):
+    return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=[_navigation(back)]))
 
 
 def render_account(customer: Customer, balance: Decimal | None) -> CatalogMenu:
@@ -516,7 +529,8 @@ def _summary(plan, store_page, plan_page, quoted_price=None):
         _delivery_methods([plan]), f"راهنمای فعال‌سازی · {guide}" if guide else "",
     )
     bold = MessageEntity(type="bold", offset=_text_length(name_prefix), length=_text_length(plan.product.name))
-    return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=[_navigation(back)]), [bold])
+    return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=[_navigation(back)]), [bold],
+                       PlanSelection(plan.pk, plan.price, back, quoted_price))
 
 
 def _available_plans(product_id, store_page):

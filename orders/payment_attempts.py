@@ -6,17 +6,19 @@ from hashlib import sha256
 import json
 
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
+from django.db.models import F
 from django.utils import timezone
 
 from config.operations import observe
 from .models import Order, PaymentAttempt, PaymentReceipt
-from .payment_adapters import CreationRejected, GatewayResult, PaymentAdapter
+from .payment_adapters import CreationRejected, CreationUncertain, GatewayResult, PaymentAdapter
 from .payments import ReceiptConflict, VerifiedPayment, _record_verified
 
 
 Status = PaymentAttempt.Status
 OPEN = (Status.CREATED, Status.PENDING)
+RETRYABLE_VERIFY_REASONS = {"callback_track_mismatch", "verify_unknown", "already_verified", "invalid_verify_response"}
 
 
 def _scope(adapter):
@@ -71,6 +73,10 @@ def start_attempt(*, order_id, attempt_key, adapter: PaymentAdapter):
     # An outer transaction would keep locks and an uncommitted attempt across I/O.
     with transaction.atomic(durable=True):
         order = Order.objects.select_for_update().get(pk=order_id)
+        # Restricted adapters authorize the persisted order even on a replay.
+        require_order = getattr(adapter, "require_order", None)
+        if require_order is not None:
+            require_order(order)
         attempt = order.payment_attempts.filter(attempt_key=attempt_key).first()
         if attempt:
             _check_scope(attempt, adapter)
@@ -90,6 +96,11 @@ def start_attempt(*, order_id, attempt_key, adapter: PaymentAdapter):
         order.save(update_fields=["payment_unknown"])
     try:
         reference = adapter.create(attempt)
+    except CreationUncertain as exc:
+        with _locked(attempt) as (_, current):
+            if current.status not in OPEN or current.provider_reference:
+                return current
+            return _review(current, exc.reason)
     except TimeoutError:
         return _pending(attempt, "create_timeout")
     except CreationRejected:
@@ -124,7 +135,7 @@ def _failed(order, attempt, reason=""):
     return attempt
 
 
-def _record_paid(order, attempt, result):
+def _record_paid(order, attempt, result, *, retry_review=False):
     if (not _valid_ref(result.transaction_reference) or type(result.amount) is not int
             or not 0 <= result.amount < 10**24 or not isinstance(result.unit, str)
             or not 0 < len(result.unit.strip()) <= 32 or result.unit != result.unit.strip()
@@ -133,7 +144,7 @@ def _record_paid(order, attempt, result):
     reason = ""
     if result.amount != attempt.expected_amount or result.unit != attempt.expected_unit:
         reason = "settlement_amount_mismatch"
-    elif attempt.status in (Status.FAILED, Status.REVIEW):
+    elif attempt.status in (Status.FAILED, Status.REVIEW) and not retry_review:
         reason = "previously_closed_attempt"
     # Preserve the raw charge ID in the scoped receipt columns, even for review.
     scope = [attempt.provider, attempt.environment, attempt.merchant_account, result.transaction_reference]
@@ -142,7 +153,7 @@ def _record_paid(order, attempt, result):
                               result.amount, result.unit, result.settled_at)
     try:
         receipt = _record_verified(order, payment, attempt=attempt, transaction_reference=result.transaction_reference,
-                                   review_reason=reason)
+                                   review_reason=reason, bank_reference=result.bank_reference)
     except ReceiptConflict:
         return _review(attempt, "transaction_conflict")
     if receipt.outcome == PaymentReceipt.Outcome.REVIEW:
@@ -154,13 +165,59 @@ def _record_paid(order, attempt, result):
     return _state(attempt, Status.CONFIRMED)
 
 
+def has_applied_verification(attempt):
+    """Success requires the matching scoped receipt and the corresponding committed settlement."""
+    order = attempt.order
+    return bool(attempt.provider_reference) and PaymentReceipt.objects.filter(
+        attempt=attempt, order=order, reported_customer_id=order.customer_id,
+        provider=attempt.provider, environment=attempt.environment, merchant_account=attempt.merchant_account,
+        transaction_reference=attempt.provider_reference, settled_amount=attempt.expected_amount,
+        settled_unit=attempt.expected_unit, amount=order.amount, unit=order.unit,
+        outcome=PaymentReceipt.Outcome.APPLIED, order__status=Order.Status.CONFIRMED,
+        order__settlement__reference=F("reference"), order__settlement__amount=order.amount,
+    ).exists()
+
+
+def flag_return_mismatch(attempt):
+    with _locked(attempt) as (_, current):
+        if current.provider_reference and current.status in OPEN:
+            _review(current, "callback_track_mismatch")
+
+
+@contextmanager
+def _verify_lock(attempt_id):
+    # Negative bigint keys are reserved for payment verification on this database.
+    # The PostgreSQL session lock covers I/O in autocommit. A disconnect releases it.
+    key = -attempt_id
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_try_advisory_lock(%s::bigint)", [key])
+        acquired = cursor.fetchone()[0]
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_unlock(%s::bigint)", [key])
+
+
 @observe("payment.inquiry", expected=(ValidationError,))
 def reconcile_attempt(*, attempt_id, adapter: PaymentAdapter):
     """A return URL may request this lookup. Its amount/status/reference are never inputs."""
-    if transaction.get_connection().in_atomic_block:
+    if connection.in_atomic_block or not connection.get_autocommit():
         raise RuntimeError("Run provider inquiries outside a database transaction.")
     attempt = PaymentAttempt.objects.get(pk=attempt_id)
     _check_scope(attempt, adapter)
+    if getattr(adapter, "verify_stored_reference", False):
+        adapter.require_order(attempt.order)
+        with _verify_lock(attempt_id) as acquired:
+            attempt.refresh_from_db()
+            if not acquired or not attempt.provider_reference or has_applied_verification(attempt):
+                return attempt
+            return _inquire(attempt, adapter, verify=True)
+    return _inquire(attempt, adapter, verify=False)
+
+
+def _inquire(attempt, adapter, *, verify):
     try:
         result = adapter.inquire(attempt)
     except TimeoutError:
@@ -170,15 +227,26 @@ def reconcile_attempt(*, attempt_id, adapter: PaymentAdapter):
             return _review(current, "invalid_response")
         bound = (type(result.order_id) is int and type(result.attempt_id) is int
                  and result.order_id == order.pk and result.attempt_id == current.pk)
-        if bound and result.provider_reference:
+        if verify:
+            if not (bound and current.provider_reference and result.provider_reference == current.provider_reference):
+                return _review(current, "verify_identity_mismatch")
+        elif bound and result.provider_reference:
             bound = _bind(current, result.provider_reference)
         elif result.status not in ("pending", "unknown"):
             bound = False
+        if verify and result.status in ("verify_unknown", "already_verified", "invalid_verify_response", "verify_identity_mismatch"):
+            if has_applied_verification(current):
+                return current
+            # Keep the more specific evidence of an earlier financial discrepancy.
+            if current.status == Status.REVIEW and current.reason not in RETRYABLE_VERIFY_REASONS:
+                return current
+            return _state(current, Status.REVIEW, result.status)
         if result.status == "paid":
             # An unrelated charge must remain available for its actual owner's inquiry.
             if not bound:
                 return _review(current, "attempt_mismatch")
-            return _record_paid(order, current, result)
+            retry_review = verify and current.status == Status.REVIEW and current.reason in RETRYABLE_VERIFY_REASONS
+            return _record_paid(order, current, result, retry_review=retry_review)
         if current.status not in OPEN:
             return current
         if not bound:

@@ -342,7 +342,7 @@ class PaymentAttemptTests(TransactionTestCase):
 class PaymentAttemptMigrationTests(TransactionTestCase):
     def test_legacy_paid_order_keeps_receipt_and_toman_settlement(self):
         before = [("orders", "0006_delivery_operator_retry")]
-        after = [("orders", "0007_payment_attempts")]
+        after = [("orders", "0008_receipt_bank_reference")]
         executor = MigrationExecutor(connection)
         latest = executor.loader.graph.leaf_nodes()
         self.addCleanup(lambda: MigrationExecutor(connection).migrate(latest))
@@ -361,13 +361,16 @@ class PaymentAttemptMigrationTests(TransactionTestCase):
             order=order, reported_customer_id=owner.pk, reference="legacy-demo", settled_at=settled_at,
             amount=350000, unit="تومان", settled_amount=3500000, settled_unit="ریال", outcome="applied",
         )
-        MigrationExecutor(connection).migrate(after)
-        receipt = PaymentReceipt.objects.get(order_id=order.pk)
+        executor = MigrationExecutor(connection)
+        executor.migrate(after)
+        upgraded = executor.loader.project_state(after).apps
+        receipt = upgraded.get_model("orders", "PaymentReceipt").objects.get(order_id=order.pk)
         self.assertEqual((receipt.reference, receipt.settled_amount, receipt.settled_unit),
                          ("legacy-demo", 3500000, "ریال"))
         self.assertIsNone(receipt.attempt_id)
         self.assertIsNone(receipt.transaction_reference)
+        self.assertEqual(receipt.bank_reference, "")
         self.assertEqual((receipt.provider, receipt.environment, receipt.merchant_account), ("", "", ""))
         self.assertEqual((receipt.order.amount, receipt.order.unit, receipt.order.status), (350000, "تومان", "confirmed"))
-        self.assertEqual(OrderSettlement.objects.get(order_id=order.pk).amount, 350000)
-        self.assertFalse(PaymentAttempt.objects.exists())
+        self.assertEqual(upgraded.get_model("orders", "OrderSettlement").objects.get(order_id=order.pk).amount, 350000)
+        self.assertFalse(upgraded.get_model("orders", "PaymentAttempt").objects.exists())

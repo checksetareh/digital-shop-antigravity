@@ -1,4 +1,4 @@
-"""Server-side payment adapter contract. Only the in-memory test provider exists."""
+"""Server-side payment adapter contract and the in-memory test provider."""
 
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -38,10 +38,20 @@ class GatewayResult:
     amount: int | None = None
     unit: str = ""
     settled_at: datetime | None = None
+    bank_reference: str = ""
 
 
 class CreationRejected(Exception):
     """The provider definitively rejected this request before issuing a transaction."""
+
+
+class CreationUncertain(Exception):
+    """The provider may have created a checkout. Do not issue a replacement."""
+
+    def __init__(self, reason):
+        safe_reasons = ("create_timeout", "create_transport_error", "invalid_create_response")
+        self.reason = reason if reason in safe_reasons else "invalid_create_response"
+        super().__init__(self.reason)
 
 
 class PaymentAdapter(Protocol):

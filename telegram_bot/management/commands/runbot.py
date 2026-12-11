@@ -71,6 +71,8 @@ class Command(BaseCommand):
             self.stdout.write(f"در حال اتصال به api.telegram.org ({route}) و بررسی توکن ربات…")
             self.stdout.flush()
             identity = await self.startup_request(bot.me, check_only=check_only)
+            if settings.ZIBAL_SANDBOX_ENABLED and (identity.username or "").lower() != settings.ZIBAL_SANDBOX_BOT_USERNAME.lower():
+                raise CommandError("نام ربات آزمایشی با ZIBAL_SANDBOX_BOT_USERNAME مطابقت ندارد.")
             self.stdout.write(f"تلگرام هویت ربات @{identity.username} را تأیید کرد.")
             webhook = await self.startup_request(bot.get_webhook_info, check_only=check_only)
             if webhook.url:

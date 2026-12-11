@@ -1,0 +1,20 @@
+{% load static %}<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>نتیجهٔ پرداخت آزمایشی زیبال</title>
+  <style>
+    @font-face { font-family: Vazirmatn; src: url("{% static 'catalog/fonts/Vazirmatn.woff2' %}") format("woff2"); font-display: swap; }
+    body { font: 1.1rem/1.9 Vazirmatn, Tahoma, sans-serif; margin: 3rem auto; padding: 0 1.25rem; max-width: 32rem; color: #172f49; }
+    h1 { font-size: 1.25rem; }
+    a { color: #006a67; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>{{ result }}</h1>
+    {% if bot_username %}<a href="https://t.me/{{ bot_username }}" rel="noreferrer">بازگشت به ربات آزمایشی</a>{% endif %}
+  </main>
+</body>
+</html>

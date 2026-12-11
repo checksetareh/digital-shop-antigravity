@@ -1,5 +1,7 @@
 """Telegram transport for the storefront and private customer account."""
 
+import asyncio
+from contextlib import nullcontext
 from functools import partial
 from secrets import randbelow
 
@@ -9,6 +11,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
 from aiogram.types import CallbackQuery, Message, User
 from aiogram.types.update import UpdateTypeLookupError
+from django.conf import settings
 from django.core.cache import cache
 from django.db import close_old_connections
 
@@ -23,12 +26,14 @@ from .catalog import (
     render_account, render_menu, render_purchases, search_back, search_prompt, search_results,
 )
 from .menu_threads import MenuThreads
+from . import zibal_checkout
 
 
 UNAVAILABLE_MESSAGE = "این پیام در دسترس نیست. برای باز کردن ویترین /start را بفرستید."
 PRIVATE_ACCOUNT_NOTICE = "حساب من را در گفت‌وگوی خصوصی خودتان با ربات باز کنید."
 PRIVATE_SEARCH_NOTICE = "برای جست‌وجو، ویترین را در گفت‌وگوی خصوصی ربات باز کن."
 SEARCH_TTL = 3600
+CHECKOUT_PROGRESS_DELAY = 1.0
 
 
 def _purchase_callback(data: str) -> bool:
@@ -86,6 +91,8 @@ async def _observe_handler(handler, event, data):
             operation = "bot.search"
         elif callback == HOME:
             operation = "bot.home"
+        elif callback.startswith(zibal_checkout.PREFIX):
+            operation = "bot.zibal"
         elif callback.startswith(("catalog:P", "catalog:S", "catalog:product:", "catalog:plan:", CATEGORY_SELECTION_PREFIX)):
             operation = "bot.selection"
         else:
@@ -130,7 +137,13 @@ async def search_input(message: Message, search_target, menu_reader):
     await _edit_menu(message.bot, message.chat.id, target, menu)
 
 
-async def navigate(query: CallbackQuery, menu_reader):
+def _button_in_message(message, data):
+    return bool(message.reply_markup and any(
+        button.callback_data == data for row in message.reply_markup.inline_keyboard for button in row
+    ))
+
+
+async def navigate(query: CallbackQuery, menu_reader, sandbox_locks):
     message = query.message
     data = query.data or ""
     private_page = data == ACCOUNT or _purchase_callback(data)
@@ -138,6 +151,8 @@ async def navigate(query: CallbackQuery, menu_reader):
     notice = None
     if not isinstance(message, Message):
         notice = UNAVAILABLE_MESSAGE
+    elif data.startswith(zibal_checkout.PREFIX) and not _own_private_chat(message, query.from_user):
+        notice = zibal_checkout.PRIVATE
     elif private_page and not _own_private_chat(message, query.from_user):
         notice = PRIVATE_ACCOUNT_NOTICE
     elif search_page and not _own_private_chat(message, query.from_user):
@@ -148,9 +163,39 @@ async def navigate(query: CallbackQuery, menu_reader):
         detail = exc.message.lower()
         if "query is too old" not in detail and "query id is invalid" not in detail:
             raise
+        if data.startswith(zibal_checkout.PREFIX):
+            return
+        acknowledged = False
+    else:
+        acknowledged = True
     if notice is not None:
         return
 
+    legacy_checkout = data.startswith(zibal_checkout.PREFIX)
+    priced_button = data.startswith(("catalog:S", CATEGORY_SELECTION_PREFIX, SEARCH_SELECTION_PREFIX))
+    sandbox = None
+    lock = sandbox_locks.get(query.from_user.id)
+    if (
+        acknowledged and (legacy_checkout or priced_button) and _button_in_message(message, data)
+        and _own_private_chat(message, query.from_user) and not query.from_user.is_bot
+        and message.from_user and message.from_user.is_bot and message.from_user.id == query.bot.id
+        and zibal_checkout.enabled_for(query.bot.id, query.from_user.id)
+    ):
+        sandbox = zibal_checkout.SandboxMenu(query.bot.id, query.from_user.id, message.message_id, message.date)
+        lock = sandbox_locks.setdefault(query.from_user.id, asyncio.Lock())
+    # Keep Back/Home behind an in-flight checkout edit for this tester.
+    async with lock if lock is not None else nullcontext():
+        if legacy_checkout:
+            if sandbox:
+                menu = await asyncio.to_thread(sandbox.status, data)
+                await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+            return
+        await _navigate_menu(query, menu_reader, sandbox=sandbox)
+
+
+async def _navigate_menu(query, menu_reader, *, sandbox=None):
+    message = query.message
+    data = query.data or ""
     if _own_private_chat(message, query.from_user):
         pending = cache.get(_pending_key(message))
         if pending and pending[0] == message.message_id:
@@ -168,11 +213,28 @@ async def navigate(query: CallbackQuery, menu_reader):
             if saved and 0 < page <= MAX_OBJECT_ID:
                 term, back = saved
                 menu = await menu_reader(data, search=(term, token, page, back))
-    elif private_page:
+    elif data == ACCOUNT or _purchase_callback(data):
         menu = await menu_reader(data, owner=query.from_user)
     else:
         menu = await menu_reader(data)
+    if (sandbox and menu.selection and menu.selection.quoted_price is not None
+            and menu.selection.plan_id == settings.ZIBAL_SANDBOX_PLAN_ID):
+        menu = await _prepare_summary(query, menu, sandbox)
     await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+
+
+async def _prepare_summary(query, menu, sandbox):
+    # Keep the gateway off the catalog reader pool. Fast and already saved links need just the final edit.
+    checkout = asyncio.create_task(asyncio.to_thread(sandbox.prepare, menu))
+    try:
+        done, _ = await asyncio.wait((checkout,), timeout=CHECKOUT_PROGRESS_DELAY)
+        if not done:
+            progress = zibal_checkout.summary_notice(menu, "در حال آماده‌کردن لینک آزمایشی…")
+            await _edit_menu(query.bot, query.message.chat.id, query.message.message_id, progress)
+    finally:
+        # Finish the in-flight checkout before releasing the tester's lock, even if the progress edit fails.
+        summary = await checkout
+    return summary
 
 
 async def _edit_menu(bot, chat_id, message_id, menu):
@@ -192,7 +254,7 @@ async def _edit_menu(bot, chat_id, message_id, menu):
 def create_dispatcher() -> Dispatcher:
     threads = MenuThreads()
     threads.open()  # Executors acquire threads and database connections on first use.
-    dispatcher = Dispatcher(disable_fsm=True, menu_threads=threads)
+    dispatcher = Dispatcher(disable_fsm=True, menu_threads=threads, sandbox_locks={})
     dispatcher.message.middleware(_observe_handler)
     dispatcher.callback_query.middleware(_observe_handler)
 

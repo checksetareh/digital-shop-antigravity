@@ -6,6 +6,7 @@ from dotenv import load_dotenv
 from django.core.exceptions import ImproperlyConfigured
 
 from .environment import env_bool, env_list, env_positive_int, required_env
+from .zibal_sandbox import parse_id
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 SHOP_ENVIRONMENT = os.environ.get("SHOP_ENVIRONMENT", "development")
@@ -112,8 +113,23 @@ STOCK_MASTER_KEY = os.environ.get("STOCK_MASTER_KEY", "").strip()
 RESERVATION_TTL_MINUTES = env_positive_int("RESERVATION_TTL_MINUTES", 10)
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_PROXY_URL = os.environ.get("TELEGRAM_PROXY_URL", "").strip()
-# Phase one has no checkout or payment integration; env cannot enable it.
+# Live payment processing stays disabled independently of the sandbox.
 PAYMENTS_ENABLED = False
+ZIBAL_SANDBOX_ENABLED = env_bool("ZIBAL_SANDBOX_ENABLED")
+ZIBAL_SANDBOX_MERCHANT = os.environ.get("ZIBAL_SANDBOX_MERCHANT", "")
+ZIBAL_SANDBOX_CALLBACK_URL = os.environ.get("ZIBAL_SANDBOX_CALLBACK_URL", "")
+ZIBAL_SANDBOX_DB_NAME = os.environ.get("ZIBAL_SANDBOX_DB_NAME", "")
+ZIBAL_SANDBOX_BOT_ID = None
+ZIBAL_SANDBOX_BOT_USERNAME = os.environ.get("ZIBAL_SANDBOX_BOT_USERNAME", "").strip()
+ZIBAL_SANDBOX_PLAN_ID = None
+ZIBAL_SANDBOX_TESTER_IDS = frozenset()
+if ZIBAL_SANDBOX_ENABLED:
+    ZIBAL_SANDBOX_BOT_ID = parse_id(required_env("ZIBAL_SANDBOX_BOT_ID"), "ZIBAL_SANDBOX_BOT_ID")
+    ZIBAL_SANDBOX_PLAN_ID = parse_id(required_env("ZIBAL_SANDBOX_PLAN_ID"), "ZIBAL_SANDBOX_PLAN_ID")
+    ZIBAL_SANDBOX_TESTER_IDS = frozenset(
+        parse_id(value.strip(), "ZIBAL_SANDBOX_TESTER_IDS")
+        for value in required_env("ZIBAL_SANDBOX_TESTER_IDS").split(",")
+    )
 
 LOGGING = {
     "version": 1,

@@ -57,6 +57,13 @@ class RunBotTests(SimpleTestCase):
         self.polling.assert_awaited_once()
         self.assertIn("@shop_test_bot", self.output.getvalue())
 
+    @override_settings(ZIBAL_SANDBOX_ENABLED=True, ZIBAL_SANDBOX_BOT_USERNAME="other_test_bot")
+    def test_sandbox_return_username_must_match_telegram_before_polling(self):
+        with self.assertRaisesRegex(CommandError, "ZIBAL_SANDBOX_BOT_USERNAME"):
+            self.run_command("--check")
+        self.assertEqual(self.methods, [GetMe])
+        self.polling.assert_not_awaited()
+
     def test_check_uses_configured_http_proxy_without_printing_credentials(self):
         proxy = "http://demo-user:demo-password@127.0.0.1:10809"
         with self.settings(TELEGRAM_PROXY_URL=proxy):

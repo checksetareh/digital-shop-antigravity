@@ -66,7 +66,7 @@ def finalize_payment(payment: VerifiedPayment) -> PaymentReceipt:
     return _record_verified(order, payment, review_reason=reason)
 
 
-def _record_verified(order, payment, *, review_reason="", attempt=None, transaction_reference=None):
+def _record_verified(order, payment, *, review_reason="", attempt=None, transaction_reference=None, bank_reference=""):
     """Caller holds the order lock and transaction; the outbox commits with the sale."""
     if not isinstance(payment.settled_at, datetime) or timezone.is_naive(payment.settled_at):
         raise ValidationError("زمان تسویه باید منطقهٔ زمانی داشته باشد.")
@@ -86,7 +86,8 @@ def _record_verified(order, payment, *, review_reason="", attempt=None, transact
 
     if attempt is not None:
         event.update(attempt_id=attempt.pk, provider=attempt.provider, environment=attempt.environment,
-                     merchant_account=attempt.merchant_account, transaction_reference=transaction_reference)
+                     merchant_account=attempt.merchant_account, transaction_reference=transaction_reference,
+                     bank_reference=bank_reference)
     stock = StockUnit.objects.select_for_update().only("pk", "status", "plan_id").filter(order=order).first()
     receipt, created = PaymentReceipt.objects.get_or_create(
         reference=reference, defaults={**event, "outcome": PaymentReceipt.Outcome.REVIEW},
