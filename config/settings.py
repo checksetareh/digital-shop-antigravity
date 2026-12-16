@@ -1,5 +1,6 @@
 """Settings shared by the Django admin and the future Telegram worker."""
 import os
+import re
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -22,6 +23,11 @@ load_dotenv(env_file, override=False, encoding="utf-8-sig")
 SECRET_KEY = required_env("DJANGO_SECRET_KEY")
 DEBUG = env_bool("DJANGO_DEBUG", default=False)
 ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "" if deployed else "127.0.0.1,localhost")
+COOKIE_PREFIX = os.environ.get("DJANGO_COOKIE_PREFIX", "agy_").strip()
+if not re.fullmatch(r"[A-Za-z0-9_]{0,24}", COOKIE_PREFIX):
+    raise ImproperlyConfigured("Invalid DJANGO_COOKIE_PREFIX.")
+SESSION_COOKIE_NAME = f"{COOKIE_PREFIX}sessionid"
+CSRF_COOKIE_NAME = f"{COOKIE_PREFIX}csrftoken"
 if deployed:
     if DEBUG or not ALLOWED_HOSTS or "*" in ALLOWED_HOSTS:
         raise ImproperlyConfigured("Deployment requires DEBUG=False and explicit DJANGO_ALLOWED_HOSTS.")

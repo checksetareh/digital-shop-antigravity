@@ -132,3 +132,23 @@ class EnvironmentTests(SimpleTestCase):
     def test_admin_login_loads_without_bot(self):
         response = self.client.get("/admin/login/")
         self.assertEqual(response.status_code, 200)
+
+    def test_cookie_names_and_admin_branding_are_isolated_from_sibling_panel(self):
+        self.assertEqual(settings.SESSION_COOKIE_NAME, "agy_sessionid")
+        self.assertEqual(settings.CSRF_COOKIE_NAME, "agy_csrftoken")
+        with self.settings(BOT_STORE_NAME="فروشگاه دیجیتال (Antigravity)"):
+            response = self.client.get("/admin/login/")
+        self.assertContains(response, "فروشگاه دیجیتال (Antigravity)")
+        self.assertIn("agy_csrftoken", response.cookies)
+
+    def test_invalid_cookie_prefix_is_rejected(self):
+        env = {
+            "DJANGO_SECRET_KEY": "fixture",
+            "DB_NAME": "fixture",
+            "DB_USER": "fixture",
+            "DJANGO_COOKIE_PREFIX": "bad prefix!",
+        }
+        with patch.dict(os.environ, env, clear=True), patch("dotenv.load_dotenv"):
+            spec = importlib.util.spec_from_file_location("config._bad_cookie", settings.BASE_DIR / "config/settings.py")
+            with self.assertRaises(ImproperlyConfigured):
+                spec.loader.exec_module(importlib.util.module_from_spec(spec))

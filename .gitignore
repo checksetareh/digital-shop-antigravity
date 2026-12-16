@@ -6,6 +6,7 @@ secrets/
 
 # Python environment and generated files
 .venv/
+.vscode/
 __pycache__/
 *.py[cod]
 .pytest_cache/
