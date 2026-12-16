@@ -23,13 +23,13 @@ from django.views.decorators.debug import sensitive_post_parameters
 
 from config.operations import logger
 
-from .models import Category, Product, ProductPlan, StockUnit
+from .models import Category, Product, ProductPlan, StockUnit, StorefrontButton, StorefrontSettings
 from .selectors import low_stock_plans, plans_with_stock_totals
 from .stock import archive_units, insert_stock_codes, persist_stock_unit, prepare_stock_unit, preview_stock_codes, restore_units
 from .stock_crypto import stock_key_identity
 from .services import (
-    archive_categories, archive_plans, archive_products, deletion_block_reason,
-    restore_categories, restore_plans, restore_products,
+    archive_buttons, archive_categories, archive_plans, archive_products, deletion_block_reason,
+    restore_buttons, restore_categories, restore_plans, restore_products,
 )
 
 
@@ -507,3 +507,63 @@ class StockUnitAdmin(admin.ModelAdmin):
             counts.update(totals)
             context["stock_counts"] = counts
         return response
+
+
+@admin.register(StorefrontSettings)
+class StorefrontSettingsAdmin(admin.ModelAdmin):
+    readonly_fields = ("updated_at",)
+    fieldsets = (
+        ("هویت و پیام‌های ویترین", {
+            "fields": ("store_name", "tagline", "welcome_note", "empty_catalog_message"),
+        }),
+        ("چیدمان و امکانات حساب مشتری", {
+            "fields": ("featured_products_limit", "store_credit_enabled"),
+        }),
+        ("دکمه‌های ارتباطی ثابت", {
+            "fields": ("website_url", "support_url", "updated_at"),
+        }),
+    )
+
+    def has_add_permission(self, request):
+        return super().has_add_permission(request) and not StorefrontSettings.objects.filter(pk=1).exists()
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def changelist_view(self, request, extra_context=None):
+        if StorefrontSettings.objects.filter(pk=1).exists() and self.has_view_or_change_permission(request):
+            return redirect(reverse("admin:catalog_storefrontsettings_change", args=[1]))
+        if self.has_add_permission(request):
+            return redirect(reverse("admin:catalog_storefrontsettings_add"))
+        return super().changelist_view(request, extra_context)
+
+
+@admin.register(StorefrontButton)
+class StorefrontButtonAdmin(CatalogAdmin):
+    list_display = ("label", "kind", "destination_summary", "row", "sort_order", "status_badge", "updated_at")
+    list_filter = (ArchiveStatusFilter, "kind", "row")
+    search_fields = ("label", "body", "url", "category__name")
+    list_select_related = ("category",)
+    autocomplete_fields = ("category",)
+    ordering = ("row", "sort_order", "pk")
+    fields = (
+        "label", "kind", "row", "sort_order", "is_active",
+        "body", "url", "category", "created_at", "updated_at",
+    )
+    actions = ("archive_selected", "restore_selected")
+
+    @admin.display(description="مقصد")
+    def destination_summary(self, obj):
+        if obj.kind == StorefrontButton.Kind.URL:
+            return obj.url
+        if obj.kind == StorefrontButton.Kind.CATEGORY:
+            return obj.category.name if obj.category_id else "—"
+        return "متن داخل ربات"
+
+    @admin.action(description="بایگانی دکمه‌های انتخاب‌شده", permissions=["change"])
+    def archive_selected(self, request, queryset):
+        self.change_active_status(request, queryset, active=False, service=archive_buttons)
+
+    @admin.action(description="فعال‌سازی مجدد دکمه‌های انتخاب‌شده", permissions=["change"])
+    def restore_selected(self, request, queryset):
+        self.change_active_status(request, queryset, active=True, service=restore_buttons)

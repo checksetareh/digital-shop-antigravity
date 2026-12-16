@@ -1,9 +1,184 @@
 """Database-backed storefront reads shared by every presentation layer."""
 
+from dataclasses import dataclass
+from decimal import Decimal
+import json
+
+from django.conf import settings
 from django.contrib.postgres.aggregates import ArrayAgg
+from django.db import connection
 from django.db.models import CharField, Count, FilteredRelation, Func, Max, Min, Prefetch, Q, Value
 
-from .models import Category, Product, ProductPlan, StockUnit
+from .models import (
+    Category,
+    DEFAULT_EMPTY_CATALOG_MESSAGE,
+    DEFAULT_STOREFRONT_TAGLINE,
+    DEFAULT_STOREFRONT_WELCOME,
+    Product,
+    ProductPlan,
+    StockUnit,
+    StorefrontButton,
+    StorefrontSettings,
+)
+
+
+DEFAULT_FEATURED_LIMIT = 3
+_STOREFRONT_SETTINGS_FIELDS = (
+    "store_name",
+    "tagline",
+    "welcome_note",
+    "empty_catalog_message",
+    "website_url",
+    "support_url",
+    "featured_products_limit",
+    "store_credit_enabled",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class StorefrontConfig:
+    store_name: str
+    tagline: str
+    welcome_note: str
+    empty_catalog_message: str
+    website_url: str
+    support_url: str
+    featured_limit: int
+    store_credit_enabled: bool
+    from_database: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class StorefrontProductItem:
+    pk: int
+    name: str
+    available_count: int
+    first_plan_id: int
+    last_plan_id: int
+    plan_price: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class StorefrontButtonItem:
+    pk: int
+    label: str
+    kind: str
+    row: int
+    url: str
+    category_id: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class HomeSnapshot:
+    config: StorefrontConfig
+    products: list[StorefrontProductItem]
+    buttons: list[StorefrontButtonItem]
+
+
+def _build_storefront_config(data: dict | None) -> StorefrontConfig:
+    if data is None:
+        return StorefrontConfig(
+            store_name=settings.BOT_STORE_NAME,
+            tagline=DEFAULT_STOREFRONT_TAGLINE,
+            welcome_note=DEFAULT_STOREFRONT_WELCOME,
+            empty_catalog_message=DEFAULT_EMPTY_CATALOG_MESSAGE,
+            website_url=settings.BOT_WEBSITE_URL,
+            support_url=settings.BOT_SUPPORT_URL,
+            featured_limit=DEFAULT_FEATURED_LIMIT,
+            store_credit_enabled=settings.STORE_CREDIT_ENABLED,
+            from_database=False,
+        )
+    return StorefrontConfig(
+        store_name=(data["store_name"] or "").strip() or settings.BOT_STORE_NAME,
+        tagline=(data["tagline"] or "").strip() or DEFAULT_STOREFRONT_TAGLINE,
+        welcome_note=(data["welcome_note"] or "").strip() or DEFAULT_STOREFRONT_WELCOME,
+        empty_catalog_message=(data["empty_catalog_message"] or "").strip() or DEFAULT_EMPTY_CATALOG_MESSAGE,
+        website_url=(data["website_url"] or "").strip(),
+        support_url=(data["support_url"] or "").strip(),
+        featured_limit=int(data["featured_products_limit"]),
+        store_credit_enabled=bool(data["store_credit_enabled"]),
+        from_database=True,
+    )
+
+
+def get_storefront_config() -> StorefrontConfig:
+    row = StorefrontSettings.objects.filter(pk=1).values(*_STOREFRONT_SETTINGS_FIELDS).first()
+    return _build_storefront_config(row)
+
+
+def get_active_storefront_buttons():
+    sellable_categories = Category.objects.sellable().values("pk")
+    return (
+        StorefrontButton.objects.active()
+        .filter(
+            Q(kind__in=(StorefrontButton.Kind.PAGE, StorefrontButton.Kind.URL))
+            | Q(kind=StorefrontButton.Kind.CATEGORY, category_id__in=sellable_categories)
+        )
+        .order_by(*StorefrontButton._meta.ordering)
+    )
+
+
+def get_active_storefront_page(button_id: int) -> StorefrontButton | None:
+    return (
+        StorefrontButton.objects.active()
+        .filter(pk=button_id, kind=StorefrontButton.Kind.PAGE)
+        .only("id", "label", "body")
+        .first()
+    )
+
+
+def get_home_snapshot() -> HomeSnapshot:
+    """Fetch storefront settings, featured products, and custom buttons in one SQL round-trip."""
+    cfg_sql, cfg_params = (
+        StorefrontSettings.objects.filter(pk=1).values(*_STOREFRONT_SETTINGS_FIELDS).query.sql_with_params()
+    )
+    prod_sql, prod_params = storefront_products().query.sql_with_params()
+    btn_sql, btn_params = (
+        get_active_storefront_buttons()
+        .values("id", "label", "kind", "row", "sort_order", "url", "category_id")
+        .query.sql_with_params()
+    )
+    query = (
+        f"WITH cfg AS ({cfg_sql}), "
+        f"prods AS ({prod_sql} LIMIT COALESCE((SELECT featured_products_limit FROM cfg), %s) + 1), "
+        f"btns AS ({btn_sql}) "
+        "SELECT "
+        "(SELECT row_to_json(cfg) FROM cfg), "
+        "COALESCE((SELECT json_agg(row_to_json(prods)) FROM prods), '[]'::json), "
+        "COALESCE((SELECT json_agg(row_to_json(btns)) FROM btns), '[]'::json)"
+    )
+    with connection.cursor() as cursor:
+        cursor.execute(query, (*cfg_params, *prod_params, DEFAULT_FEATURED_LIMIT, *btn_params))
+        raw_cfg, raw_products, raw_buttons = cursor.fetchone()
+    if isinstance(raw_cfg, str):
+        raw_cfg = json.loads(raw_cfg)
+    if isinstance(raw_products, str):
+        raw_products = json.loads(raw_products)
+    if isinstance(raw_buttons, str):
+        raw_buttons = json.loads(raw_buttons)
+    products = [
+        StorefrontProductItem(
+            pk=int(item["id"]),
+            name=item["name"],
+            available_count=int(item["available_count"]),
+            first_plan_id=int(item["first_plan_id"]),
+            last_plan_id=int(item["last_plan_id"]),
+            plan_price=Decimal(str(item["plan_price"])),
+        )
+        for item in (raw_products or [])
+    ]
+    buttons = [
+        StorefrontButtonItem(
+            pk=int(item["id"]),
+            label=item["label"],
+            kind=item["kind"],
+            row=int(item["row"]),
+            url=item["url"] or "",
+            category_id=int(item["category_id"]) if item["category_id"] is not None else None,
+        )
+        for item in (raw_buttons or [])
+    ]
+    return HomeSnapshot(config=_build_storefront_config(raw_cfg), products=products, buttons=buttons)
 
 
 def get_sellable_categories():

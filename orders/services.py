@@ -2,10 +2,10 @@
 
 from decimal import Decimal
 
-from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db.models import Sum
 
+from catalog.selectors import get_storefront_config
 from .models import CreditEntry, Customer
 
 
@@ -42,7 +42,7 @@ def record_credit(*, customer, amount, reference, unit, confirmed=True):
 
 
 def get_credit_balance(customer):
-    if not settings.STORE_CREDIT_ENABLED:
+    if not get_storefront_config().store_credit_enabled:
         return None
     confirmed = CreditEntry.objects.filter(customer=customer, confirmed=True, unit=CreditEntry.TOMAN)
     return confirmed.aggregate(balance=Sum("amount", default=Decimal(0)))["balance"]

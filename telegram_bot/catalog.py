@@ -6,19 +6,16 @@ from binascii import Error as Base64Error
 from dataclasses import dataclass
 from decimal import Decimal
 from struct import Struct
-from urllib.parse import urlsplit
 
 import emoji
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
-from django.conf import settings
-from django.core.exceptions import ValidationError
 from django.core.paginator import Page, Paginator
 from django.core.signing import b62_decode, b62_encode
-from django.core.validators import URLValidator
 from django.utils import formats, timezone
 
 from catalog import selectors
-from catalog.models import StockUnit
+from catalog.models import StockUnit, StorefrontButton
+from catalog.validators import is_valid_https_url, is_valid_telegram_support_url
 from orders.models import CreditEntry, Customer, DeliveryJob
 from orders.selectors import confirmed_purchases
 
@@ -49,13 +46,7 @@ ACCOUNT_LABEL = "👤 حساب من"
 PURCHASES = "catalog:purchases"
 PURCHASES_LABEL = "🧾 خریدهای من"
 RESEND_PREFIX = PURCHASES + ":resend:"
-_validate_https = URLValidator(schemes=["https"])
-_SUPPORT_URL = re.compile(r"https://t\.me/([a-z][a-z0-9_]{2,30}[a-z0-9])", re.ASCII | re.IGNORECASE)
-# These Telegram deep links open features instead of username conversations.
-_TELEGRAM_ROUTES = frozenset(
-    "addemoji addlist addstickers addstyle addtheme auction auth boost call confirmphone contact "
-    "giftcode invoice joinchat login proxy setlanguage share socks".split()
-)
+CUSTOM_BUTTON_PREFIX = "catalog:btn:"
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,14 +161,18 @@ def _message(title: str, *sections: str, description: str = "") -> str:
     return _shorten(text, MAX_MESSAGE_LENGTH)
 
 
-def _button(text: str, callback: str) -> InlineKeyboardButton:
+def _button_label(text: str) -> str:
     # Catalog names can contain flags, keycaps and multi-codepoint ZWJ emoji.
     # Keep one visual marker on the button; detail text retains the stored name.
     matches = emoji.emoji_list(text)
     if len(matches) > 1:
         end = matches[0]["match_end"]
         text = text[:end] + emoji.replace_emoji(text[end:], replace="")
-    return InlineKeyboardButton(text=text, callback_data=callback)
+    return text
+
+
+def _button(text: str, callback: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=_button_label(text), callback_data=callback)
 
 
 def _navigation(back):
@@ -398,52 +393,83 @@ def _product_rows(products, origin):
     return rows
 
 
-def _valid_website(url: str) -> bool:
-    if not url or "\\" in url or any(ord(char) < 32 or ord(char) == 127 for char in url):
-        return False
-    try:
-        _validate_https(url)
-        parsed = urlsplit(url)
-        return parsed.username is None and parsed.port != 0
-    except (ValidationError, ValueError):
-        return False
-
-
-def _support_button():
-    url = settings.BOT_SUPPORT_URL
-    match = _SUPPORT_URL.fullmatch(url)
-    if match and match[1].lower() not in _TELEGRAM_ROUTES:
+def _support_button(support_url: str | None = None):
+    url = selectors.get_storefront_config().support_url if support_url is None else support_url
+    if is_valid_telegram_support_url(url):
         return InlineKeyboardButton(text="💬 پشتیبانی", url=url)
     return None
 
 
-def _contact_buttons():
+def _contact_buttons(config: selectors.StorefrontConfig):
     buttons = []
-    website = settings.BOT_WEBSITE_URL
-    if _valid_website(website):
-        buttons.append(InlineKeyboardButton(text="🌐 سایت فروشگاه", url=website))
-    if support := _support_button():
+    if is_valid_https_url(config.website_url):
+        buttons.append(InlineKeyboardButton(text="🌐 سایت فروشگاه", url=config.website_url))
+    if support := _support_button(config.support_url):
         buttons.append(support)
     return buttons
 
 
+def _custom_button_rows(buttons: list[selectors.StorefrontButtonItem]) -> list[list[InlineKeyboardButton]]:
+    rows: list[list[InlineKeyboardButton]] = []
+    current_row_num: int | None = None
+    bucket: list[InlineKeyboardButton] = []
+
+    def flush():
+        for idx in range(0, len(bucket), 2):
+            rows.append(bucket[idx: idx + 2])
+        bucket.clear()
+
+    for item in buttons:
+        label = _shorten(" ".join(item.label.split()), 48)
+        rendered: InlineKeyboardButton | None = None
+        if item.kind == StorefrontButton.Kind.PAGE:
+            rendered = _button(label, f"{CUSTOM_BUTTON_PREFIX}{item.pk}")
+        elif item.kind == StorefrontButton.Kind.URL and is_valid_https_url(item.url):
+            rendered = InlineKeyboardButton(text=_button_label(label), url=item.url)
+        elif item.kind == StorefrontButton.Kind.CATEGORY and item.category_id is not None:
+            rendered = _button(label, StorePage(1, category_id=item.category_id).link())
+        if rendered is None:
+            continue
+        if current_row_num is not None and item.row != current_row_num:
+            flush()
+        current_row_num = item.row
+        bucket.append(rendered)
+    if bucket:
+        flush()
+    return rows
+
+
+def _custom_page(button_id: int) -> CatalogMenu:
+    button = selectors.get_active_storefront_page(button_id)
+    if button is None:
+        return _unavailable("این بخش فعلاً در دسترس نیست.")
+    title = _shorten(" ".join(button.label.split()), 160)
+    text = _message(title, description=button.body)
+    bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+    return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=[_navigation(HOME)]), [bold])
+
+
 def _home():
-    preview = list(selectors.storefront_products()[: FEATURED_LIMIT + 1])
-    rows = _product_rows(preview[:FEATURED_LIMIT], StorePage())
+    snapshot = selectors.get_home_snapshot()
+    config = snapshot.config
+    preview = snapshot.products
+    rows = _product_rows(preview[: config.featured_limit], StorePage())
     entities = None
     if rows:
-        title = "🛍️ " + _shorten(settings.BOT_STORE_NAME, 150)
-        text = f"{title}\nاشتراک‌های هوش مصنوعی و محصولات دیجیتال\n\nبرای دیدن قیمت و مدت، محصول دلخواهت را انتخاب کن."
+        title = "🛍️ " + _shorten(config.store_name, 150)
+        body = f"{title}\n{config.tagline}\n\n{config.welcome_note}"
+        text = _shorten(body, MAX_MESSAGE_LENGTH)
         entities = [MessageEntity(type="bold", offset=0, length=_text_length(title))]
     else:
-        text = EMPTY
+        text = _shorten(config.empty_catalog_message, MAX_MESSAGE_LENGTH)
         rows.append([_button(HOME_LABEL, HOME)])
-    if len(preview) > FEATURED_LIMIT:
+    if len(preview) > config.featured_limit:
         options = {"style": "primary"} if "style" in InlineKeyboardButton.model_fields else {}
         rows.insert(0, [InlineKeyboardButton(text=ALL_PRODUCTS, callback_data=StorePage(1).link(), **options)])
     rows.append([_button(SEARCH_LABEL, SEARCH)])
     rows.append([_button(ACCOUNT_LABEL, ACCOUNT)])
-    contacts = _contact_buttons()
+    rows.extend(_custom_button_rows(snapshot.buttons))
+    contacts = _contact_buttons(config)
     if contacts:
         rows.append(contacts)
     return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=rows), entities)
@@ -652,6 +678,9 @@ def render_menu(data: str = "catalog:home") -> CatalogMenu:
     # Refresh messages whose original contact buttons sent callbacks.
     if data in (HOME, "catalog:website", "catalog:support"):
         return _home()
+    if data.startswith(CUSTOM_BUTTON_PREFIX):
+        button_id = _positive_integer(data[len(CUSTOM_BUTTON_PREFIX):])
+        return _custom_page(button_id) if button_id else _unavailable(invalid)
     if data.startswith(CATEGORY_SELECTION_PREFIX):
         return _scoped_selection(data[len(CATEGORY_SELECTION_PREFIX):]) or _unavailable(invalid)
     if data.startswith(SEARCH_SELECTION_PREFIX):

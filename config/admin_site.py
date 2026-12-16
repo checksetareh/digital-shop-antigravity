@@ -1,8 +1,9 @@
+from django.conf import settings
 from django.contrib.admin import AdminSite
 from django.urls import reverse
 
 from catalog.models import ProductPlan, StockUnit
-from catalog.selectors import low_stock_plans
+from catalog.selectors import get_storefront_config, low_stock_plans
 from orders.delivery import delayed_deliveries
 from orders.models import DeliveryJob, Order
 from orders.selectors import due_reservations, financial_review_order_ids
@@ -12,6 +13,17 @@ class StoreAdminSite(AdminSite):
     site_header = "مدیریت فروشگاه محصولات دیجیتال"
     site_title = "فروشگاه دیجیتال"
     index_title = "مدیریت فروشگاه"
+
+    def each_context(self, request):
+        context = super().each_context(request)
+        user = getattr(request, "user", None)
+        if user is not None and user.is_authenticated:
+            store_name = get_storefront_config().store_name.strip() or self.site_title
+        else:
+            store_name = getattr(settings, "BOT_STORE_NAME", "").strip() or self.site_title
+        context["site_title"] = store_name
+        context["site_header"] = f"مدیریت {store_name}"
+        return context
 
     def index(self, request, extra_context=None):
         cards = []
