@@ -23,11 +23,12 @@ class Command(BaseCommand):
             for model in catalog_models
         }
         roles = {
-            SUPPORT: sales_read,
+            SUPPORT: sales_read | {"orders.view_customer"},
             CATALOG: catalog_read | catalog_write,
             OPERATIONS: sales_read | catalog_read | {
                 "orders.retry_deliveryjob", "orders.view_ordersettlement", "orders.view_paymentreceipt",
-                "orders.view_paymentattempt",
+                "orders.view_paymentattempt", "orders.view_customer", "orders.view_creditentry",
+                "orders.add_creditentry",
             },
         }
         permissions = {

@@ -2,6 +2,7 @@
 
 from decimal import Decimal
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator
 from django.db import models
@@ -42,21 +43,63 @@ class WholeAmountField(models.DecimalField):
 class CreditEntry(models.Model):
     TOMAN = TOMAN_UNIT
 
+    class Kind(models.TextChoices):
+        TOPUP = "topup", "شارژ کیف‌پول"
+        DEDUCTION = "deduction", "کسر دستی اعتبار"
+        PURCHASE = "purchase", "خرید با کیف‌پول"
+        REFUND = "refund", "بازگشت اعتبار سفارش"
+        MANUAL = "manual", "ثبت سیستمی"
+
     customer = models.ForeignKey(
         Customer, verbose_name="مشتری", on_delete=models.PROTECT, related_name="credit_entries",
+    )
+    kind = models.CharField(
+        "نوع گردش", max_length=24, choices=Kind, default=Kind.MANUAL, db_default="manual",
     )
     amount = WholeAmountField("مبلغ تغییر", max_digits=18, decimal_places=0)
     unit = models.CharField("واحد", max_length=32, blank=True)
     confirmed = models.BooleanField("قطعی", default=False)
+    order = models.ForeignKey(
+        "orders.Order",
+        verbose_name="سفارش مرتبط",
+        on_delete=models.PROTECT,
+        related_name="credit_entries",
+        null=True,
+        blank=True,
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        verbose_name="ثبت‌کننده",
+        on_delete=models.PROTECT,
+        related_name="recorded_credit_entries",
+        null=True,
+        blank=True,
+    )
+    note = models.CharField("توضیح", max_length=250, blank=True, default="", db_default="")
     created_at = models.DateTimeField("زمان ثبت", auto_now_add=True)
     reference = models.CharField("مرجع رویداد", max_length=160, unique=True)
 
     class Meta:
         verbose_name = "گردش اعتبار"
         verbose_name_plural = "گردش‌های اعتبار"
+        indexes = [
+            models.Index(fields=["customer", "-created_at", "-id"], name="orders_credit_customer_idx"),
+        ]
         constraints = [
             models.CheckConstraint(condition=~models.Q(reference=""), name="orders_credit_reference_nonempty"),
+            models.CheckConstraint(
+                condition=models.Q(kind__in=["topup", "deduction", "purchase", "refund", "manual"]),
+                name="orders_credit_kind_valid",
+            ),
+            models.UniqueConstraint(
+                fields=["order"],
+                condition=models.Q(kind="purchase", order__isnull=False),
+                name="orders_one_wallet_debit_per_order",
+            ),
         ]
+
+    def __str__(self):
+        return f"{self.get_kind_display()} · {self.amount} {self.unit}"
 
 
 class Order(models.Model):

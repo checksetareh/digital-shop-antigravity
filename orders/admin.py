@@ -1,7 +1,10 @@
+from secrets import token_hex
+
+from django import forms
 from django.contrib import admin, messages
 from django.contrib.admin.views.main import ChangeList
 from django.core import signing
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.http import HttpResponseBadRequest, HttpResponseNotAllowed
 from django.shortcuts import get_object_or_404, redirect
@@ -10,10 +13,18 @@ from django.urls import path, reverse
 from django.utils import formats, timezone
 from django.utils.html import format_html
 
+from catalog.admin import PriceInput
+from catalog.models import TOMAN_UNIT
 from .admin_filters import DueReservationFilter, OrderPeriodProductFilter
 from .delivery import delayed_deliveries, request_redelivery
-from .models import DeliveryJob, Order, PaymentAttempt, PaymentReceipt
-from .selectors import financial_review_order_ids, order_financial_summary, with_payment_state
+from .models import CreditEntry, Customer, DeliveryJob, Order, PaymentAttempt, PaymentReceipt
+from .selectors import (
+    customers_with_wallet_summary,
+    financial_review_order_ids,
+    order_financial_summary,
+    with_payment_state,
+)
+from .wallet import adjust_customer_credit, confirmed_toman_balance
 
 
 def display_amount(value):
@@ -290,4 +301,225 @@ class DeliveryJobAdmin(SalesReadOnlyAdmin):
     @admin.display(description="علت آخرین خطا")
     def error_label(self, obj):
         return dict(DeliveryJob.Error.choices).get(obj.last_error) or "—"
+
+
+class WalletAdjustmentForm(forms.Form):
+    operation = forms.ChoiceField(
+        label="نوع عملیات",
+        choices=(
+            ("topup", "➕ شارژ کیف‌پول (افزایش اعتبار)"),
+            ("deduction", "➖ کسر دستی اعتبار از کیف‌پول"),
+        ),
+    )
+    amount = forms.IntegerField(
+        label="مبلغ تغییر",
+        min_value=1,
+        max_value=10**12,
+        widget=PriceInput,
+        help_text="مبلغ صحیح به تومان وارد شود.",
+    )
+    note = forms.CharField(
+        label="توضیح / شماره پیگیری",
+        max_length=250,
+        widget=forms.TextInput(attrs={"class": "vTextField", "autocomplete": "off"}),
+        help_text="علت شارژ یا کسر اعتبار در دفتر کل مالی ثبت می‌شود.",
+    )
+    token = forms.CharField(widget=forms.HiddenInput)
+
+
+@admin.register(Customer)
+class CustomerAdmin(SalesReadOnlyAdmin):
+    list_display = ("display_name", "telegram_username", "telegram_id", "confirmed_orders", "joined_at")
+    search_fields = ("display_name", "username", "telegram_id__exact")
+    ordering = ("-joined_at", "-pk")
+    list_per_page = 50
+    show_full_result_count = False
+    wallet_salt = "orders.admin.wallet-credit"
+
+    def get_queryset(self, request):
+        return customers_with_wallet_summary(super().get_queryset(request))
+
+    def get_urls(self):
+        return [
+            path(
+                "<int:object_id>/credit/",
+                self.admin_site.admin_view(self.adjust_credit_view),
+                name="orders_customer_credit",
+            ),
+        ] + super().get_urls()
+
+    def _can_view_wallet(self, user):
+        return user.has_perm("orders.view_creditentry") or user.has_perm("orders.add_creditentry")
+
+    def get_list_display(self, request):
+        columns = ["display_name", "telegram_username", "telegram_id"]
+        if self._can_view_wallet(request.user):
+            columns.append("wallet_balance")
+        columns.extend(["confirmed_orders", "joined_at"])
+        if request.user.has_perm("orders.add_creditentry"):
+            columns.append("adjust_credit_action")
+        return tuple(columns)
+
+    def get_fields(self, request, obj=None):
+        fields = ["display_name", "telegram_username", "telegram_id", "joined_at", "confirmed_orders"]
+        if self._can_view_wallet(request.user):
+            fields.append("wallet_balance")
+        if request.user.has_perm("orders.view_creditentry"):
+            fields.append("ledger_link")
+        if request.user.has_perm("orders.add_creditentry"):
+            fields.append("adjust_credit_action")
+        return tuple(fields)
+
+    def get_readonly_fields(self, request, obj=None):
+        return self.get_fields(request, obj)
+
+    @admin.display(description="نام کاربری تلگرام", ordering="username")
+    def telegram_username(self, obj):
+        return f"@{obj.username}" if obj.username else "—"
+
+    @admin.display(description="اعتبار کیف‌پول", ordering="confirmed_balance")
+    def wallet_balance(self, obj):
+        balance = getattr(obj, "confirmed_balance", None)
+        if balance is None:
+            balance = confirmed_toman_balance(obj.pk)
+        return f"{display_amount(balance)} {TOMAN_UNIT}"
+
+    @admin.display(description="خریدهای تأییدشده", ordering="confirmed_orders_total")
+    def confirmed_orders(self, obj):
+        total = getattr(obj, "confirmed_orders_total", 0)
+        return display_amount(total)
+
+    @admin.display(description="دفتر کل اعتبار")
+    def ledger_link(self, obj):
+        if not obj or not obj.pk:
+            return "—"
+        url = reverse("admin:orders_creditentry_changelist", query={"customer__id__exact": obj.pk})
+        return format_html('<a href="{}">مشاهدهٔ گردش‌های اعتبار این مشتری</a>', url)
+
+    @admin.display(description="عملیات کیف‌پول")
+    def adjust_credit_action(self, obj):
+        if not obj or not obj.pk:
+            return "—"
+        url = reverse("admin:orders_customer_credit", args=[obj.pk], current_app=self.admin_site.name)
+        return format_html('<a href="{}">شارژ / کسر اعتبار</a>', url)
+
+    def adjust_credit_view(self, request, object_id):
+        if not (self.has_view_permission(request) and request.user.has_perm("orders.add_creditentry")):
+            raise PermissionDenied
+        if request.method not in ("GET", "POST"):
+            return HttpResponseNotAllowed(["GET", "POST"])
+        customer = get_object_or_404(self.get_queryset(request), pk=object_id)
+        detail = reverse("admin:orders_customer_change", args=[customer.pk], current_app=self.admin_site.name)
+
+        if request.method == "GET":
+            nonce = token_hex(12)
+            signed = signing.dumps([request.user.pk, customer.pk, nonce], salt=self.wallet_salt)
+            form = WalletAdjustmentForm(initial={"operation": "topup", "token": signed})
+        else:
+            form = WalletAdjustmentForm(request.POST)
+            if form.is_valid():
+                raw_token = form.cleaned_data["token"]
+                try:
+                    actor_id, target_id, nonce = signing.loads(raw_token, salt=self.wallet_salt, max_age=900)
+                except signing.BadSignature:
+                    return HttpResponseBadRequest("نشست فرم منقضی یا نامعتبر است. دوباره فرم را باز کنید.")
+                if (actor_id, target_id) != (request.user.pk, customer.pk) or not (
+                    isinstance(nonce, str) and len(nonce) == 24 and nonce.isalnum()
+                ):
+                    raise PermissionDenied
+                signed_amount = form.cleaned_data["amount"]
+                if form.cleaned_data["operation"] == "deduction":
+                    signed_amount = -signed_amount
+                reference = f"admin-credit:{customer.pk}:{nonce}"
+                try:
+                    with transaction.atomic():
+                        entry, new_balance = adjust_customer_credit(
+                            customer=customer,
+                            amount=signed_amount,
+                            note=form.cleaned_data["note"],
+                            reference=reference,
+                            actor=request.user,
+                        )
+                        self.log_change(
+                            request,
+                            customer,
+                            f"{entry.get_kind_display()} · {display_amount(abs(entry.amount))} {TOMAN_UNIT} · {entry.note}",
+                        )
+                except ValidationError as exc:
+                    for msg in exc.messages:
+                        form.add_error(None, msg)
+                else:
+                    self.message_user(
+                        request,
+                        f"{entry.get_kind_display()} به مبلغ {display_amount(abs(entry.amount))} {TOMAN_UNIT} ثبت شد. "
+                        f"ماندهٔ فعلی: {display_amount(new_balance)} {TOMAN_UNIT}.",
+                        messages.SUCCESS,
+                    )
+                    return redirect(detail)
+
+        return TemplateResponse(
+            request,
+            "admin/orders/customer/adjust_credit.html",
+            {
+                **self.admin_site.each_context(request),
+                "title": f"شارژ و کسر اعتبار کیف‌پول · {customer.display_name}",
+                "opts": self.opts,
+                "customer": customer,
+                "current_balance": f"{display_amount(confirmed_toman_balance(customer.pk))} {TOMAN_UNIT}",
+                "detail": detail,
+                "form": form,
+            },
+        )
+
+
+@admin.register(CreditEntry)
+class CreditEntryAdmin(SalesReadOnlyAdmin):
+    list_display = (
+        "id", "customer_link", "kind", "formatted_amount", "confirmed",
+        "order_link", "note", "actor_display", "created_at",
+    )
+    list_filter = ("kind", "confirmed")
+    search_fields = (
+        "reference__exact",
+        "customer__display_name",
+        "customer__username",
+        "customer__telegram_id__exact",
+        "order__number__exact",
+        "note",
+    )
+    list_select_related = ("customer", "order", "actor")
+    ordering = ("-created_at", "-pk")
+    list_per_page = 50
+    show_full_result_count = False
+    fields = readonly_fields = (
+        "id", "customer_link", "kind", "formatted_amount", "confirmed",
+        "order_link", "note", "actor_display", "reference", "created_at",
+    )
+
+    def lookup_allowed(self, lookup, value, request=None):
+        return lookup in {"customer__id__exact", "kind__exact", "confirmed__exact"} or super().lookup_allowed(
+            lookup, value, request,
+        )
+
+    @admin.display(description="مشتری")
+    def customer_link(self, obj):
+        url = reverse("admin:orders_customer_change", args=[obj.customer_id])
+        return format_html('<a href="{}">{}</a>', url, obj.customer.display_name)
+
+    @admin.display(description="مبلغ گردش", ordering="amount")
+    def formatted_amount(self, obj):
+        sign = "+" if obj.amount > 0 else ("−" if obj.amount < 0 else "")
+        unit = obj.unit or "—"
+        return f"{sign}{display_amount(abs(obj.amount))} {unit}"
+
+    @admin.display(description="سفارش مرتبط")
+    def order_link(self, obj):
+        if obj.order_id is None:
+            return "—"
+        url = reverse("admin:orders_order_change", args=[obj.order_id])
+        return format_html('<a href="{}">{}</a>', url, obj.order.number)
+
+    @admin.display(description="ثبت‌کننده")
+    def actor_display(self, obj):
+        return obj.actor.get_username() if obj.actor_id else "سیستم"
 

@@ -1,10 +1,13 @@
 """Read confirmed history for the authenticated customer."""
 
-from django.db.models import Exists, OuterRef, Sum
+from decimal import Decimal
+
+from django.db.models import Count, Exists, OuterRef, Subquery, Sum
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from catalog.models import TOMAN_UNIT
-from .models import Customer, Order, OrderSettlement, PaymentAttempt, PaymentReceipt
+from .models import CreditEntry, Customer, Order, OrderSettlement, PaymentAttempt, PaymentReceipt
 
 
 def due_reservations():
@@ -47,3 +50,27 @@ def order_financial_summary(orders):
         total=Sum("settled_amount"),
     ).order_by("outcome", "settled_unit")
     return {"values": values, "settlements": settlements, "receipts": receipts}
+
+
+def customers_with_wallet_summary(customers=None):
+    """Annotate confirmed Toman balance and confirmed order count without Cartesian joins."""
+    if customers is None:
+        customers = Customer.objects.all()
+    balance_sq = (
+        CreditEntry.objects.filter(customer_id=OuterRef("pk"), confirmed=True, unit=TOMAN_UNIT)
+        .order_by()
+        .values("customer_id")
+        .annotate(total=Sum("amount"))
+        .values("total")
+    )
+    orders_sq = (
+        Order.objects.filter(customer_id=OuterRef("pk"), status=Order.Status.CONFIRMED)
+        .order_by()
+        .values("customer_id")
+        .annotate(total=Count("pk"))
+        .values("total")
+    )
+    return customers.annotate(
+        confirmed_balance=Coalesce(Subquery(balance_sq), Decimal(0)),
+        confirmed_orders_total=Coalesce(Subquery(orders_sq), 0),
+    )

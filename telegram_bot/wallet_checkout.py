@@ -1,0 +1,236 @@
+"""Two-step private Toman wallet checkout integrated into plan summaries."""
+
+from dataclasses import replace
+from decimal import Decimal
+import re
+from secrets import randbelow
+
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, User
+from django.core.cache import cache
+from django.core.exceptions import ValidationError
+from django.core.signing import b62_decode, b62_encode
+
+from catalog import selectors
+from catalog.models import TOMAN_UNIT
+from orders.services import get_or_update_customer
+from orders.wallet import InsufficientCredit, confirmed_toman_balance, purchase_with_wallet
+from .catalog import (
+    CatalogMenu,
+    HOME,
+    HOME_LABEL,
+    MAX_OBJECT_ID,
+    PURCHASES,
+    _button,
+    _message,
+    _number,
+    _text_length,
+    render_zibal_notice,
+)
+
+
+PREFIX = "catalog:w:"
+ASK_PREFIX = PREFIX + "ask:"
+PAY_PREFIX = PREFIX + "pay:"
+PRIVATE_NOTICE = "پرداخت با کیف‌پول فقط در گفت‌وگوی خصوصی خودتان با ربات مجاز است."
+STALE_NOTICE = "این فرم پرداخت منقضی شده است. پلن مورد نظر را دوباره از ویترین باز کنید."
+BACK_TTL = 3600
+_NONCE_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_ASK_PATTERN = re.compile(r"([0-9A-Za-z]{1,11})\.([0-9A-Za-z]{1,11})")
+_PAY_PATTERN = re.compile(r"([0-9A-Za-z]{1,11})\.([0-9A-Za-z]{1,11})\.([0-9A-Za-z]{6})")
+_MAX_TOMAN_PRICE = 10**12
+
+
+def _back_key(bot_id: int, telegram_id: int, message_id: int) -> str:
+    return f"store-wallet:back:{bot_id}:{telegram_id}:{message_id}"
+
+
+def _make_nonce() -> str:
+    return "".join(_NONCE_ALPHABET[randbelow(len(_NONCE_ALPHABET))] for _ in range(6))
+
+
+def _parse_ask(data: str) -> tuple[int, int] | None:
+    if not data.startswith(ASK_PREFIX):
+        return None
+    match = _ASK_PATTERN.fullmatch(data[len(ASK_PREFIX):])
+    if not match:
+        return None
+    plan_id = b62_decode(match[1])
+    price = b62_decode(match[2])
+    if 0 < plan_id <= MAX_OBJECT_ID and 0 <= price <= _MAX_TOMAN_PRICE:
+        return plan_id, price
+    return None
+
+
+def _parse_pay(data: str) -> tuple[int, int, str] | None:
+    if not data.startswith(PAY_PREFIX):
+        return None
+    match = _PAY_PATTERN.fullmatch(data[len(PAY_PREFIX):])
+    if not match:
+        return None
+    plan_id = b62_decode(match[1])
+    price = b62_decode(match[2])
+    nonce = match[3]
+    if 0 < plan_id <= MAX_OBJECT_ID and 0 <= price <= _MAX_TOMAN_PRICE:
+        return plan_id, price, nonce
+    return None
+
+
+def attach_wallet_option(
+    menu: CatalogMenu,
+    *,
+    user: User,
+    bot_id: int,
+    message_id: int,
+    summary_callback: str,
+) -> CatalogMenu:
+    """Decorate an in-stock private plan summary with live wallet balance and pay CTA."""
+    selection = menu.selection
+    if selection is None or selection.available_count <= 0:
+        return menu
+    if selection.quoted_price is not None and selection.price != selection.quoted_price:
+        return menu
+    if not selectors.get_storefront_config().store_credit_enabled:
+        return menu
+
+    customer = get_or_update_customer(
+        telegram_id=user.id, display_name=user.full_name, username=user.username,
+    )
+    balance = confirmed_toman_balance(customer.pk)
+    cache.set(_back_key(bot_id, user.id, message_id), summary_callback, BACK_TTL)
+
+    if balance >= selection.price:
+        wallet_line = f"👛 اعتبار کیف‌پول شما · {_number(balance)} {TOMAN_UNIT}"
+        label = (
+            f"👛 پرداخت با کیف‌پول ({_number(selection.price)} {TOMAN_UNIT})"
+            if selection.price > 0
+            else "👛 دریافت آنی با کیف‌پول (رایگان)"
+        )
+        callback = f"{ASK_PREFIX}{b62_encode(selection.plan_id)}.{b62_encode(int(selection.price))}"
+        pay_row = [InlineKeyboardButton(text=label, callback_data=callback)]
+        rows = [pay_row, *menu.markup.inline_keyboard]
+        return replace(
+            menu,
+            text=_message(menu.text, wallet_line),
+            markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+
+    shortage = selection.price - balance
+    wallet_line = (
+        f"👛 اعتبار کیف‌پول شما · {_number(balance)} {TOMAN_UNIT} "
+        f"(کمبود اعتبار: {_number(shortage)} {TOMAN_UNIT})"
+    )
+    return replace(menu, text=_message(menu.text, wallet_line))
+
+
+def handle_wallet_callback(
+    data: str,
+    *,
+    user: User,
+    bot_id: int,
+    message_id: int,
+    button_present: bool,
+) -> CatalogMenu:
+    saved_back = cache.get(_back_key(bot_id, user.id, message_id))
+
+    if data.startswith(ASK_PREFIX):
+        parsed = _parse_ask(data)
+        if parsed is None:
+            return render_zibal_notice(STALE_NOTICE, HOME)
+        plan_id, quoted_price = parsed
+        cancel_target = saved_back if isinstance(saved_back, str) and saved_back else f"catalog:plan:{plan_id}"
+        if not selectors.get_storefront_config().store_credit_enabled:
+            return render_zibal_notice("پرداخت با اعتبار کیف‌پول در حال حاضر فعال نیست.", cancel_target)
+
+        plan = selectors.get_sellable_plans().filter(pk=plan_id).first()
+        if plan is None:
+            return render_zibal_notice("این پلن یا محصول آن اکنون در دسترس نیست.", HOME)
+        if plan.available_count <= 0:
+            return render_zibal_notice("موجودی این پلن به پایان رسیده است.", cancel_target)
+        if plan.price != quoted_price:
+            return render_zibal_notice("قیمت این پلن تغییر کرده است. خلاصهٔ پلن را دوباره باز کنید.", cancel_target)
+
+        customer = get_or_update_customer(
+            telegram_id=user.id, display_name=user.full_name, username=user.username,
+        )
+        balance = confirmed_toman_balance(customer.pk)
+        if balance < plan.price:
+            shortage = plan.price - balance
+            return render_zibal_notice(
+                f"اعتبار کیف‌پول کافی نیست.\n"
+                f"اعتبار فعلی · {_number(balance)} {TOMAN_UNIT}\n"
+                f"کمبود اعتبار · {_number(shortage)} {TOMAN_UNIT}",
+                cancel_target,
+            )
+
+        nonce = _make_nonce()
+        pay_cb = f"{PAY_PREFIX}{b62_encode(plan.pk)}.{b62_encode(int(plan.price))}.{nonce}"
+        remaining = balance - plan.price
+        title = "👛 تأیید خرید با کیف‌پول"
+        details = (
+            f"محصول · {' '.join(plan.product.name.split())}\n"
+            f"پلن · {' '.join(plan.name.split())} ({_number(plan.duration_days)} روز)\n"
+            f"مبلغ قابل کسر · {_number(plan.price)} {TOMAN_UNIT}\n"
+            f"اعتبار فعلی · {_number(balance)} {TOMAN_UNIT}\n"
+            f"اعتبار پس از خرید · {_number(remaining)} {TOMAN_UNIT}"
+        )
+        prompt = "با تأیید نهایی، مبلغ از کیف‌پول شما کسر و سفارش بلافاصله ثبت می‌شود."
+        text = _message(title, details, prompt)
+        confirm_label = (
+            f"✅ تأیید و پرداخت {_number(plan.price)} {TOMAN_UNIT}"
+            if plan.price > 0
+            else "✅ تأیید و دریافت رایگان"
+        )
+        rows = [
+            [InlineKeyboardButton(text=confirm_label, callback_data=pay_cb)],
+            [_button("↩️ انصراف و بازگشت", cancel_target), _button(HOME_LABEL, HOME)],
+        ]
+        bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+        return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+
+    if data.startswith(PAY_PREFIX):
+        parsed_pay = _parse_pay(data)
+        if parsed_pay is None or not button_present:
+            return render_zibal_notice(STALE_NOTICE, HOME)
+        plan_id, quoted_price, nonce = parsed_pay
+        cancel_target = saved_back if isinstance(saved_back, str) and saved_back else f"catalog:plan:{plan_id}"
+        customer = get_or_update_customer(
+            telegram_id=user.id, display_name=user.full_name, username=user.username,
+        )
+        attempt_key = f"wallet:{bot_id}:{user.id}:{plan_id}:{nonce}"
+        try:
+            result = purchase_with_wallet(
+                customer=customer,
+                plan_id=plan_id,
+                quoted_price=quoted_price,
+                attempt_key=attempt_key,
+            )
+        except InsufficientCredit as exc:
+            shortage = max(Decimal(0), exc.required - exc.balance)
+            return render_zibal_notice(
+                f"اعتبار کیف‌پول کافی نیست.\n"
+                f"اعتبار فعلی · {_number(exc.balance)} {TOMAN_UNIT}\n"
+                f"کمبود اعتبار · {_number(shortage)} {TOMAN_UNIT}",
+                cancel_target,
+            )
+        except ValidationError as exc:
+            return render_zibal_notice(" ".join(exc.messages), cancel_target)
+
+        order = result.order
+        title = "✅ خرید با کیف‌پول انجام شد"
+        receipt_lines = (
+            f"شمارهٔ سفارش · {order.number}\n"
+            f"محصول · {' '.join(order.product_name.split())}\n"
+            f"پلن · {' '.join(order.plan_name.split())} ({_number(order.duration_days)} روز)\n"
+            f"مبلغ پرداخت‌شده · {_number(order.amount)} {order.unit}\n"
+            f"اعتبار باقی‌مانده · {_number(result.remaining_balance)} {TOMAN_UNIT}"
+        )
+        delivery_note = "📦 سفارش شما در صف تحویل قرار گرفت و محتوای آن در همین گفت‌وگو ارسال می‌شود."
+        text = _message(title, receipt_lines, delivery_note)
+        rows = [
+            [_button("🧾 جزئیات این خرید", f"{PURCHASES}:detail:{order.pk}:1")],
+            [_button("🏠 بازگشت به ویترین", HOME)],
+        ]
+        bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+        return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+
+    return render_zibal_notice(STALE_NOTICE, HOME)

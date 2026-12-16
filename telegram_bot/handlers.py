@@ -26,7 +26,7 @@ from .catalog import (
     render_account, render_menu, render_purchases, search_back, search_prompt, search_results,
 )
 from .menu_threads import MenuThreads
-from . import zibal_checkout
+from . import wallet_checkout, zibal_checkout
 
 
 UNAVAILABLE_MESSAGE = "این پیام در دسترس نیست. برای باز کردن ویترین /start را بفرستید."
@@ -40,16 +40,27 @@ def _purchase_callback(data: str) -> bool:
     return data == PURCHASES or data.startswith(PURCHASES + ":")
 
 
-async def read_menu(data, *, threads, chat_id, owner=None, search=None):
-    return await threads.run(chat_id, _read_menu, data, owner=owner, search=search)
+async def read_menu(data, *, threads, chat_id, owner=None, search=None, wallet_context=None):
+    return await threads.run(
+        chat_id, _read_menu, data, owner=owner, search=search, wallet_context=wallet_context,
+    )
 
 
-def _read_menu(data: str, *, owner: User | None = None, search=None):
+def _read_menu(data: str, *, owner: User | None = None, search=None, wallet_context=None):
     # The polling worker doesn't pass through Django's HTTP connection lifecycle.
     close_old_connections()
     try:
         if search is not None:
             return search_results(*search)
+        if data.startswith(wallet_checkout.PREFIX) and wallet_context is not None:
+            user, bot_id, message_id, button_present = wallet_context
+            return wallet_checkout.handle_wallet_callback(
+                data,
+                user=user,
+                bot_id=bot_id,
+                message_id=message_id,
+                button_present=button_present,
+            )
         if owner is not None:
             customer = get_or_update_customer(
                 telegram_id=owner.id, display_name=owner.full_name, username=owner.username,
@@ -66,7 +77,17 @@ def _read_menu(data: str, *, owner: User | None = None, search=None):
                             notice = "درخواست دریافت دوباره ثبت شد."
                         data = f"{PURCHASES}:detail:{order_id}:{page}"
                 return render_purchases(customer, data, notice=notice)
-        return render_menu(data)
+        menu = render_menu(data)
+        if wallet_context is not None and menu.selection is not None:
+            user, bot_id, message_id, _ = wallet_context
+            menu = wallet_checkout.attach_wallet_option(
+                menu,
+                user=user,
+                bot_id=bot_id,
+                message_id=message_id,
+                summary_callback=data,
+            )
+        return menu
     finally:
         close_old_connections()
 
@@ -91,6 +112,8 @@ async def _observe_handler(handler, event, data):
             operation = "bot.search"
         elif callback == HOME:
             operation = "bot.home"
+        elif callback.startswith(wallet_checkout.PREFIX):
+            operation = "bot.wallet"
         elif callback.startswith(zibal_checkout.PREFIX):
             operation = "bot.zibal"
         elif callback.startswith(("catalog:P", "catalog:S", "catalog:product:", "catalog:plan:", CATEGORY_SELECTION_PREFIX)):
@@ -143,14 +166,17 @@ def _button_in_message(message, data):
     ))
 
 
-async def navigate(query: CallbackQuery, menu_reader, sandbox_locks):
+async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_locks):
     message = query.message
     data = query.data or ""
     private_page = data == ACCOUNT or _purchase_callback(data)
     search_page = data.startswith((SEARCH, RESULTS, SEARCH_SELECTION_PREFIX))
+    wallet_page = data.startswith(wallet_checkout.PREFIX)
     notice = None
     if not isinstance(message, Message):
         notice = UNAVAILABLE_MESSAGE
+    elif wallet_page and not _own_private_chat(message, query.from_user):
+        notice = wallet_checkout.PRIVATE_NOTICE
     elif data.startswith(zibal_checkout.PREFIX) and not _own_private_chat(message, query.from_user):
         notice = zibal_checkout.PRIVATE
     elif private_page and not _own_private_chat(message, query.from_user):
@@ -163,7 +189,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks):
         detail = exc.message.lower()
         if "query is too old" not in detail and "query id is invalid" not in detail:
             raise
-        if data.startswith(zibal_checkout.PREFIX):
+        if data.startswith((zibal_checkout.PREFIX, wallet_checkout.PREFIX)):
             return
         acknowledged = False
     else:
@@ -183,6 +209,8 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks):
     ):
         sandbox = zibal_checkout.SandboxMenu(query.bot.id, query.from_user.id, message.message_id, message.date)
         lock = sandbox_locks.setdefault(query.from_user.id, asyncio.Lock())
+    if wallet_page and acknowledged and _own_private_chat(message, query.from_user) and not query.from_user.is_bot:
+        lock = wallet_locks.setdefault(query.from_user.id, asyncio.Lock())
     # Keep Back/Home behind an in-flight checkout edit for this tester.
     async with lock if lock is not None else nullcontext():
         if legacy_checkout:
@@ -216,7 +244,21 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
     elif data == ACCOUNT or _purchase_callback(data):
         menu = await menu_reader(data, owner=query.from_user)
     else:
-        menu = await menu_reader(data)
+        wallet_ctx = None
+        if (
+            _own_private_chat(message, query.from_user)
+            and not query.from_user.is_bot
+            and message.from_user
+            and message.from_user.is_bot
+            and message.from_user.id == query.bot.id
+        ):
+            wallet_ctx = (
+                query.from_user,
+                query.bot.id,
+                message.message_id,
+                _button_in_message(message, data),
+            )
+        menu = await menu_reader(data, wallet_context=wallet_ctx)
     if (sandbox and menu.selection and menu.selection.quoted_price is not None
             and menu.selection.plan_id == settings.ZIBAL_SANDBOX_PLAN_ID):
         menu = await _prepare_summary(query, menu, sandbox)
@@ -254,7 +296,7 @@ async def _edit_menu(bot, chat_id, message_id, menu):
 def create_dispatcher() -> Dispatcher:
     threads = MenuThreads()
     threads.open()  # Executors acquire threads and database connections on first use.
-    dispatcher = Dispatcher(disable_fsm=True, menu_threads=threads, sandbox_locks={})
+    dispatcher = Dispatcher(disable_fsm=True, menu_threads=threads, sandbox_locks={}, wallet_locks={})
     dispatcher.message.middleware(_observe_handler)
     dispatcher.callback_query.middleware(_observe_handler)
 

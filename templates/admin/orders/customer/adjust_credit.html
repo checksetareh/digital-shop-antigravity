@@ -1,0 +1,59 @@
+{% extends "admin/base_site.html" %}
+
+{% block breadcrumbs %}
+  <div class="breadcrumbs">
+    <a href="{% url 'admin:index' %}">خانه</a> ›
+    <a href="{% url 'admin:orders_customer_changelist' %}">مشتریان</a> ›
+    <a href="{{ detail }}"><bdi>{{ customer.display_name }}</bdi></a> ›
+    شارژ و کسر اعتبار
+  </div>
+{% endblock %}
+
+{% block content %}
+  <div id="content-main">
+    <p>
+      مشتری: <strong><bdi>{{ customer.display_name }}</bdi></strong>
+      (شناسهٔ تلگرام: <bdi>{{ customer.telegram_id }}</bdi>) ·
+      موجودی فعلی کیف‌پول: <strong>{{ current_balance }}</strong>
+    </p>
+
+    {% if form.errors %}
+      <p class="errornote">لطفاً خطاهای زیر را بررسی و اصلاح کنید.</p>
+      {{ form.non_field_errors }}
+    {% endif %}
+
+    <form method="post" novalidate>
+      {% csrf_token %}
+      {{ form.token }}
+      <fieldset class="module aligned">
+        <div class="form-row{% if form.operation.errors %} errors{% endif %}">
+          {{ form.operation.errors }}
+          <div>
+            <label class="required" for="{{ form.operation.id_for_label }}">{{ form.operation.label }}:</label>
+            {{ form.operation }}
+          </div>
+        </div>
+        <div class="form-row{% if form.amount.errors %} errors{% endif %}">
+          {{ form.amount.errors }}
+          <div>
+            <label class="required" for="{{ form.amount.id_for_label }}">{{ form.amount.label }}:</label>
+            {{ form.amount }}
+            {% if form.amount.help_text %}<div class="help">{{ form.amount.help_text }}</div>{% endif %}
+          </div>
+        </div>
+        <div class="form-row{% if form.note.errors %} errors{% endif %}">
+          {{ form.note.errors }}
+          <div>
+            <label class="required" for="{{ form.note.id_for_label }}">{{ form.note.label }}:</label>
+            {{ form.note }}
+            {% if form.note.help_text %}<div class="help">{{ form.note.help_text }}</div>{% endif %}
+          </div>
+        </div>
+      </fieldset>
+      <div class="submit-row">
+        <input type="submit" class="default" value="ثبت تغییر اعتبار">
+        <a href="{{ detail }}" class="closelink">انصراف و بازگشت</a>
+      </div>
+    </form>
+  </div>
+{% endblock %}
