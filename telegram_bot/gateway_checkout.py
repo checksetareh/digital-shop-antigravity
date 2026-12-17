@@ -1,0 +1,393 @@
+"""Unified Telegram checkout UI for Toman web gateways (random Zibal/Zarinpal) and Stars (XTR)."""
+
+from dataclasses import dataclass, replace
+import re
+
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, MessageEntity, User
+from django.core.cache import cache
+from django.core.exceptions import ImproperlyConfigured, ValidationError
+from django.core.signing import b62_decode, b62_encode
+from django.db import connections
+from django.utils import timezone
+
+from catalog.models import TOMAN_UNIT
+from orders.discounts import DiscountQuote
+from orders.gateways import (
+    adapter_for_web_attempt,
+    compute_plan_stars_price,
+    confirm_stars_successful_payment,
+    get_gateway_runtime_config,
+    has_active_toman_gateway,
+    start_stars_checkout,
+    start_toman_gateway_checkout,
+    validate_stars_pre_checkout,
+)
+from orders.models import Order, PaymentAttempt
+from orders.services import get_or_update_customer
+from . import discount_checkout
+from .catalog import (
+    CatalogMenu,
+    HOME,
+    HOME_LABEL,
+    MAX_OBJECT_ID,
+    PURCHASES,
+    _button,
+    _message,
+    _number,
+    _shorten,
+    _text_length,
+    render_zibal_notice,
+)
+
+
+PREFIX = "catalog:g:"
+TOMAN_PREFIX = PREFIX + "t:"
+STARS_PREFIX = PREFIX + "s:"
+CHECK_PREFIX = PREFIX + "c:"
+PRIVATE_NOTICE = "پرداخت سفارش فقط در گفت‌وگوی خصوصی خودتان با ربات امکان‌پذیر است."
+STALE_NOTICE = "این دکمهٔ پرداخت منقضی شده است. پلن مورد نظر را دوباره از ویترین باز کنید."
+BACK_TTL = 3600
+_PLAN_PRICE_RE = re.compile(r"([0-9A-Za-z]{1,11})\.([0-9A-Za-z]{1,11})")
+_MAX_TOMAN = 10**12
+
+
+@dataclass(frozen=True, slots=True)
+class StarsInvoiceEnvelope:
+    menu: CatalogMenu
+    title: str
+    description: str
+    payload: str
+    stars_amount: int
+    price_label: str
+
+
+def _back_key(bot_id: int, telegram_id: int, message_id: int) -> str:
+    return f"store-gateway:back:{bot_id}:{telegram_id}:{message_id}"
+
+
+def _parse_plan_and_price(data: str, prefix: str) -> tuple[int, int] | None:
+    if not data.startswith(prefix):
+        return None
+    match = _PLAN_PRICE_RE.fullmatch(data[len(prefix):])
+    if not match:
+        return None
+    plan_id = b62_decode(match[1])
+    price = b62_decode(match[2])
+    if 0 < plan_id <= MAX_OBJECT_ID and 0 <= price <= _MAX_TOMAN:
+        return plan_id, price
+    return None
+
+
+def _parse_order_id(data: str) -> int | None:
+    if not data.startswith(CHECK_PREFIX):
+        return None
+    raw = data[len(CHECK_PREFIX):]
+    if not raw or len(raw) > 11 or not raw.isalnum():
+        return None
+    order_id = b62_decode(raw)
+    return order_id if 0 < order_id <= MAX_OBJECT_ID else None
+
+
+def attach_gateway_options(
+    menu: CatalogMenu,
+    *,
+    user: User,
+    bot_id: int,
+    message_id: int,
+    summary_callback: str,
+    discount_quote: DiscountQuote | None = None,
+) -> CatalogMenu:
+    """Add unified Toman payment button and/or Telegram Stars button to an in-stock paid summary."""
+    selection = menu.selection
+    if selection is None or selection.available_count <= 0:
+        return menu
+    if selection.quoted_price is not None and selection.price != selection.quoted_price:
+        return menu
+
+    effective_price = discount_quote.final_price if discount_quote is not None else selection.price
+    if effective_price <= 0:
+        return menu
+
+    cfg = get_gateway_runtime_config()
+    gateway_rows: list[list[InlineKeyboardButton]] = []
+    packed = f"{b62_encode(selection.plan_id)}.{b62_encode(int(selection.price))}"
+
+    if has_active_toman_gateway(cfg):
+        toman_label = f"💳 پرداخت آنلاین تومانی ({_number(effective_price)} {TOMAN_UNIT})"
+        gateway_rows.append([InlineKeyboardButton(text=toman_label, callback_data=f"{TOMAN_PREFIX}{packed}")])
+
+    stars_amount = compute_plan_stars_price(
+        plan_stars_price=selection.stars_price,
+        base_toman_price=selection.price,
+        final_toman_price=effective_price,
+        cfg=cfg,
+    )
+    if stars_amount is not None:
+        stars_label = f"⭐ پرداخت با استارز ({_number(stars_amount)} ⭐)"
+        gateway_rows.append([InlineKeyboardButton(text=stars_label, callback_data=f"{STARS_PREFIX}{packed}")])
+
+    if not gateway_rows:
+        return menu
+
+    cache.set(_back_key(bot_id, user.id, message_id), summary_callback, BACK_TTL)
+    rows = [*gateway_rows, *menu.markup.inline_keyboard]
+    return replace(menu, markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+def _render_toman_invoice_menu(order: Order, attempt: PaymentAttempt, url: str, back_callback: str) -> CatalogMenu:
+    title = "💳 پرداخت آنلاین سفارش"
+    details = [
+        f"شمارهٔ سفارش · {order.number}",
+        f"محصول · {' '.join(order.product_name.split())}",
+        f"پلن · {' '.join(order.plan_name.split())} ({_number(order.duration_days)} روز)",
+    ]
+    if order.discount_amount:
+        details.append(
+            f"کد تخفیف · {order.discount_code_text} (−{_number(order.discount_amount)} {order.unit})"
+            if order.discount_code_text
+            else f"تخفیف · {_number(order.discount_amount)} {order.unit}"
+        )
+    details.append(f"مبلغ قابل پرداخت · {_number(order.amount)} {order.unit}")
+
+    check_cb = f"{CHECK_PREFIX}{b62_encode(order.pk)}"
+    bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+    if url:
+        guide = "برای تکمیل خرید وارد درگاه بانکی شوید. پس از پرداخت موفق، محتوای سفارش خودکار در همین گفت‌وگو ارسال می‌شود."
+        rows = [
+            [InlineKeyboardButton(text=f"💳 ورود به درگاه پرداخت ({_number(order.amount)} {order.unit})", url=url)],
+            [_button("🔄 بررسی وضعیت سفارش", check_cb)],
+            [_button("↩️ بازگشت", back_callback), _button(HOME_LABEL, HOME)],
+        ]
+    else:
+        guide = "وضعیت این درخواست پرداخت در حال بررسی است. کمی بعد وضعیت سفارش را بررسی کنید."
+        rows = [
+            [_button("🔄 بررسی وضعیت سفارش", check_cb)],
+            [_button("↩️ بازگشت", back_callback), _button(HOME_LABEL, HOME)],
+        ]
+    text = _message(title, "\n".join(details), guide)
+    return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+
+
+def prepare_toman_checkout_sync(
+    data: str,
+    *,
+    user: User,
+    bot_id: int,
+    message_id: int,
+) -> CatalogMenu:
+    """Execute Toman reservation + random Zibal/Zarinpal gateway link creation outside the catalog pool."""
+    try:
+        parsed = _parse_plan_and_price(data, TOMAN_PREFIX)
+        if parsed is None:
+            return render_zibal_notice(STALE_NOTICE, HOME)
+        plan_id, quoted_price = parsed
+        saved_back = cache.get(_back_key(bot_id, user.id, message_id))
+        back_cb = saved_back if isinstance(saved_back, str) and saved_back else f"catalog:plan:{plan_id}"
+
+        quote, expiry_notice = discount_checkout.get_active_discount_quote(
+            bot_id=bot_id, user=user, message_id=message_id, plan_id=plan_id,
+        )
+        if expiry_notice:
+            return render_zibal_notice(expiry_notice, back_cb)
+
+        customer = get_or_update_customer(
+            telegram_id=user.id, display_name=user.full_name, username=user.username,
+        )
+        applied_code = quote.code if quote is not None else None
+        order, attempt, url = start_toman_gateway_checkout(
+            customer=customer,
+            plan_id=plan_id,
+            quoted_price=quoted_price,
+            discount_code=applied_code,
+        )
+        discount_checkout.clear_active_coupon(bot_id, user.id, message_id)
+        return _render_toman_invoice_menu(order, attempt, url, back_cb)
+    except ValidationError as exc:
+        return render_zibal_notice(" ".join(exc.messages), HOME)
+    except ImproperlyConfigured:
+        return render_zibal_notice("تنظیمات فنی درگاه پرداخت کامل نیست.", HOME)
+    finally:
+        connections.close_all()
+
+
+def prepare_stars_checkout_sync(
+    data: str,
+    *,
+    user: User,
+    bot_id: int,
+    message_id: int,
+) -> StarsInvoiceEnvelope | CatalogMenu:
+    try:
+        parsed = _parse_plan_and_price(data, STARS_PREFIX)
+        if parsed is None:
+            return render_zibal_notice(STALE_NOTICE, HOME)
+        plan_id, quoted_price = parsed
+        saved_back = cache.get(_back_key(bot_id, user.id, message_id))
+        back_cb = saved_back if isinstance(saved_back, str) and saved_back else f"catalog:plan:{plan_id}"
+
+        quote, expiry_notice = discount_checkout.get_active_discount_quote(
+            bot_id=bot_id, user=user, message_id=message_id, plan_id=plan_id,
+        )
+        if expiry_notice:
+            return render_zibal_notice(expiry_notice, back_cb)
+
+        customer = get_or_update_customer(
+            telegram_id=user.id, display_name=user.full_name, username=user.username,
+        )
+        applied_code = quote.code if quote is not None else None
+        order, attempt, payload = start_stars_checkout(
+            bot_id=bot_id,
+            customer=customer,
+            plan_id=plan_id,
+            quoted_price=quoted_price,
+            discount_code=applied_code,
+        )
+        discount_checkout.clear_active_coupon(bot_id, user.id, message_id)
+
+        stars_amount = int(attempt.expected_amount)
+        title = "⭐ صورتحساب Telegram Stars ارسال شد"
+        details = (
+            f"شمارهٔ سفارش · {order.number}\n"
+            f"محصول · {' '.join(order.product_name.split())} — {' '.join(order.plan_name.split())}\n"
+            f"مبلغ استارز · {_number(stars_amount)} ⭐"
+        )
+        guide = "صورتحساب پرداخت استارز در پیام پایین ارسال شد. روی دکمهٔ پرداخت استارز بزنید تا سفارش بلافاصله تحویل شود."
+        check_cb = f"{CHECK_PREFIX}{b62_encode(order.pk)}"
+        rows = [
+            [_button("🔄 بررسی وضعیت سفارش", check_cb)],
+            [_button("↩️ بازگشت", back_cb), _button(HOME_LABEL, HOME)],
+        ]
+        bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+        menu = CatalogMenu(_message(title, details, guide), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+        inv_title = _shorten(" ".join(order.product_name.split()), 32)
+        inv_desc = _shorten(
+            f"{' '.join(order.plan_name.split())} ({_number(order.duration_days)} روز) · سفارش {order.number}",
+            255,
+        )
+        price_label = _shorten(" ".join(order.plan_name.split()), 48)
+        return StarsInvoiceEnvelope(
+            menu=menu,
+            title=inv_title,
+            description=inv_desc,
+            payload=payload,
+            stars_amount=stars_amount,
+            price_label=price_label,
+        )
+    except ValidationError as exc:
+        return render_zibal_notice(" ".join(exc.messages), HOME)
+    finally:
+        connections.close_all()
+
+
+def check_gateway_order_status_sync(data: str, *, user: User, bot_id: int, message_id: int) -> CatalogMenu:
+    try:
+        order_id = _parse_order_id(data)
+        if order_id is None:
+            return render_zibal_notice(STALE_NOTICE, HOME)
+        order = (
+            Order.objects.select_related("customer")
+            .filter(pk=order_id, customer__telegram_id=user.id)
+            .first()
+        )
+        if order is None:
+            return render_zibal_notice(STALE_NOTICE, HOME)
+        saved_back = cache.get(_back_key(bot_id, user.id, message_id))
+        back_cb = saved_back if isinstance(saved_back, str) and saved_back else HOME
+
+        if order.status == Order.Status.CONFIRMED:
+            title = "✅ پرداخت سفارش تأیید شده است"
+            body = (
+                f"شمارهٔ سفارش · {order.number}\n"
+                f"محصول · {' '.join(order.product_name.split())} — {' '.join(order.plan_name.split())}"
+            )
+            rows = [
+                [_button("🧾 جزئیات این خرید", f"{PURCHASES}:detail:{order.pk}:1")],
+                [_button(HOME_LABEL, HOME)],
+            ]
+            bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+            return CatalogMenu(_message(title, body), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+
+        web_attempt = (
+            order.payment_attempts.select_related("order")
+            .filter(channel=PaymentAttempt.Channel.WEB, provider__in=("zibal", "zarinpal"))
+            .order_by("-pk")
+            .first()
+        )
+        if (
+            web_attempt is not None
+            and web_attempt.status == PaymentAttempt.Status.PENDING
+            and order.status == Order.Status.PENDING
+            and order.reserved_until
+            and order.reserved_until > timezone.now()
+        ):
+            url = adapter_for_web_attempt(web_attempt).checkout_url(web_attempt) or ""
+            if url:
+                return _render_toman_invoice_menu(order, web_attempt, url, back_cb)
+
+        expired = order.status == Order.Status.EXPIRED or (
+            order.status == Order.Status.PENDING and order.reserved_until and order.reserved_until <= timezone.now()
+        )
+        if order.payment_unknown and expired:
+            state = "در حال بررسی مالی · مهلت رزرو به پایان رسیده است."
+        elif expired:
+            state = "مهلت رزرو این سفارش به پایان رسیده است."
+        elif order.status == Order.Status.CANCELLED:
+            state = "این سفارش لغو شده است."
+        else:
+            state = "در انتظار تکمیل پرداخت"
+        return render_zibal_notice(f"شمارهٔ سفارش · {order.number}\nوضعیت · {state}", back_cb)
+    finally:
+        connections.close_all()
+
+
+def run_stars_pre_checkout_sync(
+    *,
+    bot_id: int,
+    telegram_user_id: int,
+    invoice_payload: str,
+    currency: str,
+    total_amount: int,
+) -> tuple[bool, str]:
+    try:
+        return validate_stars_pre_checkout(
+            bot_id=bot_id,
+            telegram_user_id=telegram_user_id,
+            invoice_payload=invoice_payload,
+            currency=currency,
+            total_amount=total_amount,
+        )
+    finally:
+        connections.close_all()
+
+
+def run_stars_successful_payment_sync(
+    *,
+    bot_id: int,
+    telegram_user_id: int,
+    invoice_payload: str,
+    currency: str,
+    total_amount: int,
+    telegram_payment_charge_id: str,
+    provider_payment_charge_id: str,
+) -> tuple[str, bool]:
+    """Return (order_number, is_confirmed)."""
+    try:
+        attempt = confirm_stars_successful_payment(
+            bot_id=bot_id,
+            telegram_user_id=telegram_user_id,
+            invoice_payload=invoice_payload,
+            currency=currency,
+            total_amount=total_amount,
+            telegram_payment_charge_id=telegram_payment_charge_id,
+            provider_payment_charge_id=provider_payment_charge_id,
+        )
+        if attempt is None:
+            return "", False
+        attempt.order.refresh_from_db()
+        return attempt.order.number, attempt.order.status == Order.Status.CONFIRMED
+    finally:
+        connections.close_all()
+
+
+def stars_labeled_prices(envelope: StarsInvoiceEnvelope) -> list[LabeledPrice]:
+    return [LabeledPrice(label=envelope.price_label, amount=envelope.stars_amount)]

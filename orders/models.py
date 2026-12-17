@@ -10,12 +10,19 @@ from django.db.models.functions import Now
 from django.utils import timezone
 
 from catalog.models import DISCOUNT_CODE_REGEX, TOMAN_UNIT
+from catalog.validators import is_valid_https_url
 
 
 class Customer(models.Model):
     telegram_id = models.BigIntegerField("شناسهٔ تلگرام", unique=True)
     display_name = models.CharField("نام نمایشی", max_length=256)
     username = models.CharField("نام کاربری تلگرام", max_length=64, blank=True)
+    is_bot_admin = models.BooleanField(
+        "مدیر پنل ربات در تلگرام",
+        default=False,
+        db_default=False,
+        help_text="با فعال‌سازی، این کاربر می‌تواند با فرمان /admin در تلگرام درگاه‌های پرداخت را روشن یا خاموش کند.",
+    )
     joined_at = models.DateTimeField("زمان اولین عضویت", auto_now_add=True)
 
     class Meta:
@@ -378,3 +385,79 @@ class DeliveryJob(models.Model):
 
     def __str__(self):
         return f"تحویل سفارش {self.order_id}"
+
+
+class PaymentGatewaySettings(models.Model):
+    """Singleton database control for Toman gateways (Zibal / Zarinpal) and Telegram Stars."""
+
+    class GatewayMode(models.TextChoices):
+        SANDBOX = "sandbox", "آزمایشی (Sandbox)"
+        LIVE = "live", "واقعی (Live)"
+
+    zibal_enabled = models.BooleanField(
+        "فعال‌بودن درگاه زیبال",
+        default=False,
+        help_text="در صورت فعال‌بودن هم‌زمان زیبال و زرین‌پال، سیستم به‌طور تصادفی بین این دو سوییچ می‌کند.",
+    )
+    zibal_mode = models.CharField(
+        "حالت درگاه زیبال",
+        max_length=16,
+        choices=GatewayMode,
+        default=GatewayMode.SANDBOX,
+    )
+    zarinpal_enabled = models.BooleanField(
+        "فعال‌بودن درگاه زرین‌پال",
+        default=False,
+        help_text="اگر یکی از دو درگاه زیبال یا زرین‌پال غیرفعال باشد، همهٔ پرداخت‌های تومانی به درگاه فعال دیگر هدایت می‌شوند.",
+    )
+    zarinpal_mode = models.CharField(
+        "حالت درگاه زرین‌پال",
+        max_length=16,
+        choices=GatewayMode,
+        default=GatewayMode.SANDBOX,
+    )
+    stars_enabled = models.BooleanField(
+        "فعال‌بودن پرداخت Telegram Stars",
+        default=False,
+        help_text="نمایش دکمهٔ پرداخت استارز (XTR) داخل تلگرام برای پلن‌های دارای قیمت استارز یا نرخ تبدیل.",
+    )
+    toman_per_star = models.PositiveIntegerField(
+        "نرخ هر ۱ استارز به تومان",
+        default=0,
+        help_text="اگر بزرگ‌تر از صفر باشد (مثلاً ۱۵۰۰)، برای پلن‌های فاقد قیمت اختصاصی استارز به‌طور خودکار معادل استارز محاسبه می‌شود.",
+    )
+    public_base_url = models.CharField(
+        "نشانی پایهٔ HTTPS بازگشت از درگاه",
+        max_length=500,
+        blank=True,
+        help_text="نمونه: https://shop.example.com (اختیاری در محیط توسعهٔ آزمایشی؛ در حالت واقعی الزامی است).",
+    )
+    updated_at = models.DateTimeField("آخرین ویرایش", auto_now=True)
+
+    class Meta:
+        verbose_name = "تنظیمات درگاه‌های پرداخت"
+        verbose_name_plural = "تنظیمات درگاه‌های پرداخت"
+        constraints = [
+            models.CheckConstraint(condition=models.Q(pk=1), name="orders_gateway_settings_singleton"),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(zibal_mode__in=["sandbox", "live"])
+                    & models.Q(zarinpal_mode__in=["sandbox", "live"])
+                ),
+                name="orders_gateway_modes_valid",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        self.pk = 1
+        self.public_base_url = (self.public_base_url or "").strip().rstrip("/")
+        if self.public_base_url and not is_valid_https_url(self.public_base_url + "/"):
+            raise ValidationError({"public_base_url": "نشانی پایه باید یک آدرس معتبر با پیشوند https:// باشد."})
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return "تنظیمات درگاه‌های پرداخت"

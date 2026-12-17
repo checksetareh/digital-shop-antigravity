@@ -118,7 +118,16 @@ STORE_CREDIT_ENABLED = env_bool("STORE_CREDIT_ENABLED", default=False)
 STOCK_MASTER_KEY = os.environ.get("STOCK_MASTER_KEY", "").strip()
 RESERVATION_TTL_MINUTES = env_positive_int("RESERVATION_TTL_MINUTES", 10)
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_BOT_USERNAME = os.environ.get("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@")
 TELEGRAM_PROXY_URL = os.environ.get("TELEGRAM_PROXY_URL", "").strip()
+BOT_ADMIN_IDS = frozenset(
+    parse_id(value.strip(), "BOT_ADMIN_IDS")
+    for value in os.environ.get("BOT_ADMIN_IDS", "").split(",")
+    if value.strip()
+)
+PAYMENT_PUBLIC_BASE_URL = os.environ.get("PAYMENT_PUBLIC_BASE_URL", "").strip().rstrip("/")
+ZIBAL_MERCHANT_ID = os.environ.get("ZIBAL_MERCHANT_ID", "").strip()
+ZARINPAL_MERCHANT_ID = os.environ.get("ZARINPAL_MERCHANT_ID", "").strip()
 # Live payment processing stays disabled independently of the sandbox.
 PAYMENTS_ENABLED = False
 ZIBAL_SANDBOX_ENABLED = env_bool("ZIBAL_SANDBOX_ENABLED")

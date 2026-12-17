@@ -17,7 +17,8 @@ from catalog.admin import PriceInput
 from catalog.models import TOMAN_UNIT
 from .admin_filters import DueReservationFilter, OrderPeriodProductFilter
 from .delivery import delayed_deliveries, request_redelivery
-from .models import CreditEntry, Customer, DeliveryJob, Order, PaymentAttempt, PaymentReceipt
+from .gateways import get_gateway_runtime_config, toman_routing_status_label
+from .models import CreditEntry, Customer, DeliveryJob, Order, PaymentAttempt, PaymentGatewaySettings, PaymentReceipt
 from .selectors import (
     customers_with_wallet_summary,
     financial_review_order_ids,
@@ -344,6 +345,7 @@ class CustomerAdmin(SalesReadOnlyAdmin):
     list_per_page = 50
     show_full_result_count = False
     wallet_salt = "orders.admin.wallet-credit"
+    actions = ("grant_bot_admin", "revoke_bot_admin")
 
     def get_queryset(self, request):
         return customers_with_wallet_summary(super().get_queryset(request))
@@ -360,17 +362,38 @@ class CustomerAdmin(SalesReadOnlyAdmin):
     def _can_view_wallet(self, user):
         return user.has_perm("orders.view_creditentry") or user.has_perm("orders.add_creditentry")
 
+    def get_actions(self, request):
+        if not request.user.is_superuser:
+            return {}
+        actions = admin.ModelAdmin.get_actions(self, request)
+        actions.pop("delete_selected", None)
+        return actions
+
+    @admin.action(description="اعطای دسترسی پنل مدیریت داخل ربات (/admin)")
+    def grant_bot_admin(self, request, queryset):
+        if not request.user.is_superuser:
+            raise PermissionDenied
+        updated = queryset.filter(is_bot_admin=False).update(is_bot_admin=True)
+        self.message_user(request, f"دسترسی مدیریت داخل ربات برای {display_amount(updated)} کاربر فعال شد.", messages.SUCCESS)
+
+    @admin.action(description="لغو دسترسی پنل مدیریت داخل ربات (/admin)")
+    def revoke_bot_admin(self, request, queryset):
+        if not request.user.is_superuser:
+            raise PermissionDenied
+        updated = queryset.filter(is_bot_admin=True).update(is_bot_admin=False)
+        self.message_user(request, f"دسترسی مدیریت داخل ربات برای {display_amount(updated)} کاربر لغو شد.", messages.SUCCESS)
+
     def get_list_display(self, request):
         columns = ["display_name", "telegram_username", "telegram_id"]
         if self._can_view_wallet(request.user):
             columns.append("wallet_balance")
-        columns.extend(["confirmed_orders", "joined_at"])
+        columns.extend(["confirmed_orders", "is_bot_admin", "joined_at"])
         if request.user.has_perm("orders.add_creditentry"):
             columns.append("adjust_credit_action")
         return tuple(columns)
 
     def get_fields(self, request, obj=None):
-        fields = ["display_name", "telegram_username", "telegram_id", "joined_at", "confirmed_orders"]
+        fields = ["display_name", "telegram_username", "telegram_id", "is_bot_admin", "joined_at", "confirmed_orders"]
         if self._can_view_wallet(request.user):
             fields.append("wallet_balance")
         if request.user.has_perm("orders.view_creditentry"):
@@ -531,4 +554,41 @@ class CreditEntryAdmin(SalesReadOnlyAdmin):
     @admin.display(description="ثبت‌کننده")
     def actor_display(self, obj):
         return obj.actor.get_username() if obj.actor_id else "سیستم"
+
+
+@admin.register(PaymentGatewaySettings)
+class PaymentGatewaySettingsAdmin(admin.ModelAdmin):
+    readonly_fields = ("routing_status", "updated_at")
+    fieldsets = (
+        ("درگاه آنلاین تومانی (چرخش تصادفی هوشمند بین زیبال و زرین‌پال)", {
+            "fields": (
+                "routing_status",
+                "zibal_enabled",
+                "zibal_mode",
+                "zarinpal_enabled",
+                "zarinpal_mode",
+                "public_base_url",
+            ),
+        }),
+        ("پرداخت داخل تلگرام با Stars (XTR)", {
+            "fields": ("stars_enabled", "toman_per_star", "updated_at"),
+        }),
+    )
+
+    @admin.display(description="وضعیت فعلی مسیریابی تومانی")
+    def routing_status(self, obj=None):
+        return toman_routing_status_label(get_gateway_runtime_config())
+
+    def has_add_permission(self, request):
+        return super().has_add_permission(request) and not PaymentGatewaySettings.objects.filter(pk=1).exists()
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def changelist_view(self, request, extra_context=None):
+        if PaymentGatewaySettings.objects.filter(pk=1).exists() and self.has_view_or_change_permission(request):
+            return redirect(reverse("admin:orders_paymentgatewaysettings_change", args=[1]))
+        if self.has_add_permission(request):
+            return redirect(reverse("admin:orders_paymentgatewaysettings_add"))
+        return super().changelist_view(request, extra_context)
 

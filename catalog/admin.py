@@ -188,7 +188,7 @@ class ProductPlanInline(admin.StackedInline):
     extra = 0
     can_delete = False
     show_change_link = True
-    fields = ("name", "price", "duration_days", "activation_guide", "is_active", "sort_order")
+    fields = ("name", "price", "stars_price", "duration_days", "activation_guide", "is_active", "sort_order")
     ordering = ("sort_order", "pk")
 
 
@@ -259,7 +259,7 @@ class ProductPlanAdmin(CatalogAdmin):
     ordering = ("sort_order", "pk")
     autocomplete_fields = ("product",)
     fields = (
-        "product", "name", "price", "duration_days", "activation_guide", "is_active", "sort_order",
+        "product", "name", "price", "stars_price", "duration_days", "activation_guide", "is_active", "sort_order",
         "created_at", "updated_at",
     )
     actions = ("archive_selected", "restore_selected")

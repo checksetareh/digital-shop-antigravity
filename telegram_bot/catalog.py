@@ -56,6 +56,7 @@ class PlanSelection:
     back: str
     quoted_price: int | None
     available_count: int = 0
+    stars_price: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -557,8 +558,12 @@ def _summary(plan, store_page, plan_page, quoted_price=None):
         _delivery_methods([plan]), f"راهنمای فعال‌سازی · {guide}" if guide else "",
     )
     bold = MessageEntity(type="bold", offset=_text_length(name_prefix), length=_text_length(plan.product.name))
-    return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=[_navigation(back)]), [bold],
-                       PlanSelection(plan.pk, plan.price, back, quoted_price, plan.available_count))
+    return CatalogMenu(
+        text,
+        InlineKeyboardMarkup(inline_keyboard=[_navigation(back)]),
+        [bold],
+        PlanSelection(plan.pk, plan.price, back, quoted_price, plan.available_count, plan.stars_price),
+    )
 
 
 def _available_plans(product_id, store_page):

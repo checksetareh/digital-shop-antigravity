@@ -132,6 +132,13 @@ class ProductPlan(CatalogRecord):
     duration_days = models.PositiveIntegerField(
         "مدت اشتراک (روز)", validators=[MinValueValidator(1)]
     )
+    stars_price = models.PositiveIntegerField(
+        "قیمت اختصاصی استارز (XTR)",
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+        help_text="اختیاری؛ در صورت خالی‌بودن و فعال‌بودن نرخ تبدیل استارز در تنظیمات درگاه‌ها، خودکار از قیمت تومانی محاسبه می‌شود.",
+    )
     activation_guide = models.TextField("راهنمای مشترک فعال‌سازی", blank=True)
 
     objects = ProductPlanQuerySet.as_manager()
@@ -146,6 +153,10 @@ class ProductPlan(CatalogRecord):
             models.CheckConstraint(
                 condition=models.Q(duration_days__gte=1),
                 name="catalog_plan_duration_positive",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(stars_price__isnull=True) | models.Q(stars_price__gte=1),
+                name="catalog_plan_stars_positive",
             ),
         ]
 
