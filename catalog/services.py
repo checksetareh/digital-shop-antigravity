@@ -1,6 +1,6 @@
 """Shared catalog lifecycle rules."""
 
-from .models import CatalogQuerySet, CategoryQuerySet, ProductPlanQuerySet, ProductQuerySet
+from .models import CatalogQuerySet, CategoryQuerySet, DiscountCodeQuerySet, ProductPlanQuerySet, ProductQuerySet
 
 
 def deletion_block_reason(record):
@@ -48,3 +48,11 @@ def archive_buttons(buttons: CatalogQuerySet) -> int:
 
 def restore_buttons(buttons: CatalogQuerySet) -> int:
     return buttons.restore()
+
+
+def archive_discount_codes(codes: DiscountCodeQuerySet) -> int:
+    return codes.archive()
+
+
+def restore_discount_codes(codes: DiscountCodeQuerySet) -> int:
+    return codes.restore()

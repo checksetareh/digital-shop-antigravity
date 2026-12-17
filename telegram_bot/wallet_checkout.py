@@ -12,8 +12,10 @@ from django.core.signing import b62_decode, b62_encode
 
 from catalog import selectors
 from catalog.models import TOMAN_UNIT
+from orders.discounts import DiscountQuote
 from orders.services import get_or_update_customer
 from orders.wallet import InsufficientCredit, confirmed_toman_balance, purchase_with_wallet
+from . import discount_checkout
 from .catalog import (
     CatalogMenu,
     HOME,
@@ -34,6 +36,7 @@ PAY_PREFIX = PREFIX + "pay:"
 PRIVATE_NOTICE = "پرداخت با کیف‌پول فقط در گفت‌وگوی خصوصی خودتان با ربات مجاز است."
 STALE_NOTICE = "این فرم پرداخت منقضی شده است. پلن مورد نظر را دوباره از ویترین باز کنید."
 BACK_TTL = 3600
+NONCE_TTL = 900
 _NONCE_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 _ASK_PATTERN = re.compile(r"([0-9A-Za-z]{1,11})\.([0-9A-Za-z]{1,11})")
 _PAY_PATTERN = re.compile(r"([0-9A-Za-z]{1,11})\.([0-9A-Za-z]{1,11})\.([0-9A-Za-z]{6})")
@@ -42,6 +45,10 @@ _MAX_TOMAN_PRICE = 10**12
 
 def _back_key(bot_id: int, telegram_id: int, message_id: int) -> str:
     return f"store-wallet:back:{bot_id}:{telegram_id}:{message_id}"
+
+
+def _nonce_key(bot_id: int, telegram_id: int, nonce: str) -> str:
+    return f"store-wallet:nonce:{bot_id}:{telegram_id}:{nonce}"
 
 
 def _make_nonce() -> str:
@@ -82,30 +89,41 @@ def attach_wallet_option(
     bot_id: int,
     message_id: int,
     summary_callback: str,
+    discount_quote: DiscountQuote | None = None,
 ) -> CatalogMenu:
-    """Decorate an in-stock private plan summary with live wallet balance and pay CTA."""
+    """Decorate an in-stock private plan summary with live wallet balance or free coupon CTA."""
     selection = menu.selection
     if selection is None or selection.available_count <= 0:
         return menu
     if selection.quoted_price is not None and selection.price != selection.quoted_price:
         return menu
-    if not selectors.get_storefront_config().store_credit_enabled:
+
+    effective_price = discount_quote.final_price if discount_quote is not None else selection.price
+    wallet_enabled = selectors.get_storefront_config().store_credit_enabled
+    free_coupon = effective_price == 0 and discount_quote is not None
+    if not wallet_enabled and not free_coupon:
         return menu
 
     customer = get_or_update_customer(
         telegram_id=user.id, display_name=user.full_name, username=user.username,
     )
-    balance = confirmed_toman_balance(customer.pk)
     cache.set(_back_key(bot_id, user.id, message_id), summary_callback, BACK_TTL)
+    callback = f"{ASK_PREFIX}{b62_encode(selection.plan_id)}.{b62_encode(int(selection.price))}"
 
-    if balance >= selection.price:
+    if free_coupon and not wallet_enabled:
+        pay_row = [InlineKeyboardButton(text="🎁 دریافت رایگان با کد تخفیف", callback_data=callback)]
+        rows = [pay_row, *menu.markup.inline_keyboard]
+        return replace(menu, markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+    balance = confirmed_toman_balance(customer.pk)
+    if balance >= effective_price:
         wallet_line = f"👛 اعتبار کیف‌پول شما · {_number(balance)} {TOMAN_UNIT}"
-        label = (
-            f"👛 پرداخت با کیف‌پول ({_number(selection.price)} {TOMAN_UNIT})"
-            if selection.price > 0
-            else "👛 دریافت آنی با کیف‌پول (رایگان)"
-        )
-        callback = f"{ASK_PREFIX}{b62_encode(selection.plan_id)}.{b62_encode(int(selection.price))}"
+        if free_coupon:
+            label = "🎁 دریافت رایگان با کد تخفیف"
+        elif effective_price > 0:
+            label = f"👛 پرداخت با کیف‌پول ({_number(effective_price)} {TOMAN_UNIT})"
+        else:
+            label = "👛 دریافت آنی با کیف‌پول (رایگان)"
         pay_row = [InlineKeyboardButton(text=label, callback_data=callback)]
         rows = [pay_row, *menu.markup.inline_keyboard]
         return replace(
@@ -114,7 +132,7 @@ def attach_wallet_option(
             markup=InlineKeyboardMarkup(inline_keyboard=rows),
         )
 
-    shortage = selection.price - balance
+    shortage = effective_price - balance
     wallet_line = (
         f"👛 اعتبار کیف‌پول شما · {_number(balance)} {TOMAN_UNIT} "
         f"(کمبود اعتبار: {_number(shortage)} {TOMAN_UNIT})"
@@ -138,8 +156,6 @@ def handle_wallet_callback(
             return render_zibal_notice(STALE_NOTICE, HOME)
         plan_id, quoted_price = parsed
         cancel_target = saved_back if isinstance(saved_back, str) and saved_back else f"catalog:plan:{plan_id}"
-        if not selectors.get_storefront_config().store_credit_enabled:
-            return render_zibal_notice("پرداخت با اعتبار کیف‌پول در حال حاضر فعال نیست.", cancel_target)
 
         plan = selectors.get_sellable_plans().filter(pk=plan_id).first()
         if plan is None:
@@ -149,12 +165,24 @@ def handle_wallet_callback(
         if plan.price != quoted_price:
             return render_zibal_notice("قیمت این پلن تغییر کرده است. خلاصهٔ پلن را دوباره باز کنید.", cancel_target)
 
+        quote, expiry_notice = discount_checkout.get_active_discount_quote(
+            bot_id=bot_id, user=user, message_id=message_id, plan_id=plan_id,
+        )
+        if expiry_notice:
+            return render_zibal_notice(expiry_notice, cancel_target)
+
+        effective_price = quote.final_price if quote is not None else plan.price
+        applied_code = quote.code if quote is not None else None
+        wallet_enabled = selectors.get_storefront_config().store_credit_enabled
+        if effective_price > 0 and not wallet_enabled:
+            return render_zibal_notice("پرداخت با اعتبار کیف‌پول در حال حاضر فعال نیست.", cancel_target)
+
         customer = get_or_update_customer(
             telegram_id=user.id, display_name=user.full_name, username=user.username,
         )
         balance = confirmed_toman_balance(customer.pk)
-        if balance < plan.price:
-            shortage = plan.price - balance
+        if effective_price > 0 and balance < effective_price:
+            shortage = effective_price - balance
             return render_zibal_notice(
                 f"اعتبار کیف‌پول کافی نیست.\n"
                 f"اعتبار فعلی · {_number(balance)} {TOMAN_UNIT}\n"
@@ -163,21 +191,36 @@ def handle_wallet_callback(
             )
 
         nonce = _make_nonce()
+        cache.set(_nonce_key(bot_id, user.id, nonce), (plan.pk, int(plan.price), applied_code), NONCE_TTL)
         pay_cb = f"{PAY_PREFIX}{b62_encode(plan.pk)}.{b62_encode(int(plan.price))}.{nonce}"
-        remaining = balance - plan.price
-        title = "👛 تأیید خرید با کیف‌پول"
-        details = (
-            f"محصول · {' '.join(plan.product.name.split())}\n"
-            f"پلن · {' '.join(plan.name.split())} ({_number(plan.duration_days)} روز)\n"
-            f"مبلغ قابل کسر · {_number(plan.price)} {TOMAN_UNIT}\n"
-            f"اعتبار فعلی · {_number(balance)} {TOMAN_UNIT}\n"
-            f"اعتبار پس از خرید · {_number(remaining)} {TOMAN_UNIT}"
+        remaining = balance - effective_price
+        title = "🎁 تأیید دریافت رایگان با کد تخفیف" if effective_price == 0 and quote else "👛 تأیید خرید با کیف‌پول"
+        detail_lines = [
+            f"محصول · {' '.join(plan.product.name.split())}",
+            f"پلن · {' '.join(plan.name.split())} ({_number(plan.duration_days)} روز)",
+        ]
+        if quote is not None:
+            detail_lines.extend([
+                f"قیمت پایه · {_number(plan.price)} {TOMAN_UNIT}",
+                f"کد تخفیف · {quote.code} (−{_number(quote.discount_amount)} {TOMAN_UNIT})",
+                f"مبلغ قابل پرداخت · {_number(effective_price)} {TOMAN_UNIT}",
+            ])
+        else:
+            detail_lines.append(f"مبلغ قابل کسر · {_number(effective_price)} {TOMAN_UNIT}")
+        if wallet_enabled or effective_price > 0:
+            detail_lines.extend([
+                f"اعتبار فعلی · {_number(balance)} {TOMAN_UNIT}",
+                f"اعتبار پس از خرید · {_number(remaining)} {TOMAN_UNIT}",
+            ])
+        prompt = (
+            "با تأیید نهایی، سفارش رایگان با کد تخفیف بلافاصله ثبت و ارسال می‌شود."
+            if effective_price == 0
+            else "با تأیید نهایی، مبلغ از کیف‌پول شما کسر و سفارش بلافاصله ثبت می‌شود."
         )
-        prompt = "با تأیید نهایی، مبلغ از کیف‌پول شما کسر و سفارش بلافاصله ثبت می‌شود."
-        text = _message(title, details, prompt)
+        text = _message(title, "\n".join(detail_lines), prompt)
         confirm_label = (
-            f"✅ تأیید و پرداخت {_number(plan.price)} {TOMAN_UNIT}"
-            if plan.price > 0
+            f"✅ تأیید و پرداخت {_number(effective_price)} {TOMAN_UNIT}"
+            if effective_price > 0
             else "✅ تأیید و دریافت رایگان"
         )
         rows = [
@@ -193,6 +236,17 @@ def handle_wallet_callback(
             return render_zibal_notice(STALE_NOTICE, HOME)
         plan_id, quoted_price, nonce = parsed_pay
         cancel_target = saved_back if isinstance(saved_back, str) and saved_back else f"catalog:plan:{plan_id}"
+        nonce_state = cache.get(_nonce_key(bot_id, user.id, nonce))
+        if nonce_state is not None:
+            if nonce_state[:2] != (plan_id, quoted_price):
+                return render_zibal_notice(STALE_NOTICE, HOME)
+            applied_code = nonce_state[2]
+        else:
+            # Never drop an active coupon silently if the confirmation nonce expired.
+            if cache.get(discount_checkout.active_coupon_key(bot_id, user.id, message_id)) is not None:
+                return render_zibal_notice(STALE_NOTICE, cancel_target)
+            applied_code = None
+
         customer = get_or_update_customer(
             telegram_id=user.id, display_name=user.full_name, username=user.username,
         )
@@ -203,6 +257,7 @@ def handle_wallet_callback(
                 plan_id=plan_id,
                 quoted_price=quoted_price,
                 attempt_key=attempt_key,
+                discount_code=applied_code,
             )
         except InsufficientCredit as exc:
             shortage = max(Decimal(0), exc.required - exc.balance)
@@ -215,17 +270,24 @@ def handle_wallet_callback(
         except ValidationError as exc:
             return render_zibal_notice(" ".join(exc.messages), cancel_target)
 
+        discount_checkout.clear_active_coupon(bot_id, user.id, message_id)
         order = result.order
-        title = "✅ خرید با کیف‌پول انجام شد"
-        receipt_lines = (
-            f"شمارهٔ سفارش · {order.number}\n"
-            f"محصول · {' '.join(order.product_name.split())}\n"
-            f"پلن · {' '.join(order.plan_name.split())} ({_number(order.duration_days)} روز)\n"
-            f"مبلغ پرداخت‌شده · {_number(order.amount)} {order.unit}\n"
-            f"اعتبار باقی‌مانده · {_number(result.remaining_balance)} {TOMAN_UNIT}"
-        )
+        title = "✅ سفارش رایگان با کد تخفیف ثبت شد" if order.amount == 0 and order.discount_amount else "✅ خرید با کیف‌پول انجام شد"
+        receipt_parts = [
+            f"شمارهٔ سفارش · {order.number}",
+            f"محصول · {' '.join(order.product_name.split())}",
+            f"پلن · {' '.join(order.plan_name.split())} ({_number(order.duration_days)} روز)",
+        ]
+        if order.discount_amount:
+            receipt_parts.append(
+                f"تخفیف اعمال‌شده · {_number(order.discount_amount)} {order.unit}"
+                + (f" ({order.discount_code_text})" if order.discount_code_text else "")
+            )
+        receipt_parts.append(f"مبلغ پرداخت‌شده · {_number(order.amount)} {order.unit}")
+        if selectors.get_storefront_config().store_credit_enabled or order.amount > 0:
+            receipt_parts.append(f"اعتبار باقی‌مانده · {_number(result.remaining_balance)} {TOMAN_UNIT}")
         delivery_note = "📦 سفارش شما در صف تحویل قرار گرفت و محتوای آن در همین گفت‌وگو ارسال می‌شود."
-        text = _message(title, receipt_lines, delivery_note)
+        text = _message(title, "\n".join(receipt_parts), delivery_note)
         rows = [
             [_button("🧾 جزئیات این خرید", f"{PURCHASES}:detail:{order.pk}:1")],
             [_button("🏠 بازگشت به ویترین", HOME)],

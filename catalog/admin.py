@@ -12,10 +12,11 @@ from django.contrib.admin.widgets import AdminIntegerFieldWidget
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied, SuspiciousOperation, ValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Count
+from django.db.models import Count, Q
 from django.http import Http404, HttpResponseNotAllowed, HttpResponseServerError
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import path, reverse
+from django.utils import formats, timezone
 from django.utils.decorators import method_decorator
 from django.utils.html import format_html
 from django.views.debug import SafeExceptionReporterFilter
@@ -23,13 +24,23 @@ from django.views.decorators.debug import sensitive_post_parameters
 
 from config.operations import logger
 
-from .models import Category, Product, ProductPlan, StockUnit, StorefrontButton, StorefrontSettings
+from .models import (
+    Category,
+    DiscountCode,
+    Product,
+    ProductPlan,
+    StockUnit,
+    StorefrontButton,
+    StorefrontSettings,
+    TOMAN_UNIT,
+)
 from .selectors import low_stock_plans, plans_with_stock_totals
 from .stock import archive_units, insert_stock_codes, persist_stock_unit, prepare_stock_unit, preview_stock_codes, restore_units
 from .stock_crypto import stock_key_identity
 from .services import (
-    archive_buttons, archive_categories, archive_plans, archive_products, deletion_block_reason,
-    restore_buttons, restore_categories, restore_plans, restore_products,
+    archive_buttons, archive_categories, archive_discount_codes, archive_plans, archive_products,
+    deletion_block_reason, restore_buttons, restore_categories, restore_discount_codes,
+    restore_plans, restore_products,
 )
 
 
@@ -567,3 +578,154 @@ class StorefrontButtonAdmin(CatalogAdmin):
     @admin.action(description="فعال‌سازی مجدد دکمه‌های انتخاب‌شده", permissions=["change"])
     def restore_selected(self, request, queryset):
         self.change_active_status(request, queryset, active=True, service=restore_buttons)
+
+
+def _persian_int(value) -> str:
+    return format(int(value), ",d").translate(str.maketrans("0123456789,", "۰۱۲۳۴۵۶۷۸۹٬"))
+
+
+class DiscountCodeAdminForm(forms.ModelForm):
+    allowed_customer_telegram_id = forms.IntegerField(
+        label="شناسهٔ تلگرام مشتری اختصاصی",
+        required=False,
+        min_value=1,
+        help_text="اختیاری؛ فقط برای محدودکردن کد تخفیف به یک مشتری خاص، شناسهٔ عددی تلگرام او را وارد کنید.",
+    )
+
+    class Meta:
+        model = DiscountCode
+        fields = (
+            "code", "description", "kind", "value", "max_discount_amount", "min_order_amount",
+            "is_active", "sort_order", "max_total_uses", "max_uses_per_customer",
+            "first_purchase_only", "starts_at", "expires_at", "category", "product", "plan",
+        )
+        widgets = {
+            "max_discount_amount": PriceInput,
+            "min_order_amount": PriceInput,
+        }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance and self.instance.pk and self.instance.allowed_customer_id:
+            self.fields["allowed_customer_telegram_id"].initial = self.instance.allowed_customer.telegram_id
+
+    def clean(self):
+        from orders.models import Customer
+
+        cleaned = super().clean()
+        telegram_id = cleaned.get("allowed_customer_telegram_id")
+        if telegram_id:
+            customer = Customer.objects.filter(telegram_id=telegram_id).first()
+            if customer is None:
+                self.add_error(
+                    "allowed_customer_telegram_id",
+                    "مشتری با این شناسهٔ تلگرام یافت نشد. مشتری ابتدا باید در ربات /start بفرستد.",
+                )
+            else:
+                self.instance.allowed_customer = customer
+        else:
+            self.instance.allowed_customer = None
+        return cleaned
+
+
+class DiscountCodeChangeList(ChangeList):
+    def get_queryset(self, request):
+        now = timezone.now()
+        active_order_filter = (
+            Q(orders__status="confirmed")
+            | Q(orders__status="pending", orders__payment_unknown=True)
+            | Q(orders__status="pending", orders__reserved_until__gt=now)
+        )
+        return super().get_queryset(request).annotate(
+            active_uses_total=Count("orders", filter=active_order_filter),
+        )
+
+
+@admin.register(DiscountCode)
+class DiscountCodeAdmin(CatalogAdmin):
+    form = DiscountCodeAdminForm
+    list_display = (
+        "code", "discount_summary", "scope_summary", "usage_summary",
+        "window_summary", "status_badge", "updated_at",
+    )
+    list_filter = (ArchiveStatusFilter, "kind", "first_purchase_only")
+    search_fields = ("code", "description", "category__name", "product__name", "plan__name")
+    list_select_related = ("category", "product", "plan", "allowed_customer")
+    autocomplete_fields = ("category", "product", "plan")
+    ordering = ("sort_order", "-pk")
+    fieldsets = (
+        ("مشخصات کد و مقدار تخفیف", {
+            "fields": (
+                "code", "description", "kind", "value", "max_discount_amount",
+                "min_order_amount", "is_active", "sort_order",
+            ),
+        }),
+        ("سقف مصرف و بازهٔ زمانی", {
+            "fields": (
+                "max_total_uses", "max_uses_per_customer", "first_purchase_only",
+                "starts_at", "expires_at",
+            ),
+        }),
+        ("محدودیت هدف (اختیاری)", {
+            "fields": (
+                "category", "product", "plan", "allowed_customer_telegram_id",
+                "created_at", "updated_at",
+            ),
+        }),
+    )
+    actions = ("archive_selected", "restore_selected")
+
+    def get_changelist(self, request, **kwargs):
+        return DiscountCodeChangeList
+
+    @admin.display(description="میزان تخفیف")
+    def discount_summary(self, obj):
+        if obj.kind == DiscountCode.Kind.PERCENT:
+            base = f"{_persian_int(obj.value)}٪"
+            if obj.max_discount_amount:
+                return f"{base} (تا {_persian_int(obj.max_discount_amount)} {TOMAN_UNIT})"
+            return base
+        return f"{_persian_int(obj.value)} {TOMAN_UNIT}"
+
+    @admin.display(description="دامنهٔ شمول")
+    def scope_summary(self, obj):
+        parts = []
+        if obj.plan_id:
+            parts.append(f"پلن: {obj.plan}")
+        elif obj.product_id:
+            parts.append(f"محصول: {obj.product.name}")
+        elif obj.category_id:
+            parts.append(f"دسته: {obj.category.name}")
+        else:
+            parts.append("همهٔ پلن‌ها")
+        if obj.allowed_customer_id:
+            parts.append("مشتری خاص")
+        if obj.first_purchase_only:
+            parts.append("خرید اول")
+        return " · ".join(parts)
+
+    @admin.display(description="مصرف / ظرفیت", ordering="active_uses_total")
+    def usage_summary(self, obj):
+        used = _persian_int(getattr(obj, "active_uses_total", 0))
+        if obj.max_total_uses is None:
+            return f"{used} از ∞"
+        return f"{used} از {_persian_int(obj.max_total_uses)}"
+
+    @admin.display(description="اعتبار زمانی")
+    def window_summary(self, obj):
+        now = timezone.now()
+        if obj.starts_at and now < obj.starts_at:
+            return f"از {formats.date_format(timezone.localtime(obj.starts_at), 'SHORT_DATETIME_FORMAT')}"
+        if obj.expires_at:
+            if now >= obj.expires_at:
+                return "منقضی‌شده"
+            return f"تا {formats.date_format(timezone.localtime(obj.expires_at), 'SHORT_DATETIME_FORMAT')}"
+        return "بدون انقضا"
+
+    @admin.action(description="بایگانی کدهای تخفیف انتخاب‌شده", permissions=["change"])
+    def archive_selected(self, request, queryset):
+        self.change_active_status(request, queryset, active=False, service=archive_discount_codes)
+
+    @admin.action(description="فعال‌سازی مجدد کدهای تخفیف انتخاب‌شده", permissions=["change"])
+    def restore_selected(self, request, queryset):
+        self.change_active_status(request, queryset, active=True, service=restore_discount_codes)

@@ -104,15 +104,15 @@ class OrderChangeList(ChangeList):
 class OrderAdmin(SalesReadOnlyAdmin):
     list_display = ("number", "product_name", "order_amount", "status", "delivery_state", "placed_at")
     list_filter = ("status", OrderPeriodProductFilter, FinancialReviewFilter, DueReservationFilter)
-    search_fields = ("number__exact",)
+    search_fields = ("number__exact", "discount_code_text__iexact")
     ordering = ("-pk",)
     list_per_page = 50
     show_full_result_count = False
-    search_help_text = "شمارهٔ کامل سفارش را وارد کنید."
+    search_help_text = "شمارهٔ کامل سفارش یا کد تخفیف ثبت‌شده را وارد کنید."
     show_facets = admin.ShowFacets.NEVER
     fieldsets = (
         ("سفارش", {"fields": ("number", "placed_at", "status", "product_name", "plan_name", "duration_days",
-                              "order_amount", "discount_amount")}),
+                              "order_amount", "discount_display")}),
         ("رزرو", {"fields": ("reservation_state", "reserved_until")}),
         ("پرداخت", {"fields": ("payment_state", "settlement_info", "review_info")}),
         ("تحویل", {"fields": ("delivery_state", "delivery_info")}),
@@ -156,6 +156,15 @@ class OrderAdmin(SalesReadOnlyAdmin):
     @admin.display(description="مبلغ سفارش", ordering="amount")
     def order_amount(self, obj):
         return f"{display_amount(obj.amount)} {obj.unit}"
+
+    @admin.display(description="تخفیف ثبت‌شده")
+    def discount_display(self, obj):
+        if not obj.discount_amount:
+            return "—"
+        base = f"{display_amount(obj.discount_amount)} {obj.unit}"
+        if obj.discount_code_text:
+            return f"{base} (کد {obj.discount_code_text})"
+        return base
 
     @admin.display(description="وضعیت رزرو")
     def reservation_state(self, obj):

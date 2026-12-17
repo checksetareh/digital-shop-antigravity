@@ -15,7 +15,8 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         sales_read = {"orders.view_order", "orders.view_deliveryjob"}
         catalog_models = (
-            "category", "product", "productplan", "stockunit", "storefrontsettings", "storefrontbutton",
+            "category", "product", "productplan", "stockunit",
+            "storefrontsettings", "storefrontbutton", "discountcode",
         )
         catalog_read = {f"catalog.view_{model}" for model in catalog_models}
         catalog_write = {

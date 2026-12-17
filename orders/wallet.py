@@ -13,9 +13,10 @@ from django.utils import timezone
 from catalog.models import ProductPlan, StockUnit, TOMAN_UNIT
 from catalog.selectors import get_storefront_config
 from config.operations import observe
+from .discounts import evaluate_discount_code, lock_discount_by_raw_code
 from .models import CreditEntry, Customer, Order, PaymentReceipt
 from .payments import VerifiedPayment, _record_verified
-from .reservations import OutOfStock, ReservationBusy, _plan_snapshot, _short_transaction
+from .reservations import OutOfStock, ReservationBusy, _plan_snapshot_with_hierarchy, _short_transaction
 
 
 class WalletDisabled(ValidationError):
@@ -97,14 +98,22 @@ def adjust_customer_credit(*, customer: Customer, amount, note: str, reference: 
 
 @observe("checkout.wallet", expected=(ValidationError,))
 @_short_transaction()
-def purchase_with_wallet(*, customer: Customer, plan_id: int, quoted_price=None, attempt_key: str) -> WalletPurchaseResult:
+def purchase_with_wallet(
+    *,
+    customer: Customer,
+    plan_id: int,
+    quoted_price=None,
+    attempt_key: str,
+    discount_code: str | None = None,
+) -> WalletPurchaseResult:
     """Atomically debit wallet credit, allocate a stock unit, settle the order, and enqueue delivery."""
     if not isinstance(attempt_key, str) or not 0 < len(attempt_key.strip()) <= 128 or attempt_key != attempt_key.strip():
         raise ValidationError("کلید تلاش خرید نامعتبر است.")
-    if not get_storefront_config().store_credit_enabled:
+    wallet_enabled = get_storefront_config().store_credit_enabled
+    if not discount_code and not wallet_enabled:
         raise WalletDisabled()
 
-    # Hold the customer row lock across replay check, balance read, stock allocation, and debit.
+    # Hold the customer row lock across replay check, discount lock, balance read, stock allocation, and debit.
     Customer.objects.select_for_update(no_key=True).only("pk").get(pk=customer.pk)
     existing = Order.objects.select_for_update().filter(customer=customer, attempt_key=attempt_key).first()
     if existing is not None:
@@ -118,18 +127,41 @@ def purchase_with_wallet(*, customer: Customer, plan_id: int, quoted_price=None,
             )
         raise ValidationError("این تلاش خرید دیگر معتبر نیست.")
 
+    locked_discount = lock_discount_by_raw_code(discount_code) if discount_code else None
     plan = ProductPlan.objects.only("id").filter(pk=plan_id).first()
     if plan is None:
         raise ValidationError("این پلن قابل فروش نیست.")
-    product_name, plan_name, duration_days, price = _plan_snapshot(plan)
+    product_name, plan_name, duration_days, base_price, product_id, category_id = _plan_snapshot_with_hierarchy(plan)
     if quoted_price is not None:
         cleaned_quote = Order._meta.get_field("amount").clean(quoted_price, None)
-        if cleaned_quote != price:
+        if cleaned_quote != base_price:
             raise PriceChanged()
 
+    final_price = base_price
+    discount_amount = Decimal(0)
+    applied_discount = None
+    applied_code_text = ""
+    if discount_code:
+        quote = evaluate_discount_code(
+            raw_code=discount_code,
+            customer=customer,
+            plan_id=plan.pk,
+            product_id=product_id,
+            category_id=category_id,
+            base_price=base_price,
+            locked_discount=locked_discount,
+        )
+        final_price = quote.final_price
+        discount_amount = quote.discount_amount
+        applied_discount = quote.discount
+        applied_code_text = quote.code
+
+    if final_price > 0 and not wallet_enabled:
+        raise WalletDisabled()
+
     current_balance = confirmed_toman_balance(customer.pk)
-    if current_balance < price:
-        raise InsufficientCredit(balance=current_balance, required=price)
+    if current_balance < final_price:
+        raise InsufficientCredit(balance=current_balance, required=final_price)
 
     free = StockUnit.objects.filter(plan_id=plan_id, status=StockUnit.Status.AVAILABLE)
     unit = free.select_for_update(skip_locked=True).only("pk").order_by("pk").first()
@@ -147,7 +179,10 @@ def purchase_with_wallet(*, customer: Customer, plan_id: int, quoted_price=None,
         product_name=product_name,
         plan_name=plan_name,
         duration_days=duration_days,
-        amount=price,
+        amount=final_price,
+        discount_amount=discount_amount,
+        discount_code=applied_discount,
+        discount_code_text=applied_code_text,
         unit=TOMAN_UNIT,
         placed_at=now,
         reserved_until=now + timedelta(minutes=settings.RESERVATION_TTL_MINUTES),
@@ -157,12 +192,12 @@ def purchase_with_wallet(*, customer: Customer, plan_id: int, quoted_price=None,
     unit.save(update_fields=["order", "status"])
 
     ledger_ref = f"wallet-order:{order.number}"
-    if price > 0:
+    if final_price > 0:
         CreditEntry.objects.create(
             customer=customer,
             order=order,
             kind=CreditEntry.Kind.PURCHASE,
-            amount=-price,
+            amount=-final_price,
             unit=TOMAN_UNIT,
             confirmed=True,
             reference=ledger_ref,
@@ -175,9 +210,9 @@ def purchase_with_wallet(*, customer: Customer, plan_id: int, quoted_price=None,
             order_id=order.pk,
             customer_id=customer.pk,
             reference=ledger_ref,
-            amount=price,
+            amount=final_price,
             unit=TOMAN_UNIT,
-            settled_amount=price,
+            settled_amount=final_price,
             settled_unit=TOMAN_UNIT,
             settled_at=now,
         ),
@@ -185,7 +220,7 @@ def purchase_with_wallet(*, customer: Customer, plan_id: int, quoted_price=None,
     if receipt.outcome != PaymentReceipt.Outcome.APPLIED:
         raise ValidationError("ثبت تسویهٔ کیف‌پول انجام نشد.")
 
-    remaining = current_balance - price
+    remaining = current_balance - final_price
     if remaining < 0:
-        raise InsufficientCredit(balance=current_balance, required=price)
+        raise InsufficientCredit(balance=current_balance, required=final_price)
     return WalletPurchaseResult(order=order, remaining_balance=remaining, created=True)

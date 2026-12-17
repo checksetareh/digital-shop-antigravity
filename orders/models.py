@@ -9,7 +9,7 @@ from django.db import models
 from django.db.models.functions import Now
 from django.utils import timezone
 
-from catalog.models import TOMAN_UNIT
+from catalog.models import DISCOUNT_CODE_REGEX, TOMAN_UNIT
 
 
 class Customer(models.Model):
@@ -124,6 +124,15 @@ class Order(models.Model):
     unit = models.CharField("واحد مبلغ سفارش", max_length=32)
     amount = WholeAmountField("مبلغ سفارش پس از تخفیف", max_digits=18, decimal_places=0)
     discount_amount = WholeAmountField("تخفیف ثبت‌شده", max_digits=18, decimal_places=0, default=0)
+    discount_code = models.ForeignKey(
+        "catalog.DiscountCode",
+        verbose_name="کد تخفیف",
+        on_delete=models.PROTECT,
+        related_name="orders",
+        null=True,
+        blank=True,
+    )
+    discount_code_text = models.CharField("کد تخفیف ثبت‌شده", max_length=40, blank=True, default="", db_default="")
     status = models.CharField("وضعیت سفارش", max_length=16, choices=Status, default=Status.PENDING)
 
     class Meta:
@@ -149,6 +158,18 @@ class Order(models.Model):
                 ),
                 name="orders_reservation_fields_together",
             ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(discount_code__isnull=True, discount_code_text="", discount_amount=0)
+                    | models.Q(
+                        discount_code__isnull=False,
+                        discount_code_text__regex=DISCOUNT_CODE_REGEX,
+                        discount_amount__gt=0,
+                    )
+                    | models.Q(discount_code__isnull=True, discount_code_text="", discount_amount__gt=0)
+                ),
+                name="orders_discount_fields_consistent",
+            ),
         ]
         indexes = [
             models.Index(fields=["reserved_until"], condition=models.Q(status="pending", payment_unknown=False),
@@ -156,6 +177,11 @@ class Order(models.Model):
             models.Index(
                 fields=["customer", "-placed_at", "-id"], condition=models.Q(status="confirmed"),
                 name="orders_confirmed_history_idx",
+            ),
+            models.Index(
+                fields=["discount_code", "customer", "status"],
+                condition=models.Q(discount_code__isnull=False),
+                name="orders_discount_usage_idx",
             ),
         ]
 

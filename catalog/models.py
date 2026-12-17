@@ -1,4 +1,5 @@
 from decimal import Decimal
+import re
 
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
@@ -12,6 +13,17 @@ TOMAN_UNIT = "تومان"
 DEFAULT_STOREFRONT_TAGLINE = "اشتراک‌های هوش مصنوعی و محصولات دیجیتال"
 DEFAULT_STOREFRONT_WELCOME = "برای دیدن قیمت و مدت، محصول دلخواهت را انتخاب کن."
 DEFAULT_EMPTY_CATALOG_MESSAGE = "فعلاً محصولی برای نمایش نداریم"
+_DISCOUNT_CODE_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_DISCOUNT_CODE_STRIP = " \t\r\n\v\f\u00a0\u200c"
+DISCOUNT_CODE_REGEX = r"^[A-Z0-9_-]{3,40}$"
+_DISCOUNT_CODE_PATTERN = re.compile(DISCOUNT_CODE_REGEX)
+
+
+def normalize_discount_code(raw: str) -> str:
+    cleaned = (raw or "").translate(_DISCOUNT_CODE_DIGITS)
+    for ch in _DISCOUNT_CODE_STRIP:
+        cleaned = cleaned.replace(ch, "")
+    return cleaned.upper()
 
 
 class CatalogQuerySet(models.QuerySet):
@@ -367,3 +379,185 @@ class StorefrontButton(CatalogRecord):
 
     def __str__(self):
         return self.label
+
+
+class DiscountCodeQuerySet(CatalogQuerySet):
+    def usable_now(self, now=None):
+        current = timezone.now() if now is None else now
+        return self.active().filter(
+            models.Q(starts_at__isnull=True) | models.Q(starts_at__lte=current),
+            models.Q(expires_at__isnull=True) | models.Q(expires_at__gt=current),
+        )
+
+
+class DiscountCode(CatalogRecord):
+    """Database-managed promotional coupon shared by admin, reservations, and wallet checkout."""
+
+    class Kind(models.TextChoices):
+        PERCENT = "percent", "درصدی"
+        FIXED = "fixed", "مبلغ ثابت (تومان)"
+
+    code = models.CharField(
+        "کد تخفیف",
+        max_length=40,
+        unique=True,
+        help_text="۳ تا ۴۰ نویسه شامل حروف انگلیسی، ارقام، خط تیره (-) یا زیرخط (_).",
+    )
+    description = models.CharField(
+        "توضیح داخلی",
+        max_length=250,
+        blank=True,
+        help_text="یادداشت مدیریتی دربارهٔ کمپین یا علت صدور کد (برای مشتری نمایش داده نمی‌شود).",
+    )
+    kind = models.CharField("نوع تخفیف", max_length=16, choices=Kind, default=Kind.PERCENT)
+    value = models.DecimalField(
+        "مقدار تخفیف",
+        max_digits=12,
+        decimal_places=0,
+        validators=[MinValueValidator(Decimal("1"))],
+        help_text="برای نوع درصدی عددی بین ۱ تا ۱۰۰ و برای مبلغ ثابت، مبلغ به تومان.",
+    )
+    max_discount_amount = models.DecimalField(
+        f"سقف مبلغ تخفیف ({TOMAN_UNIT})",
+        max_digits=12,
+        decimal_places=0,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal("1"))],
+        help_text="اختیاری؛ فقط برای کدهای درصدی جهت محدودکردن حداکثر تخفیف به تومان.",
+    )
+    min_order_amount = models.DecimalField(
+        f"حداقل قیمت پلن ({TOMAN_UNIT})",
+        max_digits=12,
+        decimal_places=0,
+        default=Decimal("0"),
+        validators=[MinValueValidator(Decimal("0"))],
+        help_text="کد فقط روی پلن‌هایی با قیمت پایه مساوی یا بیشتر از این مبلغ قابل اعمال است.",
+    )
+    max_total_uses = models.PositiveIntegerField(
+        "سقف کل دفعات استفاده",
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+        help_text="در صورت خالی‌بودن، محدودیت تعداد کل ندارد.",
+    )
+    max_uses_per_customer = models.PositiveIntegerField(
+        "سقف استفادهٔ هر مشتری",
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+        help_text="در صورت خالی‌بودن، هر مشتری به تعداد نامحدود (تا سقف کل) می‌تواند استفاده کند.",
+    )
+    first_purchase_only = models.BooleanField(
+        "فقط برای خرید اول مشتری",
+        default=False,
+        help_text="در صورت فعال‌بودن، فقط مشتریانی که سفارش تأییدشده یا رزرو فعالی ندارند مجازند.",
+    )
+    starts_at = models.DateTimeField("زمان شروع اعتبار", null=True, blank=True)
+    expires_at = models.DateTimeField("زمان پایان اعتبار", null=True, blank=True)
+    category = models.ForeignKey(
+        Category,
+        verbose_name="محدود به دسته‌بندی",
+        on_delete=models.PROTECT,
+        related_name="discount_codes",
+        null=True,
+        blank=True,
+    )
+    product = models.ForeignKey(
+        Product,
+        verbose_name="محدود به محصول",
+        on_delete=models.PROTECT,
+        related_name="discount_codes",
+        null=True,
+        blank=True,
+    )
+    plan = models.ForeignKey(
+        ProductPlan,
+        verbose_name="محدود به پلن",
+        on_delete=models.PROTECT,
+        related_name="discount_codes",
+        null=True,
+        blank=True,
+    )
+    allowed_customer = models.ForeignKey(
+        "orders.Customer",
+        verbose_name="محدود به مشتری اختصاصی",
+        on_delete=models.PROTECT,
+        related_name="personal_discount_codes",
+        null=True,
+        blank=True,
+    )
+
+    objects = DiscountCodeQuerySet.as_manager()
+
+    class Meta(CatalogRecord.Meta):
+        verbose_name = "کد تخفیف"
+        verbose_name_plural = "کدهای تخفیف"
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(code__regex=DISCOUNT_CODE_REGEX),
+                name="catalog_discount_code_format",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(min_order_amount__gte=0),
+                name="catalog_discount_min_amount_nonneg",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    (
+                        models.Q(kind="percent", value__gte=1, value__lte=100)
+                        & (models.Q(max_discount_amount__isnull=True) | models.Q(max_discount_amount__gte=1))
+                    )
+                    | models.Q(kind="fixed", value__gte=1, max_discount_amount__isnull=True)
+                ),
+                name="catalog_discount_value_by_kind",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    (models.Q(max_total_uses__isnull=True) | models.Q(max_total_uses__gte=1))
+                    & (models.Q(max_uses_per_customer__isnull=True) | models.Q(max_uses_per_customer__gte=1))
+                ),
+                name="catalog_discount_usage_limits_pos",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(starts_at__isnull=True)
+                    | models.Q(expires_at__isnull=True)
+                    | models.Q(expires_at__gt=models.F("starts_at"))
+                ),
+                name="catalog_discount_valid_window",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(category__isnull=True, product__isnull=True)
+                    | models.Q(category__isnull=True, plan__isnull=True)
+                    | models.Q(product__isnull=True, plan__isnull=True)
+                ),
+                name="catalog_discount_single_catalog_scope",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        self.code = normalize_discount_code(self.code)
+        self.description = " ".join((self.description or "").split())
+        errors = {}
+        if not _DISCOUNT_CODE_PATTERN.fullmatch(self.code):
+            errors["code"] = "کد تخفیف باید ۳ تا ۴۰ نویسه از حروف انگلیسی، ارقام، خط تیره (-) یا زیرخط (_) باشد."
+        if self.kind == self.Kind.PERCENT:
+            if self.value is not None and not (Decimal("1") <= self.value <= Decimal("100")):
+                errors["value"] = "درصد تخفیف باید عددی صحیح بین ۱ تا ۱۰۰ باشد."
+        elif self.kind == self.Kind.FIXED:
+            self.max_discount_amount = None
+            if self.value is not None and self.value < Decimal("1"):
+                errors["value"] = "مبلغ تخفیف ثابت باید حداقل ۱ تومان باشد."
+        if self.starts_at and self.expires_at and self.expires_at <= self.starts_at:
+            errors["expires_at"] = "زمان پایان اعتبار باید پس از زمان شروع اعتبار باشد."
+        scopes_selected = sum(bool(x) for x in (self.category_id, self.product_id, self.plan_id))
+        if scopes_selected > 1:
+            errors["plan"] = "حداکثر یکی از محدودیت‌های دسته‌بندی، محصول یا پلن قابل انتخاب است."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return self.code

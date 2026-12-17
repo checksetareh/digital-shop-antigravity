@@ -26,7 +26,7 @@ from .catalog import (
     render_account, render_menu, render_purchases, search_back, search_prompt, search_results,
 )
 from .menu_threads import MenuThreads
-from . import wallet_checkout, zibal_checkout
+from . import discount_checkout, wallet_checkout, zibal_checkout
 
 
 UNAVAILABLE_MESSAGE = "این پیام در دسترس نیست. برای باز کردن ویترین /start را بفرستید."
@@ -40,18 +40,83 @@ def _purchase_callback(data: str) -> bool:
     return data == PURCHASES or data.startswith(PURCHASES + ":")
 
 
-async def read_menu(data, *, threads, chat_id, owner=None, search=None, wallet_context=None):
+async def read_menu(data, *, threads, chat_id, owner=None, search=None, wallet_context=None, coupon_input_args=None):
     return await threads.run(
-        chat_id, _read_menu, data, owner=owner, search=search, wallet_context=wallet_context,
+        chat_id,
+        _read_menu,
+        data,
+        owner=owner,
+        search=search,
+        wallet_context=wallet_context,
+        coupon_input_args=coupon_input_args,
     )
 
 
-def _read_menu(data: str, *, owner: User | None = None, search=None, wallet_context=None):
+def _decorate_private_summary(menu, *, user, bot_id, message_id, summary_callback, flash_notice=""):
+    menu, discount_quote = discount_checkout.decorate_summary_with_discount(
+        menu,
+        user=user,
+        bot_id=bot_id,
+        message_id=message_id,
+        summary_callback=summary_callback,
+        flash_notice=flash_notice,
+    )
+    return wallet_checkout.attach_wallet_option(
+        menu,
+        user=user,
+        bot_id=bot_id,
+        message_id=message_id,
+        summary_callback=summary_callback,
+        discount_quote=discount_quote,
+    )
+
+
+def _read_menu(data: str, *, owner: User | None = None, search=None, wallet_context=None, coupon_input_args=None):
     # The polling worker doesn't pass through Django's HTTP connection lifecycle.
     close_old_connections()
     try:
         if search is not None:
             return search_results(*search)
+        if coupon_input_args is not None:
+            raw_text, user, bot_id, chat_id, target_msg_id, plan_id, summary_cb = coupon_input_args
+            menu, applied_cb, flash = discount_checkout.apply_typed_coupon(
+                raw_text,
+                user=user,
+                bot_id=bot_id,
+                chat_id=chat_id,
+                target_message_id=target_msg_id,
+                plan_id=plan_id,
+                summary_callback=summary_cb,
+            )
+            if applied_cb is not None and menu.selection is not None:
+                return _decorate_private_summary(
+                    menu,
+                    user=user,
+                    bot_id=bot_id,
+                    message_id=target_msg_id,
+                    summary_callback=applied_cb,
+                    flash_notice=flash,
+                )
+            return menu
+        if data.startswith(discount_checkout.PREFIX) and wallet_context is not None:
+            user, bot_id, message_id, _ = wallet_context
+            menu, redecorate_cb = discount_checkout.handle_discount_callback(
+                data,
+                user=user,
+                bot_id=bot_id,
+                chat_id=user.id,
+                message_id=message_id,
+            )
+            if redecorate_cb is not None and menu.selection is not None:
+                return _decorate_private_summary(
+                    menu,
+                    user=user,
+                    bot_id=bot_id,
+                    message_id=message_id,
+                    summary_callback=redecorate_cb,
+                    flash_notice="کد تخفیف حذف شد.",
+                )
+            return menu
         if data.startswith(wallet_checkout.PREFIX) and wallet_context is not None:
             user, bot_id, message_id, button_present = wallet_context
             return wallet_checkout.handle_wallet_callback(
@@ -80,7 +145,7 @@ def _read_menu(data: str, *, owner: User | None = None, search=None, wallet_cont
         menu = render_menu(data)
         if wallet_context is not None and menu.selection is not None:
             user, bot_id, message_id, _ = wallet_context
-            menu = wallet_checkout.attach_wallet_option(
+            menu = _decorate_private_summary(
                 menu,
                 user=user,
                 bot_id=bot_id,
@@ -101,7 +166,12 @@ async def _observe_handler(handler, event, data):
     # Inline-only callbacks are acknowledged without a catalog read.
     chat_id = message.chat.id if message is not None else event.from_user.id
     data["menu_reader"] = partial(read_menu, threads=data["menu_threads"], chat_id=chat_id)
-    operation = "bot.search" if data["handler"].callback is search_input else "bot.start"
+    if data["handler"].callback is search_input:
+        operation = "bot.search"
+    elif data["handler"].callback is coupon_input:
+        operation = "bot.discount"
+    else:
+        operation = "bot.start"
     if isinstance(event, CallbackQuery):
         callback = event.data or ""
         if _purchase_callback(callback):
@@ -112,6 +182,8 @@ async def _observe_handler(handler, event, data):
             operation = "bot.search"
         elif callback == HOME:
             operation = "bot.home"
+        elif callback.startswith(discount_checkout.PREFIX):
+            operation = "bot.discount"
         elif callback.startswith(wallet_checkout.PREFIX):
             operation = "bot.wallet"
         elif callback.startswith(zibal_checkout.PREFIX):
@@ -128,6 +200,7 @@ async def start(message: Message, menu_reader):
     owner = message.from_user if _own_private_chat(message, message.from_user) else None
     if owner:
         cache.delete(_pending_key(message))
+        discount_checkout.clear_pending_input(message.bot.id, message.chat.id)
     menu = await menu_reader(HOME, owner=owner)
     await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
 
@@ -160,6 +233,30 @@ async def search_input(message: Message, search_target, menu_reader):
     await _edit_menu(message.bot, message.chat.id, target, menu)
 
 
+async def pending_coupon(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    pending = cache.get(discount_checkout.pending_input_key(message.bot.id, message.chat.id))
+    return {"coupon_target": pending} if pending else False
+
+
+async def coupon_input(message: Message, coupon_target, menu_reader):
+    target_message_id, plan_id, summary_callback = coupon_target
+    menu = await menu_reader(
+        discount_checkout.PREFIX,
+        coupon_input_args=(
+            message.text,
+            message.from_user,
+            message.bot.id,
+            message.chat.id,
+            target_message_id,
+            plan_id,
+            summary_callback,
+        ),
+    )
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+
+
 def _button_in_message(message, data):
     return bool(message.reply_markup and any(
         button.callback_data == data for row in message.reply_markup.inline_keyboard for button in row
@@ -172,9 +269,12 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
     private_page = data == ACCOUNT or _purchase_callback(data)
     search_page = data.startswith((SEARCH, RESULTS, SEARCH_SELECTION_PREFIX))
     wallet_page = data.startswith(wallet_checkout.PREFIX)
+    discount_page = data.startswith(discount_checkout.PREFIX)
     notice = None
     if not isinstance(message, Message):
         notice = UNAVAILABLE_MESSAGE
+    elif discount_page and not _own_private_chat(message, query.from_user):
+        notice = discount_checkout.PRIVATE_NOTICE
     elif wallet_page and not _own_private_chat(message, query.from_user):
         notice = wallet_checkout.PRIVATE_NOTICE
     elif data.startswith(zibal_checkout.PREFIX) and not _own_private_chat(message, query.from_user):
@@ -189,7 +289,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         detail = exc.message.lower()
         if "query is too old" not in detail and "query id is invalid" not in detail:
             raise
-        if data.startswith((zibal_checkout.PREFIX, wallet_checkout.PREFIX)):
+        if data.startswith((zibal_checkout.PREFIX, wallet_checkout.PREFIX, discount_checkout.PREFIX)):
             return
         acknowledged = False
     else:
@@ -226,9 +326,13 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
     data = query.data or ""
     if _own_private_chat(message, query.from_user):
         pending = cache.get(_pending_key(message))
-        if pending and pending[0] == message.message_id:
+        if (pending and pending[0] == message.message_id) or data.startswith(discount_checkout.ASK_PREFIX):
             cache.delete(_pending_key(message))
+        pending_disc = cache.get(discount_checkout.pending_input_key(query.bot.id, message.chat.id))
+        if pending_disc and pending_disc[0] == message.message_id and not data.startswith(discount_checkout.ASK_PREFIX):
+            discount_checkout.clear_pending_input(query.bot.id, message.chat.id)
     if data == SEARCH or data.startswith(SEARCH_FROM):
+        discount_checkout.clear_pending_input(query.bot.id, message.chat.id)
         back = search_back(data)
         cache.set(_pending_key(message), (message.message_id, back), SEARCH_TTL)
         menu = search_prompt(back)
@@ -320,5 +424,6 @@ def create_dispatcher() -> Dispatcher:
 
     dispatcher.message.register(start, CommandStart())
     dispatcher.message.register(search_input, F.text, pending_search)
+    dispatcher.message.register(coupon_input, F.text, pending_coupon)
     dispatcher.callback_query.register(navigate, F.data.startswith(("catalog:", CATEGORY_SELECTION_PREFIX, SEARCH_SELECTION_PREFIX)))
     return dispatcher

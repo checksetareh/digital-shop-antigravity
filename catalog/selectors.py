@@ -14,6 +14,7 @@ from .models import (
     DEFAULT_EMPTY_CATALOG_MESSAGE,
     DEFAULT_STOREFRONT_TAGLINE,
     DEFAULT_STOREFRONT_WELCOME,
+    DiscountCode,
     Product,
     ProductPlan,
     StockUnit,
@@ -125,6 +126,10 @@ def get_active_storefront_page(button_id: int) -> StorefrontButton | None:
         .only("id", "label", "body")
         .first()
     )
+
+
+def has_usable_discount_codes() -> bool:
+    return DiscountCode.objects.usable_now().exists()
 
 
 def get_home_snapshot() -> HomeSnapshot:

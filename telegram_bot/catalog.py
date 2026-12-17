@@ -327,7 +327,8 @@ def _purchase_detail(order, page_number, notice=""):
         f"مبلغ سفارش · {_number(order.amount)} {order.unit}",
     ]
     if order.discount_amount:
-        lines.append(f"تخفیف · {_number(order.discount_amount)} {order.unit}")
+        code_suffix = f" ({order.discount_code_text})" if order.discount_code_text else ""
+        lines.append(f"تخفیف · {_number(order.discount_amount)} {order.unit}{code_suffix}")
     settlement = getattr(order, "settlement", None)
     if settlement is not None:
         lines.append(f"مبلغ پرداخت‌شده · {_number(settlement.amount)} {order.unit}")
