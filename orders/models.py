@@ -542,3 +542,156 @@ class WalletTopUp(models.Model):
 
     def __str__(self):
         return f"شارژ {self.number} · {self.credit_amount} {self.credit_unit}"
+
+
+class SupportTicket(models.Model):
+    """Two-way support conversation thread between a customer in Telegram and shop staff."""
+
+    class Status(models.TextChoices):
+        OPEN = "open", "باز (در انتظار پاسخ پشتیبانی)"
+        ANSWERED = "answered", "پاسخ‌داده‌شده"
+        CLOSED = "closed", "بسته‌شده"
+
+    class Category(models.TextChoices):
+        ORDER = "order", "پیگیری سفارش و تحویل"
+        PAYMENT = "payment", "پرداخت و شارژ کیف‌پول"
+        PRE_SALE = "pre_sale", "مشاوره پیش از خرید"
+        OTHER = "other", "سایر موارد"
+
+    number = models.CharField("شمارهٔ تیکت", max_length=32, unique=True)
+    customer = models.ForeignKey(
+        Customer, on_delete=models.PROTECT, related_name="support_tickets", verbose_name="مشتری",
+    )
+    order = models.ForeignKey(
+        Order,
+        on_delete=models.PROTECT,
+        related_name="support_tickets",
+        verbose_name="سفارش مرتبط",
+        null=True,
+        blank=True,
+    )
+    category = models.CharField("موضوع", max_length=24, choices=Category, default=Category.OTHER)
+    subject = models.CharField("عنوان تیکت", max_length=160)
+    status = models.CharField("وضعیت تیکت", max_length=16, choices=Status, default=Status.OPEN)
+    last_message_at = models.DateTimeField("زمان آخرین پیام", default=timezone.now)
+    closed_at = models.DateTimeField("زمان بسته‌شدن", null=True, blank=True)
+    created_at = models.DateTimeField("زمان ایجاد", auto_now_add=True)
+    updated_at = models.DateTimeField("آخرین تغییر", auto_now=True)
+
+    class Meta:
+        verbose_name = "تیکت پشتیبانی"
+        verbose_name_plural = "تیکت‌های پشتیبانی"
+        indexes = [
+            models.Index(fields=["customer", "-last_message_at", "-id"], name="orders_ticket_customer_idx"),
+            models.Index(fields=["status", "-last_message_at", "-id"], name="orders_ticket_status_idx"),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(
+                    number__regex=r"\S",
+                    subject__regex=r"\S",
+                    category__in=["order", "payment", "pre_sale", "other"],
+                    status__in=["open", "answered", "closed"],
+                ),
+                name="orders_ticket_valid_fields",
+            ),
+        ]
+
+    def __str__(self):
+        return f"تیکت {self.number} · {self.subject}"
+
+
+class SupportMessage(models.Model):
+    """Single immutable message inside a SupportTicket thread."""
+
+    class Sender(models.TextChoices):
+        CUSTOMER = "customer", "مشتری"
+        STAFF = "staff", "پشتیبانی"
+
+    ticket = models.ForeignKey(
+        SupportTicket, on_delete=models.PROTECT, related_name="messages", verbose_name="تیکت",
+    )
+    sender = models.CharField("فرستنده", max_length=16, choices=Sender)
+    author_staff = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="support_replies",
+        verbose_name="کارشناس پاسخ‌دهنده (وب)",
+        null=True,
+        blank=True,
+    )
+    author_telegram_id = models.BigIntegerField("شناسهٔ تلگرام پاسخ‌دهنده", null=True, blank=True)
+    body = models.TextField("متن پیام", max_length=2000)
+    created_at = models.DateTimeField("زمان ثبت", auto_now_add=True)
+
+    class Meta:
+        verbose_name = "پیام تیکت پشتیبانی"
+        verbose_name_plural = "پیام‌های تیکت پشتیبانی"
+        indexes = [
+            models.Index(fields=["ticket", "created_at", "id"], name="orders_support_msg_ticket_idx"),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(sender__in=["customer", "staff"], body__regex=r"\S"),
+                name="orders_support_msg_valid",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.get_sender_display()} · {self.ticket.number}"
+
+
+class SupportNotification(models.Model):
+    """Transactional Telegram push notification outbox for customer and admin ticket updates."""
+
+    class Recipient(models.TextChoices):
+        CUSTOMER = "customer", "ارسال پاسخ پشتیبانی به مشتری"
+        ADMIN = "admin", "ارسال اعلان تیکت به مدیر"
+
+    Error = DeliveryError
+    Status = DeliveryJob.Status
+
+    message = models.ForeignKey(
+        SupportMessage, on_delete=models.PROTECT, related_name="notifications", verbose_name="پیام تیکت",
+    )
+    recipient_kind = models.CharField("نوع گیرنده", max_length=16, choices=Recipient)
+    chat_id = models.BigIntegerField("شناسهٔ گفت‌وگوی مقصد")
+    status = models.CharField("وضعیت ارسال", max_length=16, choices=Status, default=Status.PENDING)
+    attempts = models.PositiveIntegerField("تعداد تلاش‌ها", default=0)
+    automatic_retries = models.PositiveIntegerField("تلاش مجدد خودکار", default=0)
+    available_at = models.DateTimeField("زمان آمادهٔ ارسال", default=timezone.now)
+    lease_token = models.UUIDField(null=True, blank=True)
+    lease_until = models.DateTimeField(null=True, blank=True)
+    delivered_at = models.DateTimeField("زمان تحویل", null=True, blank=True)
+    telegram_message_id = models.BigIntegerField("شناسهٔ پیام تلگرام", null=True, blank=True)
+    last_error = models.CharField("آخرین خطا", max_length=32, choices=Error, blank=True, default="")
+    last_error_at = models.DateTimeField("زمان آخرین خطا", null=True, blank=True)
+    created_at = models.DateTimeField("زمان ثبت", auto_now_add=True)
+
+    class Meta:
+        verbose_name = "اعلان تلگرام تیکت"
+        verbose_name_plural = "اعلان‌های تلگرام تیکت"
+        indexes = [
+            models.Index(
+                fields=["available_at", "id"],
+                condition=models.Q(status__in=["pending", "processing"]),
+                name="orders_support_notif_queue_idx",
+            ),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["message", "chat_id"],
+                name="orders_unique_support_notif_per_chat",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    recipient_kind__in=["customer", "admin"],
+                    status__in=["pending", "processing", "delivered", "failed"],
+                    chat_id__gt=0,
+                ),
+                name="orders_support_notif_valid",
+            ),
+        ]
+
+    def __str__(self):
+        return f"اعلان {self.message.ticket.number} -> {self.chat_id} ({self.get_status_display()})"

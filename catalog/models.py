@@ -263,6 +263,12 @@ class StorefrontSettings(models.Model):
         default=False,
         help_text="با فعال‌سازی، ماندهٔ قطعی تومانی مشتری در بخش «👤 حساب من» نمایش داده می‌شود.",
     )
+    support_tickets_enabled = models.BooleanField(
+        "فعال‌بودن سیستم تیکت پشتیبانی دوطرفه",
+        default=False,
+        db_default=False,
+        help_text="با فعال‌سازی، مشتری می‌تواند از داخل ربات تیکت پشتیبانی ثبت کند و پاسخ کارشناسان را در تلگرام بگیرد.",
+    )
     updated_at = models.DateTimeField("زمان ویرایش", auto_now=True)
 
     class Meta:

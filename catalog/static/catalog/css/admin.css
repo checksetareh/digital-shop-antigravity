@@ -400,3 +400,37 @@ a.fin-pill--active:hover { color: white; }
 .fin-audit-card--warn strong { color: var(--error-fg); }
 .fin-audit-link { font-size: .82rem; color: var(--link-fg); font-weight: 650; }
 .fin-review-receipts { margin-top: 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+/* Two-way support ticket thread in Django Admin */
+.shop-status--ticket-open { background: #fff3d6; color: #8a5300; }
+.shop-support-strip { border-inline-start-color: #d9820b; }
+.ticket-thread-panel {
+    margin-block: 18px; padding: 20px; background: white;
+    border: 1px solid var(--hairline-color); border-radius: 12px;
+}
+.ticket-thread { display: grid; gap: 12px; margin-block: 14px 22px; }
+.ticket-bubble {
+    padding: 14px 16px; border-radius: 12px; border: 1px solid var(--hairline-color); max-width: 54rem;
+}
+.ticket-bubble--customer { background: #f5f8fa; border-inline-start: 4px solid #3c6e91; }
+.ticket-bubble--staff { background: #ecf8f4; border-inline-start: 4px solid var(--teal); margin-inline-start: clamp(0px, 4vw, 36px); }
+.ticket-bubble__meta {
+    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px;
+    font-size: .84rem; color: var(--body-quiet-color); margin-bottom: 8px;
+}
+.ticket-bubble__meta strong { color: var(--navy); font-size: .9rem; }
+.ticket-bubble__body { line-height: 1.8; overflow-wrap: anywhere; color: var(--body-fg); }
+.ticket-bubble__foot { margin-top: 8px; font-size: .78rem; color: var(--teal); font-weight: 600; }
+.ticket-reply-form {
+    border-top: 1px solid var(--hairline-color); padding-top: 16px; display: grid; gap: 10px;
+}
+.ticket-reply-form h3 { margin: 0; }
+.ticket-reply-form textarea {
+    width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px;
+    border: 1px solid var(--border-color); font-size: .95rem; line-height: 1.75;
+}
+.ticket-reply-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.fin-btn--ghost-dark { background: #eef3f4; color: var(--navy); border-color: var(--border-color); }
+.fin-btn--ghost-dark:hover { background: #dfe9eb; }
+.fin-btn--danger { background: var(--delete-button-bg); color: white; }
+.fin-btn--danger:hover { background: var(--delete-button-hover-bg); }

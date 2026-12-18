@@ -23,10 +23,17 @@ class Command(BaseCommand):
             f"catalog.{verb}_{model}" for verb in ("add", "change")
             for model in catalog_models
         }
+        support_ticket_rw = {
+            "orders.view_supportticket",
+            "orders.change_supportticket",
+            "orders.view_supportmessage",
+            "orders.add_supportmessage",
+        }
         roles = {
-            SUPPORT: sales_read | {"orders.view_customer"},
+            SUPPORT: sales_read | support_ticket_rw | {"orders.view_customer"},
             CATALOG: catalog_read | catalog_write,
-            OPERATIONS: sales_read | catalog_read | {
+            OPERATIONS: sales_read | catalog_read | support_ticket_rw | {
+                "orders.view_supportnotification",
                 "orders.retry_deliveryjob", "orders.view_ordersettlement", "orders.view_paymentreceipt",
                 "orders.view_paymentattempt", "orders.view_wallettopup", "orders.view_customer",
                 "orders.view_creditentry", "orders.add_creditentry", "orders.view_paymentgatewaysettings",

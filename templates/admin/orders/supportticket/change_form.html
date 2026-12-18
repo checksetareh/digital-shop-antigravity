@@ -1,0 +1,43 @@
+{% extends "admin/change_form.html" %}
+
+{% block after_field_sets %}
+  {{ block.super }}
+  <section class="ticket-thread-panel" aria-labelledby="ticket-thread-heading">
+    <h2 id="ticket-thread-heading">💬 تاریخچهٔ گفت‌وگوی تیکت</h2>
+    <div class="ticket-thread">
+      {% for msg in thread_messages %}
+        <article class="ticket-bubble {% if msg.is_staff %}ticket-bubble--staff{% else %}ticket-bubble--customer{% endif %}">
+          <header class="ticket-bubble__meta">
+            <strong>{{ msg.author_label }}</strong>
+            <span>{{ msg.created_at }}</span>
+          </header>
+          <div class="ticket-bubble__body">{{ msg.body|linebreaksbr }}</div>
+          {% if msg.notif_label %}
+            <footer class="ticket-bubble__foot">{{ msg.notif_label }}</footer>
+          {% endif %}
+        </article>
+      {% empty %}
+        <p class="fin-empty">هیچ پیامی برای این تیکت ثبت نشده است.</p>
+      {% endfor %}
+    </div>
+
+    {% if can_reply_ticket %}
+      <form method="post" action="{{ reply_url }}" class="ticket-reply-form">
+        {% csrf_token %}
+        <input type="hidden" name="reply_token" value="{{ reply_token }}">
+        <h3>✍️ ارسال پاسخ به تلگرام مشتری</h3>
+        <p class="fin-panel__hint">پاسخ شما بلافاصله در دیتابیس ثبت و به‌صورت خودکار به گفت‌وگوی خصوصی مشتری در تلگرام ارسال می‌شود.</p>
+        <textarea name="body" rows="5" maxlength="2000" placeholder="متن پاسخ پشتیبانی را اینجا بنویسید..."></textarea>
+        <div class="ticket-reply-actions">
+          <button type="submit" name="action" value="reply" class="fin-btn fin-btn--primary">📨 ارسال پاسخ به مشتری</button>
+          <button type="submit" name="action" value="reply_and_close" class="fin-btn fin-btn--ghost-dark">📨 ارسال پاسخ و بستن تیکت</button>
+          {% if is_ticket_closed %}
+            <button type="submit" name="action" value="reopen" class="fin-btn fin-btn--ghost-dark" formnovalidate>🔓 بازگشایی تیکت</button>
+          {% else %}
+            <button type="submit" name="action" value="close" class="fin-btn fin-btn--danger" formnovalidate>🔒 بستن تیکت بدون پیام</button>
+          {% endif %}
+        </div>
+      </form>
+    {% endif %}
+  </section>
+{% endblock %}

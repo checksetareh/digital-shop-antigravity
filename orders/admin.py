@@ -19,7 +19,17 @@ from .admin_filters import DueReservationFilter, OrderPeriodProductFilter
 from .delivery import delayed_deliveries, request_redelivery
 from .gateways import get_gateway_runtime_config, toman_routing_status_label
 from .models import (
-    CreditEntry, Customer, DeliveryJob, Order, PaymentAttempt, PaymentGatewaySettings, PaymentReceipt, WalletTopUp,
+    CreditEntry,
+    Customer,
+    DeliveryJob,
+    Order,
+    PaymentAttempt,
+    PaymentGatewaySettings,
+    PaymentReceipt,
+    SupportMessage,
+    SupportNotification,
+    SupportTicket,
+    WalletTopUp,
 )
 from .selectors import (
     customers_with_wallet_summary,
@@ -27,6 +37,7 @@ from .selectors import (
     order_financial_summary,
     with_payment_state,
 )
+from .support import close_support_ticket, reopen_support_ticket, reply_to_support_ticket
 from .wallet import adjust_customer_credit, confirmed_toman_balance
 
 
@@ -649,4 +660,205 @@ class PaymentGatewaySettingsAdmin(admin.ModelAdmin):
         if self.has_add_permission(request):
             return redirect(reverse("admin:orders_paymentgatewaysettings_add"))
         return super().changelist_view(request, extra_context)
+
+
+@admin.register(SupportTicket)
+class SupportTicketAdmin(admin.ModelAdmin):
+    change_form_template = "admin/orders/supportticket/change_form.html"
+    list_display = (
+        "number", "status_badge", "category", "subject", "customer_link", "order_link", "last_message_at",
+    )
+    list_filter = ("status", "category")
+    list_select_related = ("customer", "order")
+    ordering = ("-last_message_at", "-pk")
+    list_per_page = 50
+    show_full_result_count = False
+    actions = None
+    search_fields = (
+        "number__exact",
+        "subject",
+        "customer__display_name",
+        "customer__username",
+        "customer__telegram_id__exact",
+        "order__number__exact",
+    )
+    fields = readonly_fields = (
+        "number", "status", "category", "subject", "customer_link", "order_link",
+        "last_message_at", "closed_at", "created_at", "updated_at",
+    )
+    reply_salt = "orders.admin.support-reply"
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        if request.method == "POST":
+            return False
+        return super().has_change_permission(request, obj=obj)
+
+    def _can_reply(self, request) -> bool:
+        return bool(
+            request.user.is_active
+            and request.user.is_staff
+            and request.user.has_perms(("orders.change_supportticket", "orders.add_supportmessage"))
+        )
+
+    @admin.display(description="وضعیت", ordering="status")
+    def status_badge(self, obj):
+        if obj.status == SupportTicket.Status.OPEN:
+            css = "shop-status shop-status--ticket-open"
+        elif obj.status == SupportTicket.Status.ANSWERED:
+            css = "shop-status shop-status--active"
+        else:
+            css = "shop-status shop-status--archived"
+        return format_html('<span class="{}">{}</span>', css, obj.get_status_display())
+
+    @admin.display(description="مشتری")
+    def customer_link(self, obj):
+        url = reverse("admin:orders_customer_change", args=[obj.customer_id])
+        return format_html('<a href="{}">{}</a>', url, obj.customer.display_name)
+
+    @admin.display(description="سفارش مرتبط")
+    def order_link(self, obj):
+        if obj.order_id is None:
+            return "—"
+        url = reverse("admin:orders_order_change", args=[obj.order_id])
+        return format_html('<a href="{}">{}</a>', url, obj.order.number)
+
+    def get_urls(self):
+        custom = [
+            path(
+                "<int:ticket_id>/reply/",
+                self.admin_site.admin_view(self.ticket_reply_view),
+                name="orders_supportticket_reply",
+            ),
+        ]
+        return custom + super().get_urls()
+
+    def _sign_reply_token(self, request, ticket_id: int) -> str:
+        return signing.dumps(
+            {"ticket": ticket_id, "user": request.user.pk, "nonce": token_hex(8)},
+            salt=self.reply_salt,
+        )
+
+    def change_view(self, request, object_id, form_url="", extra_context=None):
+        context = {
+            **(extra_context or {}),
+            "show_save": False,
+            "show_save_and_continue": False,
+            "show_save_and_add_another": False,
+        }
+        ticket = SupportTicket.objects.select_related("customer", "order").filter(pk=object_id).first()
+        if ticket is not None:
+            msgs = (
+                ticket.messages.select_related("author_staff")
+                .prefetch_related("notifications")
+                .order_by("created_at", "pk")
+            )
+            thread_rows = []
+            for m in msgs:
+                if m.sender == SupportMessage.Sender.CUSTOMER:
+                    author_label = f"👤 مشتری ({ticket.customer.display_name})"
+                elif m.author_staff_id:
+                    author_label = f"👨‍💻 پشتیبانی وب ({m.author_staff.get_username()})"
+                elif m.author_telegram_id:
+                    author_label = f"👨‍💻 پشتیبانی تلگرام ({m.author_telegram_id})"
+                else:
+                    author_label = "👨‍💻 پشتیبانی"
+
+                notifs = list(m.notifications.all())
+                notif_label = ""
+                if m.sender == SupportMessage.Sender.STAFF and notifs:
+                    n = notifs[0]
+                    notif_label = f"وضعیت ارسال به تلگرام مشتری: {n.get_status_display()}"
+
+                thread_rows.append(
+                    {
+                        "is_staff": m.sender == SupportMessage.Sender.STAFF,
+                        "author_label": author_label,
+                        "created_at": local_datetime(m.created_at),
+                        "body": m.body,
+                        "notif_label": notif_label,
+                    }
+                )
+            can_reply = self._can_reply(request)
+            context.update(
+                {
+                    "ticket_obj": ticket,
+                    "thread_messages": thread_rows,
+                    "can_reply_ticket": can_reply,
+                    "is_ticket_closed": ticket.status == SupportTicket.Status.CLOSED,
+                    "reply_url": reverse("admin:orders_supportticket_reply", args=[ticket.pk]),
+                    "reply_token": self._sign_reply_token(request, ticket.pk) if can_reply else "",
+                }
+            )
+        return super().change_view(request, object_id, form_url, extra_context=context)
+
+    def ticket_reply_view(self, request, ticket_id: int):
+        if request.method != "POST":
+            return HttpResponseNotAllowed(["POST"])
+        if not self._can_reply(request):
+            raise PermissionDenied
+        ticket = get_object_or_404(SupportTicket, pk=ticket_id)
+        detail_url = reverse("admin:orders_supportticket_change", args=[ticket.pk])
+
+        raw_token = request.POST.get("reply_token", "")
+        try:
+            payload = signing.loads(raw_token, salt=self.reply_salt, max_age=3600)
+        except signing.BadSignature:
+            return HttpResponseBadRequest("نشانهٔ فرم منقضی یا نامعتبر است. صفحه را دوباره باز کنید.")
+        if payload.get("ticket") != ticket.pk or payload.get("user") != request.user.pk:
+            return HttpResponseBadRequest("نشانهٔ فرم با این تیکت مطابقت ندارد.")
+
+        action = request.POST.get("action", "reply")
+        try:
+            if action == "close":
+                close_support_ticket(ticket_id=ticket.pk)
+                self.message_user(request, "تیکت پشتیبانی بسته شد.", level=messages.SUCCESS)
+            elif action == "reopen":
+                reopen_support_ticket(ticket_id=ticket.pk)
+                self.message_user(request, "تیکت پشتیبانی دوباره بازگشایی شد.", level=messages.SUCCESS)
+            elif action in ("reply", "reply_and_close"):
+                body = request.POST.get("body", "")
+                reply_to_support_ticket(
+                    ticket_id=ticket.pk,
+                    body=body,
+                    author_staff=request.user,
+                    close_ticket=(action == "reply_and_close"),
+                )
+                msg_txt = (
+                    "پاسخ شما ثبت شد، در صف ارسال تلگرام قرار گرفت و تیکت بسته شد."
+                    if action == "reply_and_close"
+                    else "پاسخ شما ثبت شد و برای ارسال به تلگرام مشتری در صف قرار گرفت."
+                )
+                self.message_user(request, msg_txt, level=messages.SUCCESS)
+            else:
+                return HttpResponseBadRequest("عملیات درخواستی معتبر نیست.")
+        except ValidationError as exc:
+            self.message_user(request, " ".join(exc.messages), level=messages.ERROR)
+        return redirect(detail_url)
+
+
+@admin.register(SupportNotification)
+class SupportNotificationAdmin(SalesReadOnlyAdmin):
+    list_display = (
+        "id", "ticket_number", "recipient_kind", "chat_id", "status", "attempts", "delivered_at", "last_error",
+    )
+    list_filter = ("status", "recipient_kind")
+    list_select_related = ("message__ticket",)
+    ordering = ("-pk",)
+    list_per_page = 50
+    show_full_result_count = False
+    search_fields = ("message__ticket__number__exact", "chat_id__exact")
+    fields = readonly_fields = (
+        "id", "ticket_number", "recipient_kind", "chat_id", "status", "attempts", "automatic_retries",
+        "available_at", "delivered_at", "telegram_message_id", "last_error", "last_error_at", "created_at",
+    )
+
+    @admin.display(description="شمارهٔ تیکت")
+    def ticket_number(self, obj):
+        return obj.message.ticket.number
 

@@ -33,6 +33,7 @@ _STOREFRONT_SETTINGS_FIELDS = (
     "support_url",
     "featured_products_limit",
     "store_credit_enabled",
+    "support_tickets_enabled",
 )
 
 
@@ -46,6 +47,7 @@ class StorefrontConfig:
     support_url: str
     featured_limit: int
     store_credit_enabled: bool
+    support_tickets_enabled: bool = False
     from_database: bool = False
 
 
@@ -87,6 +89,7 @@ def _build_storefront_config(data: dict | None) -> StorefrontConfig:
             support_url=settings.BOT_SUPPORT_URL,
             featured_limit=DEFAULT_FEATURED_LIMIT,
             store_credit_enabled=settings.STORE_CREDIT_ENABLED,
+            support_tickets_enabled=settings.SUPPORT_TICKETS_ENABLED,
             from_database=False,
         )
     return StorefrontConfig(
@@ -98,6 +101,7 @@ def _build_storefront_config(data: dict | None) -> StorefrontConfig:
         support_url=(data["support_url"] or "").strip(),
         featured_limit=int(data["featured_products_limit"]),
         store_credit_enabled=bool(data["store_credit_enabled"]),
+        support_tickets_enabled=bool(data.get("support_tickets_enabled", False)),
         from_database=True,
     )
 

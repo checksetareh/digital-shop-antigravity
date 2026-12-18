@@ -30,6 +30,28 @@
         </div>
       </section>
     {% endif %}
+    {% if support_banner %}
+      <section class="shop-finance-strip shop-support-strip" aria-labelledby="support-strip-heading">
+        <div class="shop-finance-strip__header">
+          <h2 id="support-strip-heading">🎫 مرکز تیکت‌های پشتیبانی مشتریان</h2>
+          <a href="{{ support_banner.open_url }}" class="shop-finance-cta">مشاهدهٔ تیکت‌های در انتظار پاسخ ({{ support_banner.open_count }}) ←</a>
+        </div>
+        <div class="shop-finance-strip__grid">
+          <div class="shop-finance-mini">
+            <span>تیکت‌های باز (منتظر پاسخ شما)</span>
+            <strong>{{ support_banner.open_count }}</strong>
+          </div>
+          <div class="shop-finance-mini">
+            <span>تیکت‌های پاسخ‌داده‌شده (باز)</span>
+            <strong>{{ support_banner.answered_count }}</strong>
+          </div>
+          <div class="shop-finance-mini">
+            <span>مدیریت کامل گفتگوها</span>
+            <strong><a href="{{ support_banner.all_url }}">همهٔ تیکت‌ها ←</a></strong>
+          </div>
+        </div>
+      </section>
+    {% endif %}
     {% if operation_cards %}
       <section class="shop-operations" aria-labelledby="operations-heading">
         <h2 id="operations-heading">پیگیری عملیات</h2>

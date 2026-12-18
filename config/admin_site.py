@@ -2,6 +2,7 @@ from django import forms
 from django.conf import settings
 from django.contrib.admin import AdminSite
 from django.core.exceptions import PermissionDenied
+from django.db.models import Count, Q
 from django.http import HttpResponse, HttpResponseNotAllowed
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
@@ -9,7 +10,7 @@ from django.urls import path, reverse
 from catalog.models import ProductPlan, StockUnit, TOMAN_UNIT
 from catalog.selectors import get_storefront_config, low_stock_plans
 from orders.delivery import delayed_deliveries
-from orders.models import DeliveryJob, Order
+from orders.models import DeliveryJob, Order, SupportTicket
 from orders.reporting import (
     PERIOD_CHOICES,
     build_financial_dashboard_report,
@@ -89,6 +90,18 @@ class StoreAdminSite(AdminSite):
             add(ProductPlan, "موجودی کم", {"stock": "low"}, low_stock_plans())
 
         merged_context = {**(extra_context or {}), "operation_cards": cards}
+        if self.get_model_admin(SupportTicket).has_view_permission(request):
+            ticket_counts = SupportTicket.objects.aggregate(
+                open_cnt=Count("pk", filter=Q(status=SupportTicket.Status.OPEN)),
+                answered_cnt=Count("pk", filter=Q(status=SupportTicket.Status.ANSWERED)),
+            )
+            merged_context["support_banner"] = {
+                "open_count": display_amount(ticket_counts["open_cnt"]),
+                "open_raw": ticket_counts["open_cnt"],
+                "answered_count": display_amount(ticket_counts["answered_cnt"]),
+                "open_url": reverse(f"{self.name}:orders_supportticket_changelist", query={"status__exact": "open"}),
+                "all_url": reverse(f"{self.name}:orders_supportticket_changelist"),
+            }
         if has_financial_report_permission(request.user):
             strip = build_overview_finance_strip()
             merged_context["financial_report_url"] = reverse(f"{self.name}:financial_report")

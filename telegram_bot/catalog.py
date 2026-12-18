@@ -198,6 +198,8 @@ def render_account(customer: Customer, balance: Decimal | None) -> CatalogMenu:
     rows: list[list[InlineKeyboardButton]] = []
     if balance is not None and can_topup_wallet():
         rows.append([InlineKeyboardButton(text="➕ شارژ کیف‌پول", callback_data="catalog:wt:open")])
+    if selectors.get_storefront_config().support_tickets_enabled:
+        rows.append([InlineKeyboardButton(text="🎫 تیکت‌های پشتیبانی", callback_data="catalog:t:home")])
     rows.extend([[_button(PURCHASES_LABEL, PURCHASES)], [_button(HOME_LABEL, HOME)]])
     return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=rows))
 
@@ -349,6 +351,13 @@ def _purchase_detail(order, page_number, notice=""):
         rows.append([_button("📦 دریافت دوباره", RESEND_PREFIX + values)])
     if _needs_support(order) and (support := _support_button()):
         rows.append([support])
+    if selectors.get_storefront_config().support_tickets_enabled:
+        rows.append([
+            InlineKeyboardButton(
+                text="🎫 ثبت تیکت برای این سفارش",
+                callback_data=f"catalog:t:ord:{b62_encode(order.pk)}",
+            )
+        ])
     rows.append([_button("↩️ فهرست خریدها", _purchase_page_link(page_number))])
     rows.append([_purchase_account_button()])
     return CatalogMenu("\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
@@ -475,6 +484,8 @@ def _home():
         rows.insert(0, [InlineKeyboardButton(text=ALL_PRODUCTS, callback_data=StorePage(1).link(), **options)])
     rows.append([_button(SEARCH_LABEL, SEARCH)])
     rows.append([_button(ACCOUNT_LABEL, ACCOUNT)])
+    if config.support_tickets_enabled:
+        rows.append([_button("🎫 تیکت پشتیبانی", "catalog:t:home")])
     rows.extend(_custom_button_rows(snapshot.buttons))
     contacts = _contact_buttons(config)
     if contacts:

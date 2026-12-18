@@ -12,9 +12,11 @@ from orders.gateways import (
     toggle_gateway_flag,
     toman_routing_status_label,
 )
-from orders.models import Customer, PaymentGatewaySettings
+from orders.models import Customer, PaymentGatewaySettings, SupportTicket
 from orders.reporting import build_financial_dashboard_report, resolve_report_window
+from orders.support import toggle_support_tickets_flag
 from orders.wallet_topups import toggle_store_credit_flag
+from . import support_tickets
 from .catalog import CatalogMenu, HOME, HOME_LABEL, _button, _message, _number, _shorten, _text_length
 
 
@@ -66,15 +68,20 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
         if cfg.toman_per_star
         else " (فقط پلن‌های دارای قیمت اختصاصی استارز)"
     )
-    wallet_enabled = get_storefront_config().store_credit_enabled
+    storefront_cfg = get_storefront_config()
+    wallet_enabled = storefront_cfg.store_credit_enabled
     wallet_state = "🟢 فعال" if wallet_enabled else "🔴 غیرفعال"
+    tickets_enabled = storefront_cfg.support_tickets_enabled
+    tickets_state = "🟢 فعال" if tickets_enabled else "🔴 غیرفعال"
+    open_tickets_cnt = SupportTicket.objects.filter(status=SupportTicket.Status.OPEN).count()
 
     summary = (
         f"وضعیت درگاه تومانی · {toman_routing_status_label(cfg)}\n\n"
         f"• زیبال ({_mode_label(cfg.zibal_mode)}) · {zibal_state}{zibal_ready}\n"
         f"• زرین‌پال ({_mode_label(cfg.zarinpal_mode)}) · {zarinpal_state}{zarinpal_ready}\n"
         f"• تلگرام استارز · {stars_state}{stars_rate}\n"
-        f"• کیف‌پول فروشگاه · {wallet_state}"
+        f"• کیف‌پول فروشگاه · {wallet_state}\n"
+        f"• تیکت پشتیبانی دوطرفه · {tickets_state}"
     )
     hint = "با لمس هر دکمه، وضعیت فعال یا غیرفعال بودن آن گزینه بلافاصله در دیتابیس تغییر می‌کند."
     text = _message(title, notice, summary, hint)
@@ -84,6 +91,12 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
             InlineKeyboardButton(
                 text="📊 گزارش مالی و آمار فروش",
                 callback_data=f"{REPORT_PREFIX}30d",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"🎫 تیکت‌های پشتیبانی ({_number(open_tickets_cnt)} منتظر پاسخ)",
+                callback_data="catalog:adm:tlist:open:1",
             )
         ],
         [
@@ -112,6 +125,13 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
                 text=("🟢 کیف‌پول فروشگاه: فعال (لمس برای غیرفعال‌سازی)" if wallet_enabled
                       else "🔴 کیف‌پول فروشگاه: غیرفعال (لمس برای فعال‌سازی)"),
                 callback_data=f"{TOGGLE_PREFIX}wallet",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=("🟢 تیکت پشتیبانی: فعال (لمس برای غیرفعال‌سازی)" if tickets_enabled
+                      else "🔴 تیکت پشتیبانی: غیرفعال (لمس برای فعال‌سازی)"),
+                callback_data=f"{TOGGLE_PREFIX}tickets",
             )
         ],
         [_button(HOME_LABEL, HOME)],
@@ -192,19 +212,43 @@ def render_bot_financial_report(period_key: str = "30d") -> CatalogMenu:
     return CatalogMenu(_message(title, *sections), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
 
 
-def handle_bot_admin_callback(data: str, *, telegram_id: int) -> CatalogMenu | None:
+def handle_bot_admin_callback(
+    data: str,
+    *,
+    telegram_id: int,
+    bot_id: int = 0,
+    chat_id: int = 0,
+    message_id: int = 0,
+) -> CatalogMenu | None:
     if not is_authorized_bot_admin(telegram_id):
         return None
     if data == OPEN_PANEL:
+        support_tickets.clear_pending_input(bot_id, chat_id)
         return render_bot_admin_panel()
     if data.startswith(REPORT_PREFIX):
+        support_tickets.clear_pending_input(bot_id, chat_id)
         return render_bot_financial_report(data[len(REPORT_PREFIX):])
+    if data.startswith((
+        support_tickets.ADMIN_LIST_PREFIX,
+        support_tickets.ADMIN_VIEW_PREFIX,
+        support_tickets.ADMIN_REPLY_PREFIX,
+        support_tickets.ADMIN_CLOSE_PREFIX,
+        support_tickets.ADMIN_REOPEN_PREFIX,
+    )):
+        return support_tickets.handle_admin_ticket_callback(
+            data, bot_id=bot_id, chat_id=chat_id, message_id=message_id,
+        )
     if data.startswith(TOGGLE_PREFIX):
+        support_tickets.clear_pending_input(bot_id, chat_id)
         key = data[len(TOGGLE_PREFIX):]
         if key == "wallet":
             updated_storefront = toggle_store_credit_flag()
             state_word = "فعال شد 🟢" if updated_storefront.store_credit_enabled else "غیرفعال شد 🔴"
             return render_bot_admin_panel(notice=f"✅ کیف‌پول فروشگاه {state_word}")
+        if key == "tickets":
+            updated_storefront = toggle_support_tickets_flag()
+            state_word = "فعال شد 🟢" if updated_storefront.support_tickets_enabled else "غیرفعال شد 🔴"
+            return render_bot_admin_panel(notice=f"✅ سیستم تیکت پشتیبانی {state_word}")
         target = _TOGGLE_MAP.get(key)
         if target is None:
             return render_bot_admin_panel()

@@ -12,6 +12,7 @@ from config.operations import logger
 from orders.reservations import expire_due_reservations
 from telegram_bot.db_connections import close_worker_connection, configure_worker_connection
 from telegram_bot.delivery_worker import process_one
+from telegram_bot.support_worker import process_one_support_notification
 from telegram_bot.transport import make_session
 
 
@@ -51,6 +52,8 @@ class Command(BaseCommand):
                             await sync_to_async(expire_due_reservations)()
                             next_expiry = monotonic() + 60
                         worked = await process_one(bot)
+                        if not worked:
+                            worked = await process_one_support_notification(bot)
                     except (OperationalError, InterfaceError):
                         await sync_to_async(connections.close_all)()
                         logger.warning("event=worker.database outcome=unavailable")

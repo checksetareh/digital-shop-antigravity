@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import suppress
 
 from aiogram import Bot
 from aiogram.exceptions import (
@@ -10,6 +11,7 @@ from django.core.management.base import BaseCommand, CommandError
 
 from config.operations import logger
 from telegram_bot.handlers import create_dispatcher
+from telegram_bot.support_worker import flush_support_notifications
 from telegram_bot.transport import make_session
 
 
@@ -82,4 +84,17 @@ class Command(BaseCommand):
                 return
             self.stdout.write(f"دریافت پیام‌ها شروع می‌شود. در گفت‌وگوی خصوصی @{identity.username} فرمان /start را بفرستید.")
             self.stdout.flush()
-            await create_dispatcher().start_polling(bot, close_bot_session=False)
+
+            async def _support_outbox_pump():
+                while True:
+                    await asyncio.sleep(3)
+                    with suppress(Exception):
+                        await flush_support_notifications(bot)
+
+            pump_task = asyncio.create_task(_support_outbox_pump())
+            try:
+                await create_dispatcher().start_polling(bot, close_bot_session=False)
+            finally:
+                pump_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pump_task

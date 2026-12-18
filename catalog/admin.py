@@ -528,7 +528,7 @@ class StorefrontSettingsAdmin(admin.ModelAdmin):
             "fields": ("store_name", "tagline", "welcome_note", "empty_catalog_message"),
         }),
         ("چیدمان و امکانات حساب مشتری", {
-            "fields": ("featured_products_limit", "store_credit_enabled"),
+            "fields": ("featured_products_limit", "store_credit_enabled", "support_tickets_enabled"),
         }),
         ("دکمه‌های ارتباطی ثابت", {
             "fields": ("website_url", "support_url", "updated_at"),
