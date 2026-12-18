@@ -4,6 +4,32 @@
 {% block content_title %}<header class="shop-overview-title"><h1>{{ title }}</h1></header>{% endblock %}
 {% block content %}
   <div id="content-main">
+    {% if finance_strip %}
+      <section class="shop-finance-strip" aria-labelledby="finance-strip-heading">
+        <div class="shop-finance-strip__header">
+          <h2 id="finance-strip-heading">خلاصهٔ وضعیت مالی و فروش</h2>
+          <a href="{{ financial_report_url }}" class="shop-finance-cta">📊 داشبورد کامل گزارش مالی ←</a>
+        </div>
+        <div class="shop-finance-strip__grid">
+          <div class="shop-finance-mini">
+            <span>فروش قطعی امروز ({{ finance_strip.today_orders }} سفارش)</span>
+            <strong>{{ finance_strip.today_sales }}</strong>
+          </div>
+          <div class="shop-finance-mini">
+            <span>فروش ۳۰ روز اخیر</span>
+            <strong>{{ finance_strip.month_sales }}</strong>
+          </div>
+          <div class="shop-finance-mini">
+            <span>شارژ درگاهی کیف‌پول (۳۰ روز)</span>
+            <strong>{{ finance_strip.month_topups }}</strong>
+          </div>
+          <div class="shop-finance-mini">
+            <span>ماندهٔ کل اعتبار مشتریان</span>
+            <strong>{{ finance_strip.wallet_liability }}</strong>
+          </div>
+        </div>
+      </section>
+    {% endif %}
     {% if operation_cards %}
       <section class="shop-operations" aria-labelledby="operations-heading">
         <h2 id="operations-heading">پیگیری عملیات</h2>

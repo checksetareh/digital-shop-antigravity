@@ -110,6 +110,10 @@ def _read_menu(
             if not admin_panel.is_authorized_bot_admin(owner.id):
                 return None
             return admin_panel.render_bot_admin_panel()
+        if data == "__bot_report_command__" and owner is not None:
+            if not admin_panel.is_authorized_bot_admin(owner.id):
+                return None
+            return admin_panel.render_bot_financial_report("30d")
         if data == "__wallet_command__" and owner is not None:
             customer = get_or_update_customer(
                 telegram_id=owner.id, display_name=owner.full_name, username=owner.username,
@@ -242,7 +246,7 @@ async def _observe_handler(handler, event, data):
         operation = "bot.wallet_topup"
     elif data["handler"].callback is wallet_command:
         operation = "bot.account"
-    elif data["handler"].callback is admin_command:
+    elif data["handler"].callback in (admin_command, report_command):
         operation = "bot.admin"
     elif data["handler"].callback is handle_successful_payment:
         operation = "bot.stars_paid"
@@ -306,6 +310,19 @@ async def admin_command(message: Message, menu_reader):
     discount_checkout.clear_pending_input(message.bot.id, message.chat.id)
     wallet_topup.clear_pending_input(message.bot.id, message.chat.id)
     menu = await menu_reader("__bot_admin_command__", owner=message.from_user)
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
+async def report_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    cache.delete(_pending_key(message))
+    discount_checkout.clear_pending_input(message.bot.id, message.chat.id)
+    wallet_topup.clear_pending_input(message.bot.id, message.chat.id)
+    menu = await menu_reader("__bot_report_command__", owner=message.from_user)
     if menu is None:
         await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
         return
@@ -738,6 +755,7 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(start, CommandStart())
     dispatcher.message.register(wallet_command, Command("wallet"))
     dispatcher.message.register(admin_command, Command("admin", "panel"))
+    dispatcher.message.register(report_command, Command("report", "stats"))
     dispatcher.message.register(search_input, F.text, pending_search)
     dispatcher.message.register(coupon_input, F.text, pending_coupon)
     dispatcher.message.register(topup_amount_input, F.text, pending_topup_amount)

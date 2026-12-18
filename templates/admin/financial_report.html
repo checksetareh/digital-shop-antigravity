@@ -1,0 +1,349 @@
+{% extends "admin/base_site.html" %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">خانه</a>
+  &rsaquo; داشبورد گزارش‌گیری مالی و فروش
+</div>
+{% endblock %}
+
+{% block content_title %}{% endblock %}
+
+{% block content %}
+<div class="fin-dashboard">
+  <header class="fin-hero">
+    <div>
+      <h1>📊 داشبورد گزارش‌گیری مالی و فروش</h1>
+      <p class="fin-hero__sub">بازهٔ گزارش: <strong>{{ window.label }}</strong> · تفکیک دقیق فروش سفارش‌ها، ورودی واقعی درگاه‌ها و تعهدات کیف‌پول</p>
+    </div>
+    <div class="fin-hero__actions">
+      <a href="{{ csv_export_url }}" class="fin-btn fin-btn--export">📥 دانلود خروجی اکسل (CSV)</a>
+      <a href="{% url 'admin:index' %}" class="fin-btn fin-btn--ghost">بازگشت به میز کار</a>
+    </div>
+  </header>
+
+  <section class="fin-filters" aria-label="فیلتر بازهٔ زمانی">
+    <div class="fin-pills">
+      {% for pill in period_pills %}
+        <a href="{{ pill.url }}" class="fin-pill {% if pill.active %}fin-pill--active{% endif %}">{{ pill.label }}</a>
+      {% endfor %}
+    </div>
+    <form method="get" action="{{ base_report_url }}" class="fin-date-form">
+      <div class="fin-date-field">
+        <label for="{{ filter_form.date_from.id_for_label }}">از تاریخ:</label>
+        {{ filter_form.date_from }}
+      </div>
+      <div class="fin-date-field">
+        <label for="{{ filter_form.date_to.id_for_label }}">تا تاریخ:</label>
+        {{ filter_form.date_to }}
+      </div>
+      <button type="submit" class="fin-btn fin-btn--primary">اعمال بازهٔ دلخواه</button>
+    </form>
+    {% if filter_form.errors %}
+      <div class="fin-form-error">
+        {% for field, errors in filter_form.errors.items %}
+          {% for err in errors %}<p>{{ err }}</p>{% endfor %}
+        {% endfor %}
+      </div>
+    {% endif %}
+  </section>
+
+  <!-- 1. Primary KPI Cards -->
+  <section aria-labelledby="fin-kpi-heading" class="fin-section">
+    <h2 id="fin-kpi-heading">شاخص‌های کلیدی فروش و جریان نقدی</h2>
+    <div class="fin-kpi-grid">
+      <article class="fin-kpi fin-kpi--accent">
+        <span class="fin-kpi__label">فروش نهایی سفارش‌ها (پس از تخفیف)</span>
+        <strong class="fin-kpi__value">{{ kpis.billed_sales }}</strong>
+        <span class="fin-kpi__meta">{{ kpis.confirmed_orders }} سفارش قطعی در این بازه</span>
+      </article>
+      <article class="fin-kpi">
+        <span class="fin-kpi__label">ارزش ناخالص سفارش‌ها (پیش از تخفیف)</span>
+        <strong class="fin-kpi__value">{{ kpis.gross_sales }}</strong>
+        <span class="fin-kpi__meta">تخفیف اعمال‌شده: {{ kpis.total_discount }} ({{ kpis.discounted_orders }} سفارش)</span>
+      </article>
+      <article class="fin-kpi">
+        <span class="fin-kpi__label">تسویهٔ خالص سفارش‌ها</span>
+        <strong class="fin-kpi__value">{{ kpis.net_settled }}</strong>
+        <span class="fin-kpi__meta">مبالغ بازگشتی ثبت‌شده: {{ kpis.refunded_sales }}</span>
+      </article>
+      <article class="fin-kpi fin-kpi--inflow">
+        <span class="fin-kpi__label">ورودی نقدی کل درگاه‌های تومانی</span>
+        <strong class="fin-kpi__value">{{ kpis.external_toman_inflow }}</strong>
+        <span class="fin-kpi__meta">مجموع زیبال + زرین‌پال (سفارش مستقیم + شارژ کیف‌پول)</span>
+      </article>
+      <article class="fin-kpi fin-kpi--stars">
+        <span class="fin-kpi__label">ورودی کل استارز تلگرام</span>
+        <strong class="fin-kpi__value">{{ kpis.external_stars_inflow }}</strong>
+        <span class="fin-kpi__meta">مجموع XTR دریافتی (خرید مستقیم + شارژ کیف‌پول)</span>
+      </article>
+      <article class="fin-kpi">
+        <span class="fin-kpi__label">ماندهٔ کل اعتبار کیف‌پول مشتریان</span>
+        <strong class="fin-kpi__value">{{ kpis.wallet_liability }}</strong>
+        <span class="fin-kpi__meta">{{ kpis.positive_wallets }} مشتری دارای اعتبار فعال (تعهد جاری)</span>
+      </article>
+    </div>
+  </section>
+
+  <!-- 2. External Gateway Cash & Stars Inflow -->
+  <section aria-labelledby="fin-gw-heading" class="fin-panel">
+    <div class="fin-panel__head">
+      <h2 id="fin-gw-heading">ورودی واقعی درگاه‌های پرداخت (زیبال، زرین‌پال و تلگرام استارز)</h2>
+      <p class="fin-panel__hint">نمایش پول و استارز واقعی دریافت‌شده توسط پذیرنده‌ها (شامل خرید مستقیم و شارژ کیف‌پول) بدون دوباره‌شماری مصرف داخلی کیف‌پول.</p>
+    </div>
+    <div class="fin-table-wrap">
+      <table class="fin-table">
+        <thead>
+          <tr>
+            <th>درگاه پرداخت</th>
+            <th>خرید مستقیم سفارش</th>
+            <th>شارژ کیف‌پول</th>
+            <th>مجموع تراکنش‌ها</th>
+            <th>مجموع ارزش تومانی</th>
+            <th>مجموع در واحد اصلی درگاه</th>
+            <th>سهم از چرخش تومانی</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for gw in gateway_inflows %}
+            <tr>
+              <td><strong>{{ gw.label }}</strong></td>
+              <td>{{ gw.direct_toman }} <span class="fin-muted">({{ gw.direct_count }})</span></td>
+              <td>{{ gw.topups_toman }} <span class="fin-muted">({{ gw.topups_count }})</span></td>
+              <td>{{ gw.total_count }}</td>
+              <td><strong>{{ gw.total_toman }}</strong></td>
+              <td>{{ gw.native_total }}</td>
+              <td>
+                {% if gw.provider != "telegram_stars" %}
+                  <div class="fin-bar-cell">
+                    <span>{{ gw.share_label }}</span>
+                    <div class="fin-bar"><div class="fin-bar__fill" style="width: {{ gw.share_pct }}%;"></div></div>
+                  </div>
+                {% else %}
+                  <span class="fin-badge">{{ gw.share_label }}</span>
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 3. Sales by Payment Method & Order Funnel -->
+  <div class="fin-two-col">
+    <section aria-labelledby="fin-method-heading" class="fin-panel">
+      <div class="fin-panel__head">
+        <h2 id="fin-method-heading">روش تسویهٔ سفارش‌های قطعی محصول</h2>
+        <p class="fin-panel__hint">تفکیک نحوهٔ پرداخت سفارش‌های تأییدشده در بازهٔ انتخابی.</p>
+      </div>
+      <div class="fin-table-wrap">
+        <table class="fin-table">
+          <thead>
+            <tr>
+              <th>کانال پرداخت سفارش</th>
+              <th>تعداد</th>
+              <th>مبلغ سفارش‌ها</th>
+              <th>سهم فروش</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for m in sales_by_method %}
+              <tr>
+                <td>{{ m.label }}</td>
+                <td>{{ m.orders_count }}</td>
+                <td><strong>{{ m.order_toman }}</strong></td>
+                <td>
+                  <div class="fin-bar-cell">
+                    <span>{{ m.share_label }}</span>
+                    <div class="fin-bar"><div class="fin-bar__fill" style="width: {{ m.share_pct }}%;"></div></div>
+                  </div>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <div class="fin-funnel">
+        <span class="fin-badge fin-badge--ok">تأییدشده: {{ funnel.confirmed }}</span>
+        <span class="fin-badge">در انتظار پرداخت: {{ funnel.pending }}</span>
+        <span class="fin-badge">منقضی‌شده: {{ funnel.expired }}</span>
+        <span class="fin-badge">لغوشده: {{ funnel.cancelled }}</span>
+        <span class="fin-badge fin-badge--gift">رایگان / تخفیف ۱۰۰٪: {{ funnel.free }}</span>
+      </div>
+    </section>
+
+    <!-- 4. Wallet Credit Ledger Summary -->
+    <section aria-labelledby="fin-wallet-heading" class="fin-panel">
+      <div class="fin-panel__head">
+        <h2 id="fin-wallet-heading">ترازنامهٔ گردش کیف‌پول در بازه</h2>
+        <p class="fin-panel__hint">گردش‌های قطعی ثبت‌شده در دفتر کل اعتبار مشتریان (`CreditEntry`).</p>
+      </div>
+      <ul class="fin-ledger-list">
+        <li>
+          <span>شارژهای درگاهی موفق کیف‌پول ({{ wallet_ledger.gw_topups_count }} تراکنش)</span>
+          <strong class="fin-pos">+{{ wallet_ledger.gw_topups_toman }}</strong>
+        </li>
+        <li>
+          <span>افزایش اعتبار دستی توسط مدیر ({{ wallet_ledger.manual_topups_count }} مورد)</span>
+          <strong class="fin-pos">+{{ wallet_ledger.manual_topups_toman }}</strong>
+        </li>
+        <li>
+          <span>خریدهای انجام‌شده از محل کیف‌پول ({{ wallet_ledger.purchases_count }} سفارش)</span>
+          <strong class="fin-neg">−{{ wallet_ledger.purchases_toman }}</strong>
+        </li>
+        <li>
+          <span>کسر دستی اعتبار توسط مدیر ({{ wallet_ledger.manual_deductions_count }} مورد)</span>
+          <strong class="fin-neg">−{{ wallet_ledger.manual_deductions_toman }}</strong>
+        </li>
+        <li>
+          <span>بازگشت اعتبار سفارش به کیف‌پول</span>
+          <strong>{{ wallet_ledger.refunds_toman }}</strong>
+        </li>
+      </ul>
+    </section>
+  </div>
+
+  <!-- 5. Daily Revenue & Top-Up Trend -->
+  <section aria-labelledby="fin-daily-heading" class="fin-panel">
+    <div class="fin-panel__head">
+      <h2 id="fin-daily-heading">روند روزانهٔ فروش و شارژ کیف‌پول</h2>
+      <p class="fin-panel__hint">حداکثر ۳۰ روز فعال اخیر در بازهٔ انتخابی (بر پایهٔ منطقهٔ زمانی فروشگاه).</p>
+    </div>
+    {% if daily_rows %}
+      <div class="fin-table-wrap">
+        <table class="fin-table">
+          <thead>
+            <tr>
+              <th>تاریخ</th>
+              <th>سفارش قطعی</th>
+              <th>فروش محصولات</th>
+              <th>تخفیف روز</th>
+              <th>شارژ درگاهی کیف‌پول</th>
+              <th>نمودار حجم روز</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for d in daily_rows %}
+              <tr>
+                <td><strong>{{ d.day_label }}</strong></td>
+                <td>{{ d.orders_count }}</td>
+                <td>{{ d.sales_toman }}</td>
+                <td>{{ d.discount_toman }}</td>
+                <td>{{ d.topups_toman }}</td>
+                <td class="fin-chart-col">
+                  <div class="fin-bar fin-bar--wide"><div class="fin-bar__fill" style="width: {{ d.bar_pct }}%;"></div></div>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <p class="fin-empty">در بازهٔ زمانی انتخاب‌شده هیچ فروش قطعی یا شارژ درگاهی ثبت نشده است.</p>
+    {% endif %}
+  </section>
+
+  <!-- 6. Top Products/Plans & Top Discount Codes -->
+  <div class="fin-two-col">
+    <section aria-labelledby="fin-top-plans-heading" class="fin-panel">
+      <div class="fin-panel__head">
+        <h2 id="fin-top-plans-heading">پرفروش‌ترین محصولات و پلن‌ها</h2>
+        <p class="fin-panel__hint">بر پایهٔ اسنپ‌شات تاریخی سفارش‌های قطعی (حفظ‌شده حتی پس از تغییر قیمت یا بایگانی).</p>
+      </div>
+      {% if top_plans %}
+        <div class="fin-table-wrap">
+          <table class="fin-table">
+            <thead>
+              <tr>
+                <th>محصول / پلن</th>
+                <th>تعداد</th>
+                <th>تخفیف</th>
+                <th>فروش خالص</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for p in top_plans %}
+                <tr>
+                  <td><strong>{{ p.product_name }}</strong><br><span class="fin-muted">{{ p.plan_name }}</span></td>
+                  <td>{{ p.orders_count }}</td>
+                  <td>{{ p.discount_toman }}</td>
+                  <td><strong>{{ p.net_sales_toman }}</strong></td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p class="fin-empty">هنوز سفارشی در این بازه ثبت نشده است.</p>
+      {% endif %}
+    </section>
+
+    <section aria-labelledby="fin-top-coupons-heading" class="fin-panel">
+      <div class="fin-panel__head">
+        <h2 id="fin-top-coupons-heading">عملکرد کدهای تخفیف مصرف‌شده</h2>
+        <p class="fin-panel__hint">پرمصرف‌ترین کدهای تخفیف در سفارش‌های تأییدشدهٔ بازه.</p>
+      </div>
+      {% if top_coupons %}
+        <div class="fin-table-wrap">
+          <table class="fin-table">
+            <thead>
+              <tr>
+                <th>کد تخفیف</th>
+                <th>دفعات مصرف</th>
+                <th>جمع تخفیف</th>
+                <th>فروش ایجادشده</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for c in top_coupons %}
+                <tr>
+                  <td><code>{{ c.code }}</code></td>
+                  <td>{{ c.orders_count }}</td>
+                  <td>{{ c.discount_toman }}</td>
+                  <td><strong>{{ c.net_sales_toman }}</strong></td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p class="fin-empty">در این بازه کد تخفیفی روی سفارش‌های قطعی مصرف نشده است.</p>
+      {% endif %}
+    </section>
+  </div>
+
+  <!-- 7. Financial Reconciliation & Review Alerts -->
+  <section aria-labelledby="fin-audit-heading" class="fin-panel fin-panel--audit">
+    <div class="fin-panel__head">
+      <h2 id="fin-audit-heading">حسابرسی و موارد نیازمند بررسی مالی</h2>
+      <p class="fin-panel__hint">پایش مغایرت‌های احتمالی بازگشت درگاه، تراکنش‌های دیررس یا تلاش‌های ناتمام.</p>
+    </div>
+    <div class="fin-audit-grid">
+      <a href="{{ alerts.review_orders_url }}" class="fin-audit-card {% if alerts.review_orders_raw %}fin-audit-card--warn{% endif %}">
+        <span>سفارش‌های نیازمند بررسی مالی</span>
+        <strong>{{ alerts.review_orders }}</strong>
+        <span class="fin-audit-link">مشاهده در سفارش‌ها ←</span>
+      </a>
+      <a href="{{ alerts.review_attempts_url }}" class="fin-audit-card {% if alerts.review_attempts_raw %}fin-audit-card--warn{% endif %}">
+        <span>تلاش‌های پرداخت نیازمند بررسی</span>
+        <strong>{{ alerts.review_attempts }}</strong>
+        <span class="fin-audit-link">مشاهده در تلاش‌های پرداخت ←</span>
+      </a>
+      <a href="{{ alerts.review_topups_url }}" class="fin-audit-card {% if alerts.review_topups_raw %}fin-audit-card--warn{% endif %}">
+        <span>شارژهای کیف‌پول نیازمند بررسی</span>
+        <strong>{{ alerts.review_topups }}</strong>
+        <span class="fin-audit-link">مشاهده در شارژهای درگاهی ←</span>
+      </a>
+    </div>
+    {% if alerts.review_receipts %}
+      <div class="fin-review-receipts">
+        <strong>جمع رسیدهای اعمال‌نشده (نیازمند بررسی در این بازه):</strong>
+        {% for unit, val in alerts.review_receipts %}
+          <span class="fin-badge fin-badge--warn">{{ val }} {{ unit }}</span>
+        {% endfor %}
+      </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

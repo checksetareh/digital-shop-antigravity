@@ -3,6 +3,7 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
 from django.conf import settings
 
+from catalog.models import TOMAN_UNIT
 from catalog.selectors import get_storefront_config
 from orders.gateways import (
     get_gateway_runtime_config,
@@ -12,14 +13,23 @@ from orders.gateways import (
     toman_routing_status_label,
 )
 from orders.models import Customer, PaymentGatewaySettings
+from orders.reporting import build_financial_dashboard_report, resolve_report_window
 from orders.wallet_topups import toggle_store_credit_flag
-from .catalog import CatalogMenu, HOME, HOME_LABEL, _button, _message, _number, _text_length
+from .catalog import CatalogMenu, HOME, HOME_LABEL, _button, _message, _number, _shorten, _text_length
 
 
 PREFIX = "catalog:adm:"
 OPEN_PANEL = PREFIX + "open"
 TOGGLE_PREFIX = PREFIX + "toggle:"
+REPORT_PREFIX = PREFIX + "rep:"
 DENIED_NOTICE = "شما مجوز دسترسی به پنل مدیریت ربات را ندارید."
+
+_BOT_REPORT_PERIODS = (
+    ("today", "امروز"),
+    ("7d", "۷ روز"),
+    ("30d", "۳۰ روز"),
+    ("all", "کل دوره"),
+)
 
 _TOGGLE_MAP = {
     "zibal": ("zibal_enabled", "درگاه زیبال"),
@@ -72,6 +82,12 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
     rows = [
         [
             InlineKeyboardButton(
+                text="📊 گزارش مالی و آمار فروش",
+                callback_data=f"{REPORT_PREFIX}30d",
+            )
+        ],
+        [
+            InlineKeyboardButton(
                 text=("🟢 درگاه زیبال: فعال (لمس برای غیرفعال‌سازی)" if cfg.zibal_enabled
                       else "🔴 درگاه زیبال: غیرفعال (لمس برای فعال‌سازی)"),
                 callback_data=f"{TOGGLE_PREFIX}zibal",
@@ -104,11 +120,85 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
     return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=rows), [bold])
 
 
+def render_bot_financial_report(period_key: str = "30d") -> CatalogMenu:
+    allowed_keys = {k for k, _ in _BOT_REPORT_PERIODS}
+    selected_key = period_key if period_key in allowed_keys else "30d"
+    window = resolve_report_window(period=selected_key)
+    rep = build_financial_dashboard_report(window)
+
+    gw_map = {row.provider: row for row in rep.gateway_inflows}
+    zibal = gw_map["zibal"]
+    zarinpal = gw_map["zarinpal"]
+    stars = gw_map["telegram_stars"]
+
+    title = f"📊 گزارش مالی فروشگاه · {window.label}"
+    sales_lines = [
+        "🧾 فروش سفارش‌ها:",
+        f"• سفارش‌های قطعی · {_number(rep.confirmed_orders_count)} مورد",
+        f"• ارزش ناخالص · {_number(rep.gross_catalog_sales_toman)} {TOMAN_UNIT}",
+        f"• تخفیف اعمال‌شده · {_number(rep.total_discount_toman)} {TOMAN_UNIT}",
+        f"• فروش نهایی · {_number(rep.billed_order_sales_toman)} {TOMAN_UNIT}",
+    ]
+    if rep.refunded_sales_toman > 0:
+        sales_lines.append(f"• مبالغ بازگشتی · {_number(rep.refunded_sales_toman)} {TOMAN_UNIT}")
+
+    inflow_lines = [
+        "🏦 ورودی واقعی درگاه‌ها (سفارش + شارژ کیف‌پول):",
+        f"• زیبال · {_number(zibal.total_toman)} {TOMAN_UNIT} ({_number(zibal.total_count)} تراکنش)",
+        f"• زرین‌پال · {_number(zarinpal.total_toman)} {TOMAN_UNIT} ({_number(zarinpal.total_count)} تراکنش)",
+        f"• تلگرام استارز · {_number(stars.native_total)} ⭐ ({_number(stars.total_count)} تراکنش)",
+        f"• جمع کل تومانی آنلاین · {_number(rep.total_external_toman_inflow)} {TOMAN_UNIT}",
+    ]
+
+    wallet_lines = [
+        "👛 وضعیت کیف‌پول:",
+        f"• شارژ درگاهی در بازه · {_number(rep.period_gateway_topups_toman)} {TOMAN_UNIT} ({_number(rep.period_gateway_topups_count)} مورد)",
+        f"• خرید با کیف‌پول در بازه · {_number(rep.period_wallet_purchases_toman)} {TOMAN_UNIT} ({_number(rep.period_wallet_purchases_count)} سفارش)",
+        f"• ماندهٔ کل اعتبار مشتریان · {_number(rep.wallet_liability_toman)} {TOMAN_UNIT} ({_number(rep.positive_wallet_customers_count)} کاربر)",
+    ]
+
+    sections = ["\n".join(sales_lines), "\n".join(inflow_lines), "\n".join(wallet_lines)]
+
+    if rep.top_plans:
+        top_lines = ["🏆 پرفروش‌ترین پلن‌ها:"]
+        for idx, item in enumerate(rep.top_plans[:3], start=1):
+            label = _shorten(f"{item.product_name} ({item.plan_name})", 42)
+            top_lines.append(
+                f"{_number(idx)}. {label} · {_number(item.orders_count)} فروش ({_number(item.net_sales_toman)} {TOMAN_UNIT})"
+            )
+        sections.append("\n".join(top_lines))
+
+    review_total = rep.review_orders_count + rep.review_attempts_count + rep.review_topups_count
+    audit_line = (
+        f"⚠️ بررسی مالی · {_number(review_total)} مورد | "
+        f"تحویل عقب‌افتاده · {_number(rep.delayed_deliveries_count)} | "
+        f"کم‌موجودی · {_number(rep.low_stock_plans_count)}"
+    )
+    sections.append(audit_line)
+
+    period_buttons = [
+        InlineKeyboardButton(
+            text=(f"✅ {lbl}" if k == selected_key else lbl),
+            callback_data=f"{REPORT_PREFIX}{k}",
+        )
+        for k, lbl in _BOT_REPORT_PERIODS
+    ]
+    rows = [
+        period_buttons,
+        [InlineKeyboardButton(text="⚙️ تنظیمات درگاه‌ها و کیف‌پول", callback_data=OPEN_PANEL)],
+        [_button(HOME_LABEL, HOME)],
+    ]
+    bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+    return CatalogMenu(_message(title, *sections), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+
+
 def handle_bot_admin_callback(data: str, *, telegram_id: int) -> CatalogMenu | None:
     if not is_authorized_bot_admin(telegram_id):
         return None
     if data == OPEN_PANEL:
         return render_bot_admin_panel()
+    if data.startswith(REPORT_PREFIX):
+        return render_bot_financial_report(data[len(REPORT_PREFIX):])
     if data.startswith(TOGGLE_PREFIX):
         key = data[len(TOGGLE_PREFIX):]
         if key == "wallet":
