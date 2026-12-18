@@ -23,11 +23,41 @@ class Customer(models.Model):
         db_default=False,
         help_text="با فعال‌سازی، این کاربر می‌تواند با فرمان /admin در تلگرام درگاه‌های پرداخت را روشن یا خاموش کند.",
     )
+    referral_code = models.CharField(
+        "کد دعوت اختصاصی",
+        max_length=24,
+        unique=True,
+        null=True,
+        blank=True,
+    )
+    referred_by = models.ForeignKey(
+        "self",
+        verbose_name="معرف",
+        on_delete=models.PROTECT,
+        related_name="referrals",
+        null=True,
+        blank=True,
+    )
+    referred_at = models.DateTimeField("زمان ثبت معرف", null=True, blank=True)
+    referral_rewarded_order = models.ForeignKey(
+        "orders.Order",
+        verbose_name="سفارش مشمول پاداش معرف",
+        on_delete=models.PROTECT,
+        related_name="+",
+        null=True,
+        blank=True,
+    )
     joined_at = models.DateTimeField("زمان اولین عضویت", auto_now_add=True)
 
     class Meta:
         verbose_name = "مشتری"
         verbose_name_plural = "مشتریان"
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(referred_by__isnull=True) | ~models.Q(referred_by=models.F("pk")),
+                name="orders_customer_no_self_referral",
+            ),
+        ]
 
 
 class WholeAmountField(models.DecimalField):
@@ -858,3 +888,427 @@ class AdminAlertEvent(models.Model):
 
     def __str__(self):
         return f"{self.get_kind_display()} -> {self.chat_id} ({self.get_status_display()})"
+
+
+class LoyaltyRewardSettings(models.Model):
+    """Singleton database configuration for customer referral rewards and purchase cashback."""
+
+    class RewardKind(models.TextChoices):
+        PERCENT = "percent", "درصدی از اولین خرید زیرمجموعه"
+        FIXED = "fixed", "مبلغ ثابت (تومان)"
+
+    referral_enabled = models.BooleanField(
+        "فعال‌بودن سیستم دعوت از دوستان (Referral)",
+        default=False,
+        db_default=False,
+        help_text="با فعال‌سازی، هر مشتری لینک دعوت اختصاصی می‌گیرد و پس از اولین خرید موفق دوست دعوت‌شده، پاداش به کیف‌پول معرف واریز می‌شود.",
+    )
+    referral_reward_kind = models.CharField(
+        "نوع پاداش معرف",
+        max_length=16,
+        choices=RewardKind,
+        default=RewardKind.PERCENT,
+        db_default="percent",
+    )
+    referral_reward_value = WholeAmountField(
+        "مقدار پاداش معرف",
+        max_digits=12,
+        decimal_places=0,
+        default=10,
+        validators=[MinValueValidator(Decimal("1"))],
+        help_text="برای حالت درصدی عددی بین ۱ تا ۱۰۰ و برای حالت مبلغ ثابت، مبلغ به تومان.",
+    )
+    referral_max_reward_toman = WholeAmountField(
+        f"سقف پاداش هر دعوت ({TOMAN_UNIT})",
+        max_digits=12,
+        decimal_places=0,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal("1"))],
+        help_text="اختیاری؛ ویژهٔ حالت درصدی جهت محدودکردن حداکثر پاداش هر دعوت.",
+    )
+    referral_min_order_toman = WholeAmountField(
+        f"حداقل مبلغ خرید زیرمجموعه برای تعلق پاداش ({TOMAN_UNIT})",
+        max_digits=12,
+        decimal_places=0,
+        default=1000,
+        validators=[MinValueValidator(Decimal("0"))],
+        help_text="سفارش اول فرد دعوت‌شده باید حداقل به این مبلغ تومانی باشد تا پاداش معرف واریز شود.",
+    )
+    invitee_welcome_credit_toman = WholeAmountField(
+        f"هدیهٔ کیف‌پول به فرد دعوت‌شده پس از اولین خرید ({TOMAN_UNIT})",
+        max_digits=12,
+        decimal_places=0,
+        default=0,
+        validators=[MinValueValidator(Decimal("0"))],
+        help_text="در صورت بزرگ‌تر بودن از صفر، پس از اولین خرید موفق فرد دعوت‌شده این مبلغ به کیف‌پول خود او نیز هدیه داده می‌شود.",
+    )
+    cashback_enabled = models.BooleanField(
+        "فعال‌بودن کش‌بک خرید به کیف‌پول (Cashback)",
+        default=False,
+        db_default=False,
+        help_text="با فعال‌سازی، درصدی از مبلغ سفارش‌های قطعی مشتری بلافاصله به کیف‌پول او بازگردانده می‌شود.",
+    )
+    cashback_percent = models.PositiveSmallIntegerField(
+        "درصد کش‌بک خرید (۱ تا ۱۰۰)",
+        default=5,
+        db_default=5,
+        validators=[MinValueValidator(1), MaxValueValidator(100)],
+    )
+    cashback_max_toman = WholeAmountField(
+        f"سقف کش‌بک هر سفارش ({TOMAN_UNIT})",
+        max_digits=12,
+        decimal_places=0,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal("1"))],
+        help_text="اختیاری؛ حداکثر مبلغ کش‌بک قابل واریز برای یک سفارش.",
+    )
+    cashback_min_order_toman = WholeAmountField(
+        f"حداقل مبلغ سفارش برای دریافت کش‌بک ({TOMAN_UNIT})",
+        max_digits=12,
+        decimal_places=0,
+        default=1000,
+        validators=[MinValueValidator(Decimal("0"))],
+    )
+    cashback_on_wallet_purchases = models.BooleanField(
+        "تعلق کش‌بک به خریدهای انجام‌شده با کیف‌پول",
+        default=False,
+        db_default=False,
+        help_text="پیشنهاد امنیتی: غیرفعال بماند تا کش‌بک فقط به پرداخت‌های ورودی درگاه تومانی و استارز تعلق گیرد.",
+    )
+    updated_at = models.DateTimeField("آخرین ویرایش", auto_now=True)
+
+    class Meta:
+        verbose_name = "تنظیمات دعوت از دوستان و کش‌بک"
+        verbose_name_plural = "تنظیمات دعوت از دوستان و کش‌بک"
+        constraints = [
+            models.CheckConstraint(condition=models.Q(pk=1), name="orders_loyalty_settings_singleton"),
+            models.CheckConstraint(
+                condition=(
+                    (
+                        models.Q(referral_reward_kind="percent", referral_reward_value__gte=1, referral_reward_value__lte=100)
+                        & (models.Q(referral_max_reward_toman__isnull=True) | models.Q(referral_max_reward_toman__gte=1))
+                    )
+                    | (
+                        models.Q(referral_reward_kind="fixed", referral_reward_value__gte=1)
+                        & (models.Q(referral_max_reward_toman__isnull=True) | models.Q(referral_max_reward_toman__gte=1))
+                    )
+                ),
+                name="orders_loyalty_referral_value_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    referral_min_order_toman__gte=0,
+                    invitee_welcome_credit_toman__gte=0,
+                    cashback_percent__gte=1,
+                    cashback_percent__lte=100,
+                    cashback_min_order_toman__gte=0,
+                )
+                & (models.Q(cashback_max_toman__isnull=True) | models.Q(cashback_max_toman__gte=1)),
+                name="orders_loyalty_cashback_values_valid",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        self.pk = 1
+        errors = {}
+        if self.referral_reward_kind == self.RewardKind.PERCENT:
+            if self.referral_reward_value is not None and not (Decimal("1") <= self.referral_reward_value <= Decimal("100")):
+                errors["referral_reward_value"] = "در حالت درصدی، مقدار پاداش معرف باید بین ۱ تا ۱۰۰ باشد."
+        elif self.referral_reward_kind == self.RewardKind.FIXED:
+            self.referral_max_reward_toman = None
+            if self.referral_reward_value is not None and self.referral_reward_value < Decimal("1"):
+                errors["referral_reward_value"] = "مبلغ پاداش ثابت باید حداقل ۱ تومان باشد."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return "تنظیمات دعوت از دوستان و کش‌بک"
+
+
+class CustomerNotification(models.Model):
+    """Transactional outbox row for personal customer push messages (referral & cashback rewards)."""
+
+    class Kind(models.TextChoices):
+        REFERRAL_BONUS = "referral_bonus", "پاداش معرفی دوست"
+        INVITEE_BONUS = "invitee_bonus", "هدیه خوش‌آمد دعوت"
+        CASHBACK = "cashback", "کش‌بک خرید"
+
+    Error = DeliveryError
+    Status = DeliveryJob.Status
+
+    kind = models.CharField("نوع پیام", max_length=24, choices=Kind)
+    dedup_key = models.CharField("کلید یکتای پیام", max_length=160, unique=True)
+    customer = models.ForeignKey(
+        Customer, on_delete=models.PROTECT, related_name="reward_notifications", verbose_name="مشتری",
+    )
+    chat_id = models.BigIntegerField("شناسهٔ تلگرام گیرنده")
+    text = models.TextField("متن پیام", max_length=3800)
+    order = models.ForeignKey(
+        Order,
+        on_delete=models.PROTECT,
+        related_name="customer_notifications",
+        verbose_name="سفارش مرتبط",
+        null=True,
+        blank=True,
+    )
+    status = models.CharField("وضعیت ارسال", max_length=16, choices=Status, default=Status.PENDING)
+    attempts = models.PositiveIntegerField("تعداد تلاش‌ها", default=0)
+    automatic_retries = models.PositiveIntegerField("تلاش مجدد خودکار", default=0)
+    available_at = models.DateTimeField("زمان آمادهٔ ارسال", default=timezone.now)
+    lease_token = models.UUIDField(null=True, blank=True)
+    lease_until = models.DateTimeField(null=True, blank=True)
+    delivered_at = models.DateTimeField("زمان تحویل", null=True, blank=True)
+    telegram_message_id = models.BigIntegerField("شناسهٔ پیام تلگرام", null=True, blank=True)
+    last_error = models.CharField("آخرین خطا", max_length=32, choices=Error, blank=True, default="")
+    last_error_at = models.DateTimeField("زمان آخرین خطا", null=True, blank=True)
+    created_at = models.DateTimeField("زمان ثبت", auto_now_add=True)
+
+    class Meta:
+        verbose_name = "اعلان هدیه و کش‌بک مشتری"
+        verbose_name_plural = "اعلان‌های هدیه و کش‌بک مشتریان"
+        indexes = [
+            models.Index(
+                fields=["available_at", "id"],
+                condition=models.Q(status__in=["pending", "processing"]),
+                name="orders_cust_notif_queue_idx",
+            ),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(
+                    kind__in=["referral_bonus", "invitee_bonus", "cashback"],
+                    status__in=["pending", "processing", "delivered", "failed"],
+                    dedup_key__regex=r"\S",
+                    text__regex=r"\S",
+                    chat_id__gt=0,
+                ),
+                name="orders_cust_notif_valid",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.get_kind_display()} -> {self.chat_id} ({self.get_status_display()})"
+
+
+class BroadcastCampaign(models.Model):
+    """Targeted Telegram broadcast campaign with rate-limit-safe outbox delivery tracking."""
+
+    class Audience(models.TextChoices):
+        ALL = "all", "همهٔ کاربران ربات"
+        BUYERS = "buyers", "فقط خریداران (دارای حداقل یک خرید موفق)"
+        NON_BUYERS = "non_buyers", "کاربران بدون خرید (فرصت تبدیل)"
+        PRODUCT_BUYERS = "product_buyers", "خریداران یک محصول خاص"
+        POSITIVE_WALLET = "positive_wallet", "کاربران دارای موجودی کیف‌پول"
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "پیش‌نویس (منتظر تأیید ارسال)"
+        RUNNING = "running", "در حال ارسال"
+        PAUSED = "paused", "متوقف‌شدهٔ موقت"
+        COMPLETED = "completed", "تکمیل‌شده"
+        CANCELLED = "cancelled", "لغوشده"
+
+    class ButtonKind(models.TextChoices):
+        NONE = "none", "بدون دکمه"
+        STOREFRONT = "storefront", "دکمهٔ ورود به ویترین فروشگاه در ربات"
+        URL = "url", "دکمهٔ لینک وب یا تلگرام (HTTPS)"
+
+    title = models.CharField(
+        "عنوان داخلی کمپین",
+        max_length=150,
+        help_text="فقط برای مدیریت در پنل نمایش داده می‌شود (برای کاربران ارسال نمی‌شود).",
+    )
+    audience = models.CharField(
+        "جامعهٔ هدف",
+        max_length=24,
+        choices=Audience,
+        default=Audience.ALL,
+    )
+    target_product = models.ForeignKey(
+        "catalog.Product",
+        verbose_name="محصول هدف (ویژه خریداران محصول خاص)",
+        on_delete=models.PROTECT,
+        related_name="broadcast_campaigns",
+        null=True,
+        blank=True,
+    )
+    body = models.TextField(
+        "متن پیام ارسالی",
+        max_length=3800,
+    )
+    button_kind = models.CharField(
+        "نوع دکمهٔ شیشه‌ای زیر پیام",
+        max_length=16,
+        choices=ButtonKind,
+        default=ButtonKind.NONE,
+        db_default="none",
+    )
+    button_label = models.CharField(
+        "متن روی دکمه (اختیاری)",
+        max_length=80,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    button_url = models.CharField(
+        "لینک دکمه (HTTPS — ویژهٔ دکمهٔ لینک)",
+        max_length=500,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    status = models.CharField(
+        "وضعیت کمپین",
+        max_length=16,
+        choices=Status,
+        default=Status.DRAFT,
+        db_default="draft",
+    )
+    total_recipients = models.PositiveIntegerField("تعداد کل گیرندگان", default=0)
+    sent_count = models.PositiveIntegerField("تحویل موفق", default=0)
+    failed_count = models.PositiveIntegerField("ناموفق / بلاک‌شده", default=0)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        verbose_name="ثبت‌کننده در پنل وب",
+        on_delete=models.PROTECT,
+        related_name="broadcast_campaigns",
+        null=True,
+        blank=True,
+    )
+    created_by_telegram_id = models.BigIntegerField("شناسهٔ تلگرام مدیر ثبت‌کننده", null=True, blank=True)
+    started_at = models.DateTimeField("زمان شروع ارسال", null=True, blank=True)
+    completed_at = models.DateTimeField("زمان تکمیل", null=True, blank=True)
+    created_at = models.DateTimeField("زمان ایجاد", auto_now_add=True)
+    updated_at = models.DateTimeField("آخرین تغییر", auto_now=True)
+
+    class Meta:
+        verbose_name = "کمپین پیام همگانی"
+        verbose_name_plural = "کمپین‌های پیام همگانی"
+        ordering = ("-pk",)
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(
+                    title__regex=r"\S",
+                    body__regex=r"\S",
+                    audience__in=["all", "buyers", "non_buyers", "product_buyers", "positive_wallet"],
+                    status__in=["draft", "running", "paused", "completed", "cancelled"],
+                    button_kind__in=["none", "storefront", "url"],
+                ),
+                name="orders_broadcast_campaign_valid",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    ~models.Q(audience="product_buyers") | models.Q(target_product__isnull=False)
+                ),
+                name="orders_broadcast_product_target_req",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(button_kind="none", button_url="")
+                    | models.Q(button_kind="storefront", button_label__regex=r"\S", button_url="")
+                    | models.Q(button_kind="url", button_label__regex=r"\S", button_url__regex=r"^https://\S+$")
+                ),
+                name="orders_broadcast_button_consistent",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        self.title = " ".join((self.title or "").split())
+        self.body = (self.body or "").strip()
+        self.button_label = " ".join((self.button_label or "").split())
+        self.button_url = (self.button_url or "").strip()
+
+        errors = {}
+        if not self.title:
+            errors["title"] = "عنوان داخلی کمپین الزامی است."
+        if not self.body:
+            errors["body"] = "متن پیام همگانی نمی‌تواند خالی باشد."
+
+        if self.audience == self.Audience.PRODUCT_BUYERS:
+            if self.target_product_id is None:
+                errors["target_product"] = "برای جامعهٔ هدف «خریداران یک محصول خاص»، محصول مورد نظر را انتخاب کنید."
+        else:
+            self.target_product = None
+
+        if self.button_kind == self.ButtonKind.NONE:
+            self.button_label = ""
+            self.button_url = ""
+        elif self.button_kind == self.ButtonKind.STOREFRONT:
+            self.button_url = ""
+            if not self.button_label:
+                self.button_label = "🛍️ مشاهده محصولات فروشگاه"
+        elif self.button_kind == self.ButtonKind.URL:
+            if not self.button_label:
+                errors["button_label"] = "متن روی دکمهٔ لینک را وارد کنید."
+            if not is_valid_https_url(self.button_url):
+                errors["button_url"] = "لینک دکمه باید یک نشانی معتبر با پیشوند https:// باشد."
+
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"#{self.pk} · {self.title} ({self.get_status_display()})"
+
+
+class BroadcastRecipient(models.Model):
+    """One per-customer delivery job in a BroadcastCampaign."""
+
+    Error = DeliveryError
+    Status = DeliveryJob.Status
+
+    campaign = models.ForeignKey(
+        BroadcastCampaign, on_delete=models.CASCADE, related_name="recipients", verbose_name="کمپین",
+    )
+    customer = models.ForeignKey(
+        Customer, on_delete=models.PROTECT, related_name="broadcast_deliveries", verbose_name="مشتری",
+    )
+    chat_id = models.BigIntegerField("شناسهٔ تلگرام گیرنده")
+    status = models.CharField("وضعیت ارسال", max_length=16, choices=Status, default=Status.PENDING)
+    attempts = models.PositiveIntegerField("تعداد تلاش‌ها", default=0)
+    automatic_retries = models.PositiveIntegerField("تلاش مجدد خودکار", default=0)
+    available_at = models.DateTimeField("زمان آمادهٔ ارسال", default=timezone.now)
+    lease_token = models.UUIDField(null=True, blank=True)
+    lease_until = models.DateTimeField(null=True, blank=True)
+    delivered_at = models.DateTimeField("زمان تحویل", null=True, blank=True)
+    telegram_message_id = models.BigIntegerField("شناسهٔ پیام تلگرام", null=True, blank=True)
+    last_error = models.CharField("آخرین خطا", max_length=32, choices=Error, blank=True, default="")
+    last_error_at = models.DateTimeField("زمان آخرین خطا", null=True, blank=True)
+    created_at = models.DateTimeField("زمان ثبت", auto_now_add=True)
+
+    class Meta:
+        verbose_name = "گیرندهٔ پیام همگانی"
+        verbose_name_plural = "گیرندگان پیام همگانی"
+        indexes = [
+            models.Index(
+                fields=["available_at", "id"],
+                condition=models.Q(status__in=["pending", "processing"]),
+                name="orders_broadcast_rcpt_q_idx",
+            ),
+            models.Index(
+                fields=["campaign", "status"],
+                name="orders_broadcast_camp_st_idx",
+            ),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["campaign", "customer"],
+                name="orders_unique_broadcast_recipient",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    status__in=["pending", "processing", "delivered", "failed"],
+                    chat_id__gt=0,
+                ),
+                name="orders_broadcast_rcpt_valid",
+            ),
+        ]
+
+    def __str__(self):
+        return f"کمپین #{self.campaign_id} -> {self.chat_id} ({self.get_status_display()})"

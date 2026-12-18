@@ -11,6 +11,7 @@ from django.utils import timezone
 from catalog.models import StockUnit, TOMAN_UNIT
 from config.operations import observe
 from .alerts import enqueue_purchase_and_stock_alerts
+from .loyalty import apply_order_loyalty_rewards
 from .models import DeliveryJob, Order, OrderSettlement, PaymentReceipt
 from .payment_adapters import quote_amount
 
@@ -122,5 +123,6 @@ def _record_verified(order, payment, *, review_reason="", attempt=None, transact
     receipt.outcome = PaymentReceipt.Outcome.APPLIED
     receipt.save(update_fields=["outcome"])
     DeliveryJob.objects.create(order=order)
+    apply_order_loyalty_rewards(order=order)
     enqueue_purchase_and_stock_alerts(order=order, receipt=receipt)
     return receipt

@@ -16,6 +16,7 @@ from django.utils import formats, timezone
 from catalog import selectors
 from catalog.models import StockUnit, StorefrontButton
 from catalog.validators import is_valid_https_url, is_valid_telegram_support_url
+from orders.loyalty import get_loyalty_runtime_config
 from orders.models import CreditEntry, Customer, DeliveryJob
 from orders.selectors import confirmed_purchases
 from orders.wallet_topups import can_topup_wallet
@@ -198,6 +199,9 @@ def render_account(customer: Customer, balance: Decimal | None) -> CatalogMenu:
     rows: list[list[InlineKeyboardButton]] = []
     if balance is not None and can_topup_wallet():
         rows.append([InlineKeyboardButton(text="➕ شارژ کیف‌پول", callback_data="catalog:wt:open")])
+    loyalty_cfg = get_loyalty_runtime_config()
+    if loyalty_cfg.referral_enabled or loyalty_cfg.cashback_enabled:
+        rows.append([InlineKeyboardButton(text="🎁 دعوت از دوستان و دریافت هدیه", callback_data="catalog:ref:open")])
     if selectors.get_storefront_config().support_tickets_enabled:
         rows.append([InlineKeyboardButton(text="🎫 تیکت‌های پشتیبانی", callback_data="catalog:t:home")])
     rows.extend([[_button(PURCHASES_LABEL, PURCHASES)], [_button(HOME_LABEL, HOME)]])

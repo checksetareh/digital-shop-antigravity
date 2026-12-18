@@ -17,14 +17,25 @@ from catalog.admin import PriceInput
 from catalog.models import TOMAN_UNIT
 from .admin_filters import DueReservationFilter, OrderPeriodProductFilter
 from .alerts import enqueue_test_group_alert, get_alert_runtime_config
+from .broadcasts import (
+    cancel_broadcast_campaign,
+    count_broadcast_audience,
+    pause_broadcast_campaign,
+    start_or_resume_broadcast_campaign,
+)
 from .delivery import delayed_deliveries, request_redelivery
 from .gateways import get_gateway_runtime_config, toman_routing_status_label
+from .loyalty import get_global_loyalty_stats, get_loyalty_runtime_config
 from .models import (
     AdminAlertEvent,
     AdminAlertSettings,
+    BroadcastCampaign,
+    BroadcastRecipient,
     CreditEntry,
     Customer,
+    CustomerNotification,
     DeliveryJob,
+    LoyaltyRewardSettings,
     Order,
     PaymentAttempt,
     PaymentGatewaySettings,
@@ -409,7 +420,11 @@ class CustomerAdmin(SalesReadOnlyAdmin):
         return tuple(columns)
 
     def get_fields(self, request, obj=None):
-        fields = ["display_name", "telegram_username", "telegram_id", "is_bot_admin", "joined_at", "confirmed_orders"]
+        fields = [
+            "display_name", "telegram_username", "telegram_id", "is_bot_admin",
+            "referral_code_display", "referred_by_link",
+            "joined_at", "confirmed_orders",
+        ]
         if self._can_view_wallet(request.user):
             fields.append("wallet_balance")
         if request.user.has_perm("orders.view_creditentry"):
@@ -420,6 +435,17 @@ class CustomerAdmin(SalesReadOnlyAdmin):
 
     def get_readonly_fields(self, request, obj=None):
         return self.get_fields(request, obj)
+
+    @admin.display(description="کد دعوت اختصاصی")
+    def referral_code_display(self, obj):
+        return obj.referral_code or "—"
+
+    @admin.display(description="معرف")
+    def referred_by_link(self, obj):
+        if not obj or not obj.referred_by_id:
+            return "—"
+        url = reverse("admin:orders_customer_change", args=[obj.referred_by_id])
+        return format_html('<a href="{}">{}</a>', url, obj.referred_by.display_name)
 
     @admin.display(description="نام کاربری تلگرام", ordering="username")
     def telegram_username(self, obj):
@@ -982,4 +1008,278 @@ class AdminAlertEventAdmin(SalesReadOnlyAdmin):
         if obj.plan_id is None:
             return "—"
         return f"{obj.plan.product.name} — {obj.plan.name}"
+
+
+class LoyaltyRewardSettingsAdminForm(forms.ModelForm):
+    class Meta:
+        model = LoyaltyRewardSettings
+        fields = "__all__"
+        widgets = {
+            "referral_max_reward_toman": PriceInput,
+            "referral_min_order_toman": PriceInput,
+            "invitee_welcome_credit_toman": PriceInput,
+            "cashback_max_toman": PriceInput,
+            "cashback_min_order_toman": PriceInput,
+        }
+
+
+@admin.register(LoyaltyRewardSettings)
+class LoyaltyRewardSettingsAdmin(admin.ModelAdmin):
+    form = LoyaltyRewardSettingsAdminForm
+    readonly_fields = ("loyalty_overview", "updated_at")
+    fieldsets = (
+        ("خلاصهٔ عملکرد وفاداری و دعوت از دوستان", {
+            "fields": ("loyalty_overview",),
+        }),
+        ("سیستم دعوت از دوستان (Referral)", {
+            "fields": (
+                "referral_enabled",
+                "referral_reward_kind",
+                "referral_reward_value",
+                "referral_max_reward_toman",
+                "referral_min_order_toman",
+                "invitee_welcome_credit_toman",
+            ),
+            "description": (
+                "در صورت فعال‌سازی، هر مشتری در «حساب من» (و با دستور /invite) لینک دعوت اختصاصی خود را دریافت می‌کند "
+                "و پس از اولین خرید موفق فرد دعوت‌شده، پاداش به‌طور خودکار به کیف‌پول معرف واریز می‌شود."
+            ),
+        }),
+        ("سیستم کش‌بک خرید به کیف‌پول (Cashback)", {
+            "fields": (
+                "cashback_enabled",
+                "cashback_percent",
+                "cashback_max_toman",
+                "cashback_min_order_toman",
+                "cashback_on_wallet_purchases",
+                "updated_at",
+            ),
+        }),
+    )
+
+    @admin.display(description="آمار کل پاداش‌ها")
+    def loyalty_overview(self, obj=None):
+        cfg = get_loyalty_runtime_config()
+        stats = get_global_loyalty_stats()
+        ref_state = "🟢 فعال" if cfg.referral_enabled else "🔴 غیرفعال"
+        cb_state = f"🟢 فعال ({display_amount(cfg.cashback_percent)}٪)" if cfg.cashback_enabled else "🔴 غیرفعال"
+        return (
+            f"دعوت از دوستان: {ref_state} · کش‌بک خرید: {cb_state} | "
+            f"افراد دعوت‌شده: {display_amount(stats.total_referred_customers)} نفر "
+            f"(منجر به خرید: {display_amount(stats.total_rewarded_referrals)}) | "
+            f"مجموع پاداش دعوت واریزی: {display_amount(stats.total_referral_paid_toman)} {TOMAN_UNIT} · "
+            f"مجموع کش‌بک واریزی: {display_amount(stats.total_cashback_paid_toman)} {TOMAN_UNIT}"
+        )
+
+    def has_add_permission(self, request):
+        return super().has_add_permission(request) and not LoyaltyRewardSettings.objects.filter(pk=1).exists()
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def changelist_view(self, request, extra_context=None):
+        if LoyaltyRewardSettings.objects.filter(pk=1).exists() and self.has_view_or_change_permission(request):
+            return redirect(reverse("admin:orders_loyaltyrewardsettings_change", args=[1]))
+        if self.has_add_permission(request):
+            return redirect(reverse("admin:orders_loyaltyrewardsettings_add"))
+        return super().changelist_view(request, extra_context)
+
+
+@admin.register(CustomerNotification)
+class CustomerNotificationAdmin(SalesReadOnlyAdmin):
+    list_display = ("id", "kind", "customer_link", "chat_id", "status", "attempts", "order_link", "delivered_at")
+    list_filter = ("kind", "status")
+    list_select_related = ("customer", "order")
+    ordering = ("-pk",)
+    list_per_page = 50
+    show_full_result_count = False
+    search_fields = ("dedup_key__exact", "chat_id__exact", "customer__display_name", "order__number__exact")
+    fields = readonly_fields = (
+        "id", "kind", "dedup_key", "customer_link", "chat_id", "order_link",
+        "status", "attempts", "automatic_retries", "text",
+        "available_at", "delivered_at", "telegram_message_id", "last_error", "last_error_at", "created_at",
+    )
+
+    @admin.display(description="مشتری")
+    def customer_link(self, obj):
+        url = reverse("admin:orders_customer_change", args=[obj.customer_id])
+        return format_html('<a href="{}">{}</a>', url, obj.customer.display_name)
+
+    @admin.display(description="سفارش مرتبط")
+    def order_link(self, obj):
+        if obj.order_id is None:
+            return "—"
+        url = reverse("admin:orders_order_change", args=[obj.order_id])
+        return format_html('<a href="{}">{}</a>', url, obj.order.number)
+
+
+@admin.register(BroadcastCampaign)
+class BroadcastCampaignAdmin(admin.ModelAdmin):
+    change_form_template = "admin/orders/broadcastcampaign/change_form.html"
+    list_display = (
+        "id",
+        "title",
+        "audience_summary",
+        "status",
+        "progress_summary",
+        "created_at",
+        "started_at",
+    )
+    list_filter = ("status", "audience", "button_kind")
+    list_select_related = ("target_product", "created_by")
+    autocomplete_fields = ("target_product",)
+    search_fields = ("title", "body", "target_product__name")
+    ordering = ("-pk",)
+    list_per_page = 50
+    actions = None
+
+    editable_fields = (
+        "title",
+        "audience",
+        "target_product",
+        "body",
+        "button_kind",
+        "button_label",
+        "button_url",
+    )
+    audit_readonly_fields = (
+        "status",
+        "total_recipients",
+        "sent_count",
+        "failed_count",
+        "created_by",
+        "created_by_telegram_id",
+        "started_at",
+        "completed_at",
+        "created_at",
+        "updated_at",
+    )
+
+    def get_fields(self, request, obj=None):
+        if obj is None:
+            return self.editable_fields
+        return (*self.editable_fields, *self.audit_readonly_fields)
+
+    def get_readonly_fields(self, request, obj=None):
+        if obj is None:
+            return ()
+        if obj.status != BroadcastCampaign.Status.DRAFT:
+            return (*self.editable_fields, *self.audit_readonly_fields)
+        return self.audit_readonly_fields
+
+    def has_delete_permission(self, request, obj=None):
+        if obj is not None and obj.status == BroadcastCampaign.Status.RUNNING:
+            return False
+        return super().has_delete_permission(request, obj)
+
+    def save_model(self, request, obj, form, change):
+        if not change and obj.created_by_id is None:
+            obj.created_by = request.user
+        super().save_model(request, obj, form, change)
+
+    @admin.display(description="جامعهٔ هدف")
+    def audience_summary(self, obj):
+        base = obj.get_audience_display()
+        if obj.audience == BroadcastCampaign.Audience.PRODUCT_BUYERS and obj.target_product_id:
+            return f"{base} ({obj.target_product.name})"
+        return base
+
+    @admin.display(description="پیشرفت ارسال")
+    def progress_summary(self, obj):
+        if obj.status == BroadcastCampaign.Status.DRAFT:
+            return "پیش‌نویس (منتظر شروع)"
+        return (
+            f"موفق: {display_amount(obj.sent_count)} · "
+            f"ناموفق: {display_amount(obj.failed_count)} از {display_amount(obj.total_recipients)}"
+        )
+
+    def get_urls(self):
+        custom = [
+            path(
+                "<int:campaign_id>/action/",
+                self.admin_site.admin_view(self.campaign_action_view),
+                name="orders_broadcastcampaign_action",
+            ),
+        ]
+        return custom + super().get_urls()
+
+    def change_view(self, request, object_id, form_url="", extra_context=None):
+        ctx = dict(extra_context or {})
+        campaign = BroadcastCampaign.objects.filter(pk=object_id).first()
+        if campaign is not None:
+            live_cnt = (
+                count_broadcast_audience(
+                    audience=campaign.audience,
+                    target_product_id=campaign.target_product_id,
+                )
+                if campaign.status == BroadcastCampaign.Status.DRAFT
+                else campaign.total_recipients
+            )
+            rem = max(0, campaign.total_recipients - campaign.sent_count - campaign.failed_count)
+            ctx.update(
+                {
+                    "broadcast_obj": campaign,
+                    "can_control_broadcast": self.has_change_permission(request),
+                    "broadcast_action_url": reverse("admin:orders_broadcastcampaign_action", args=[campaign.pk]),
+                    "live_audience_count": display_amount(live_cnt),
+                    "total_recipients_fmt": display_amount(campaign.total_recipients),
+                    "sent_count_fmt": display_amount(campaign.sent_count),
+                    "failed_count_fmt": display_amount(campaign.failed_count),
+                    "remaining_count_fmt": display_amount(rem),
+                }
+            )
+        return super().change_view(request, object_id, form_url, extra_context=ctx)
+
+    def campaign_action_view(self, request, campaign_id: int):
+        if request.method != "POST":
+            return HttpResponseNotAllowed(["POST"])
+        if not self.has_change_permission(request):
+            raise PermissionDenied
+        campaign = get_object_or_404(BroadcastCampaign, pk=campaign_id)
+        detail_url = reverse("admin:orders_broadcastcampaign_change", args=[campaign.pk])
+        act = request.POST.get("action", "")
+        try:
+            if act == "start":
+                updated = start_or_resume_broadcast_campaign(campaign.pk)
+                self.message_user(
+                    request,
+                    f"کمپین همگانی برای {display_amount(updated.total_recipients)} کاربر در صف ارسال قرار گرفت.",
+                    level=messages.SUCCESS,
+                )
+            elif act == "pause":
+                pause_broadcast_campaign(campaign.pk)
+                self.message_user(request, "ارسال کمپین به‌طور موقت متوقف شد.", level=messages.WARNING)
+            elif act == "cancel":
+                cancel_broadcast_campaign(campaign.pk)
+                self.message_user(request, "کمپین پیام همگانی لغو شد.", level=messages.WARNING)
+            else:
+                return HttpResponseBadRequest("عملیات نامعتبر است.")
+        except ValidationError as exc:
+            self.message_user(request, " ".join(exc.messages), level=messages.ERROR)
+        return redirect(detail_url)
+
+
+@admin.register(BroadcastRecipient)
+class BroadcastRecipientAdmin(SalesReadOnlyAdmin):
+    list_display = ("id", "campaign_link", "customer_link", "chat_id", "status", "attempts", "delivered_at", "last_error")
+    list_filter = ("status",)
+    list_select_related = ("campaign", "customer")
+    ordering = ("-pk",)
+    list_per_page = 50
+    show_full_result_count = False
+    search_fields = ("campaign__title", "chat_id__exact", "customer__display_name")
+    fields = readonly_fields = (
+        "id", "campaign_link", "customer_link", "chat_id", "status", "attempts", "automatic_retries",
+        "available_at", "delivered_at", "telegram_message_id", "last_error", "last_error_at", "created_at",
+    )
+
+    @admin.display(description="کمپین")
+    def campaign_link(self, obj):
+        url = reverse("admin:orders_broadcastcampaign_change", args=[obj.campaign_id])
+        return format_html('<a href="{}">#{} · {}</a>', url, obj.campaign_id, obj.campaign.title)
+
+    @admin.display(description="مشتری")
+    def customer_link(self, obj):
+        url = reverse("admin:orders_customer_change", args=[obj.customer_id])
+        return format_html('<a href="{}">{}</a>', url, obj.customer.display_name)
 

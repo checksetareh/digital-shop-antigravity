@@ -36,13 +36,26 @@ class Command(BaseCommand):
         }
         roles = {
             SUPPORT: sales_read | support_ticket_rw | {"orders.view_customer"},
-            CATALOG: catalog_read | catalog_write | {"catalog.delete_requiredjointarget", "orders.view_adminalertsettings"},
+            CATALOG: catalog_read | catalog_write | {
+                "catalog.delete_requiredjointarget",
+                "orders.view_adminalertsettings",
+                "orders.view_loyaltyrewardsettings",
+                "orders.view_broadcastcampaign",
+            },
             OPERATIONS: sales_read | catalog_read | support_ticket_rw | join_target_manage | {
                 "orders.view_supportnotification",
                 "orders.view_adminalertsettings",
                 "orders.add_adminalertsettings",
                 "orders.change_adminalertsettings",
                 "orders.view_adminalertevent",
+                "orders.view_loyaltyrewardsettings",
+                "orders.add_loyaltyrewardsettings",
+                "orders.change_loyaltyrewardsettings",
+                "orders.view_customernotification",
+                "orders.view_broadcastcampaign",
+                "orders.add_broadcastcampaign",
+                "orders.change_broadcastcampaign",
+                "orders.view_broadcastrecipient",
                 "orders.retry_deliveryjob", "orders.view_ordersettlement", "orders.view_paymentreceipt",
                 "orders.view_paymentattempt", "orders.view_wallettopup", "orders.view_customer",
                 "orders.view_creditentry", "orders.add_creditentry", "orders.view_paymentgatewaysettings",

@@ -13,11 +13,12 @@ from orders.gateways import (
     toman_routing_status_label,
 )
 from orders.alerts import get_alert_runtime_config
-from orders.models import Customer, PaymentGatewaySettings, SupportTicket
+from orders.loyalty import get_loyalty_runtime_config
+from orders.models import BroadcastCampaign, Customer, PaymentGatewaySettings, SupportTicket
 from orders.reporting import build_financial_dashboard_report, resolve_report_window
 from orders.support import toggle_support_tickets_flag
 from orders.wallet_topups import toggle_store_credit_flag
-from . import admin_alerts, admin_joins, support_tickets
+from . import admin_alerts, admin_broadcast, admin_joins, loyalty_bot, support_tickets
 from .catalog import CatalogMenu, HOME, HOME_LABEL, _button, _message, _number, _shorten, _text_length
 
 
@@ -87,6 +88,14 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
         if storefront_cfg.forced_join_enabled and active_joins_cnt > 0
         else ("⚪ آماده (بدون کانال/گروه فعال)" if storefront_cfg.forced_join_enabled else "🔴 غیرفعال")
     )
+    loyalty_cfg = get_loyalty_runtime_config()
+    loyalty_parts = []
+    if loyalty_cfg.referral_enabled:
+        loyalty_parts.append("دعوت فعال")
+    if loyalty_cfg.cashback_enabled:
+        loyalty_parts.append(f"کش‌بک {_number(loyalty_cfg.cashback_percent)}٪")
+    loyalty_state = f"🟢 ({' · '.join(loyalty_parts)})" if loyalty_parts else "🔴 غیرفعال"
+    running_bc_cnt = BroadcastCampaign.objects.filter(status=BroadcastCampaign.Status.RUNNING).count()
 
     summary = (
         f"وضعیت درگاه تومانی · {toman_routing_status_label(cfg)}\n\n"
@@ -96,7 +105,8 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
         f"• کیف‌پول فروشگاه · {wallet_state}\n"
         f"• تیکت پشتیبانی دوطرفه · {tickets_state}\n"
         f"• اعلان خودکار گروه · {alert_state}\n"
-        f"• عضویت اجباری کانال و گروه · {join_state}"
+        f"• عضویت اجباری کانال و گروه · {join_state}\n"
+        f"• دعوت از دوستان و کش‌بک · {loyalty_state}"
     )
     hint = "با لمس هر دکمه، وضعیت فعال یا غیرفعال بودن آن گزینه بلافاصله در دیتابیس تغییر می‌کند."
     text = _message(title, notice, summary, hint)
@@ -125,6 +135,20 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
                 text=f"🔒 عضویت اجباری کانال و گروه ({_number(active_joins_cnt)} فعال)",
                 callback_data=admin_joins.OPEN_JOINS,
             )
+        ],
+        [
+            InlineKeyboardButton(
+                text="🎁 دعوت از دوستان و کش‌بک",
+                callback_data=loyalty_bot.OPEN_LOYALTY_ADMIN,
+            ),
+            InlineKeyboardButton(
+                text=(
+                    f"📣 پیام همگانی ({_number(running_bc_cnt)} در حال ارسال)"
+                    if running_bc_cnt
+                    else "📣 ارسال پیام همگانی"
+                ),
+                callback_data=admin_broadcast.OPEN_BROADCAST,
+            ),
         ],
         [
             InlineKeyboardButton(
@@ -239,6 +263,19 @@ def render_bot_financial_report(period_key: str = "30d") -> CatalogMenu:
     return CatalogMenu(_message(title, *sections), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
 
 
+def _clear_admin_subpanel_inputs(bot_id: int, chat_id: int, *, keep: str = "") -> None:
+    if keep != "tickets":
+        support_tickets.clear_pending_input(bot_id, chat_id)
+    if keep != "alerts":
+        admin_alerts.clear_pending_input(bot_id, chat_id)
+    if keep != "joins":
+        admin_joins.clear_pending_input(bot_id, chat_id)
+    if keep != "loyalty":
+        loyalty_bot.clear_pending_input(bot_id, chat_id)
+    if keep != "broadcast":
+        admin_broadcast.clear_pending_input(bot_id, chat_id)
+
+
 def handle_bot_admin_callback(
     data: str,
     *,
@@ -250,27 +287,36 @@ def handle_bot_admin_callback(
     if not is_authorized_bot_admin(telegram_id):
         return None
     if data == OPEN_PANEL:
-        support_tickets.clear_pending_input(bot_id, chat_id)
-        admin_alerts.clear_pending_input(bot_id, chat_id)
-        admin_joins.clear_pending_input(bot_id, chat_id)
+        _clear_admin_subpanel_inputs(bot_id, chat_id)
         return render_bot_admin_panel()
     if data.startswith(REPORT_PREFIX):
-        support_tickets.clear_pending_input(bot_id, chat_id)
-        admin_alerts.clear_pending_input(bot_id, chat_id)
-        admin_joins.clear_pending_input(bot_id, chat_id)
+        _clear_admin_subpanel_inputs(bot_id, chat_id)
         return render_bot_financial_report(data[len(REPORT_PREFIX):])
     if data.startswith(admin_alerts.ALERTS_PREFIX):
-        support_tickets.clear_pending_input(bot_id, chat_id)
-        admin_joins.clear_pending_input(bot_id, chat_id)
+        _clear_admin_subpanel_inputs(bot_id, chat_id, keep="alerts")
         return admin_alerts.handle_admin_alerts_callback(
             data, bot_id=bot_id, chat_id=chat_id, message_id=message_id,
         )
     if data.startswith(admin_joins.JOINS_PREFIX):
-        support_tickets.clear_pending_input(bot_id, chat_id)
-        admin_alerts.clear_pending_input(bot_id, chat_id)
+        _clear_admin_subpanel_inputs(bot_id, chat_id, keep="joins")
         return admin_joins.handle_admin_joins_callback(
             data, bot_id=bot_id, chat_id=chat_id, message_id=message_id,
         )
+    if data.startswith(loyalty_bot.LOYALTY_ADMIN_PREFIX):
+        _clear_admin_subpanel_inputs(bot_id, chat_id, keep="loyalty")
+        return loyalty_bot.handle_admin_loyalty_callback(
+            data, bot_id=bot_id, chat_id=chat_id, message_id=message_id,
+        )
+    if data.startswith(admin_broadcast.BROADCAST_PREFIX):
+        _clear_admin_subpanel_inputs(bot_id, chat_id, keep="broadcast")
+        menu, _started = admin_broadcast.handle_admin_broadcast_callback(
+            data,
+            telegram_id=telegram_id,
+            bot_id=bot_id,
+            chat_id=chat_id,
+            message_id=message_id,
+        )
+        return menu
     if data.startswith((
         support_tickets.ADMIN_LIST_PREFIX,
         support_tickets.ADMIN_VIEW_PREFIX,
@@ -278,15 +324,12 @@ def handle_bot_admin_callback(
         support_tickets.ADMIN_CLOSE_PREFIX,
         support_tickets.ADMIN_REOPEN_PREFIX,
     )):
-        admin_alerts.clear_pending_input(bot_id, chat_id)
-        admin_joins.clear_pending_input(bot_id, chat_id)
+        _clear_admin_subpanel_inputs(bot_id, chat_id, keep="tickets")
         return support_tickets.handle_admin_ticket_callback(
             data, bot_id=bot_id, chat_id=chat_id, message_id=message_id,
         )
     if data.startswith(TOGGLE_PREFIX):
-        support_tickets.clear_pending_input(bot_id, chat_id)
-        admin_alerts.clear_pending_input(bot_id, chat_id)
-        admin_joins.clear_pending_input(bot_id, chat_id)
+        _clear_admin_subpanel_inputs(bot_id, chat_id)
         key = data[len(TOGGLE_PREFIX):]
         if key == "wallet":
             updated_storefront = toggle_store_credit_flag()

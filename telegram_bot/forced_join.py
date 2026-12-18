@@ -21,7 +21,7 @@ STILL_NOT_JOINED_ALERT = "⚠️ هنوز در همهٔ کانال‌ها و گ�
 JOIN_CONFIRMED_TOAST = "✅ عضویت شما تأیید شد. خوش آمدید!"
 REJOIN_REQUIRED_ALERT = "⚠️ برای ادامهٔ استفاده از ربات، ابتدا در کانال‌ها و گروه‌های الزامی عضو شوید."
 
-_RESUME_KEYS = frozenset({"home", "wallet", "support"})
+_RESUME_KEYS = frozenset({"home", "wallet", "support", "invite"})
 
 
 @dataclass(frozen=True, slots=True)

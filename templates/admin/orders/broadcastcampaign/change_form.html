@@ -1,0 +1,54 @@
+{% extends "admin/change_form.html" %}
+
+{% block after_field_sets %}
+  {{ block.super }}
+  {% if broadcast_obj %}
+    <section class="ticket-thread-panel" aria-labelledby="broadcast-ctrl-heading">
+      <h2 id="broadcast-ctrl-heading">📣 وضعیت ارسال و کنترل کمپین همگانی</h2>
+      <p class="fin-panel__hint">
+        وضعیت فعلی: <strong>{{ broadcast_obj.get_status_display }}</strong>
+        {% if broadcast_obj.status == "draft" %}
+          · تعداد کاربران منطبق با جامعهٔ هدف در این لحظه: <strong>{{ live_audience_count }} نفر</strong>
+        {% else %}
+          · کل گیرندگان: <strong>{{ total_recipients_fmt }}</strong>
+          · تحویل موفق: <strong>{{ sent_count_fmt }}</strong>
+          · ناموفق / بلاک‌شده: <strong>{{ failed_count_fmt }}</strong>
+          · باقی‌مانده در صف: <strong>{{ remaining_count_fmt }}</strong>
+        {% endif %}
+      </p>
+
+      {% if can_control_broadcast %}
+        <div style="margin-top: 14px; display: flex; gap: 10px; flex-wrap: wrap;">
+          {% if broadcast_obj.status == "draft" %}
+            <button type="submit" form="broadcast-start-form" class="fin-btn fin-btn--primary">🚀 تأیید و شروع ارسال همگانی ({{ live_audience_count }} نفر)</button>
+            <button type="submit" form="broadcast-cancel-form" class="fin-btn">✖️ لغو کمپین</button>
+          {% elif broadcast_obj.status == "running" %}
+            <button type="submit" form="broadcast-pause-form" class="fin-btn">⏸️ توقف موقت ارسال</button>
+            <button type="submit" form="broadcast-cancel-form" class="fin-btn">✖️ لغو ادامهٔ کمپین</button>
+          {% elif broadcast_obj.status == "paused" %}
+            <button type="submit" form="broadcast-start-form" class="fin-btn fin-btn--primary">▶️ ادامهٔ ارسال پیام‌های باقی‌مانده</button>
+            <button type="submit" form="broadcast-cancel-form" class="fin-btn">✖️ لغو کمپین</button>
+          {% endif %}
+        </div>
+      {% endif %}
+    </section>
+  {% endif %}
+{% endblock %}
+
+{% block content %}
+  {{ block.super }}
+  {% if broadcast_obj and can_control_broadcast %}
+    <form id="broadcast-start-form" method="post" action="{{ broadcast_action_url }}" style="display:none;">
+      {% csrf_token %}
+      <input type="hidden" name="action" value="start">
+    </form>
+    <form id="broadcast-pause-form" method="post" action="{{ broadcast_action_url }}" style="display:none;">
+      {% csrf_token %}
+      <input type="hidden" name="action" value="pause">
+    </form>
+    <form id="broadcast-cancel-form" method="post" action="{{ broadcast_action_url }}" style="display:none;">
+      {% csrf_token %}
+      <input type="hidden" name="action" value="cancel">
+    </form>
+  {% endif %}
+{% endblock %}
