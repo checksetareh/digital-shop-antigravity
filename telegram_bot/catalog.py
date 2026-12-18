@@ -18,6 +18,7 @@ from catalog.models import StockUnit, StorefrontButton
 from catalog.validators import is_valid_https_url, is_valid_telegram_support_url
 from orders.models import CreditEntry, Customer, DeliveryJob
 from orders.selectors import confirmed_purchases
+from orders.wallet_topups import can_topup_wallet
 
 
 PAGE_SIZE = 8
@@ -194,7 +195,10 @@ def render_account(customer: Customer, balance: Decimal | None) -> CatalogMenu:
         else f"اعتبار فروشگاه · {_number(balance)} {CreditEntry.TOMAN}"
     )
     text = f"{ACCOUNT_LABEL}\n\nنام · {name}\nعضو از · {joined}\n{credit}"
-    rows = [[_button(PURCHASES_LABEL, PURCHASES)], [_button(HOME_LABEL, HOME)]]
+    rows: list[list[InlineKeyboardButton]] = []
+    if balance is not None and can_topup_wallet():
+        rows.append([InlineKeyboardButton(text="➕ شارژ کیف‌پول", callback_data="catalog:wt:open")])
+    rows.extend([[_button(PURCHASES_LABEL, PURCHASES)], [_button(HOME_LABEL, HOME)]])
     return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=rows))
 
 

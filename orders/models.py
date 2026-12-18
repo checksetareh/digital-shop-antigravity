@@ -74,6 +74,14 @@ class CreditEntry(models.Model):
         null=True,
         blank=True,
     )
+    wallet_topup = models.OneToOneField(
+        "orders.WalletTopUp",
+        verbose_name="شارژ درگاهی مرتبط",
+        on_delete=models.PROTECT,
+        related_name="credit_entry",
+        null=True,
+        blank=True,
+    )
     actor = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         verbose_name="ثبت‌کننده",
@@ -461,3 +469,76 @@ class PaymentGatewaySettings(models.Model):
 
     def __str__(self):
         return "تنظیمات درگاه‌های پرداخت"
+
+
+class WalletTopUp(models.Model):
+    """Customer wallet top-up paid via the unified Toman router (Zibal/Zarinpal) or Telegram Stars."""
+
+    class Status(models.TextChoices):
+        CREATED = "created", "ایجادشده"
+        PENDING = "pending", "در انتظار پرداخت"
+        CONFIRMED = "confirmed", "شارژشده"
+        FAILED = "failed", "ناموفق"
+        REVIEW = "review", "نیازمند بررسی مالی"
+
+    customer = models.ForeignKey(
+        Customer, on_delete=models.PROTECT, related_name="wallet_topups", verbose_name="مشتری",
+    )
+    number = models.CharField("شمارهٔ تراکنش شارژ", max_length=80, unique=True)
+    credit_amount = WholeAmountField("مبلغ شارژ کیف‌پول", max_digits=18, decimal_places=0)
+    credit_unit = models.CharField("واحد اعتبار", max_length=32, default=TOMAN_UNIT)
+    channel = models.CharField("کانال", max_length=16, choices=PaymentAttempt.Channel)
+    provider = models.CharField("ارائه‌دهنده", max_length=32)
+    environment = models.CharField("محیط", max_length=32)
+    merchant_account = models.CharField("حساب پذیرنده", max_length=128)
+    expected_amount = WholeAmountField("مبلغ مورد انتظار درگاه", max_digits=24, decimal_places=0)
+    expected_unit = models.CharField("واحد مورد انتظار درگاه", max_length=32)
+    provider_reference = models.CharField("شناسهٔ درخواست درگاه", max_length=160, null=True, blank=True)
+    transaction_reference = models.CharField("مرجع تراکنش تأییدشده", max_length=160, null=True, blank=True)
+    bank_reference = models.CharField("مرجع بانکی", max_length=160, blank=True, default="", db_default="")
+    status = models.CharField("وضعیت شارژ", max_length=16, choices=Status, default=Status.CREATED)
+    reason = models.CharField("علت وضعیت", max_length=64, blank=True, default="", db_default="")
+    settled_at = models.DateTimeField("زمان تسویه", null=True, blank=True)
+    created_at = models.DateTimeField("زمان ایجاد", auto_now_add=True)
+    updated_at = models.DateTimeField("آخرین تغییر", auto_now=True)
+
+    class Meta:
+        verbose_name = "شارژ درگاهی کیف‌پول"
+        verbose_name_plural = "شارژهای درگاهی کیف‌پول"
+        indexes = [
+            models.Index(fields=["customer", "-created_at", "-id"], name="orders_topup_customer_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["provider", "environment", "merchant_account", "provider_reference"],
+                condition=models.Q(provider_reference__isnull=False),
+                name="orders_topup_scoped_authority",
+            ),
+            models.UniqueConstraint(
+                fields=["provider", "environment", "merchant_account", "transaction_reference"],
+                condition=models.Q(transaction_reference__isnull=False),
+                name="orders_topup_scoped_charge",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        number__regex=r"\S",
+                        credit_unit__regex=r"\S",
+                        provider__regex=r"\S",
+                        environment__regex=r"\S",
+                        merchant_account__regex=r"\S",
+                        expected_unit__regex=r"\S",
+                        credit_amount__gt=0,
+                        expected_amount__gt=0,
+                        channel__in=["web", "telegram"],
+                        status__in=["created", "pending", "confirmed", "failed", "review"],
+                    )
+                    & (models.Q(provider_reference__isnull=True) | models.Q(provider_reference__regex=r"\S"))
+                    & (models.Q(transaction_reference__isnull=True) | models.Q(transaction_reference__regex=r"\S"))
+                ),
+                name="orders_topup_valid_fields",
+            ),
+        ]
+
+    def __str__(self):
+        return f"شارژ {self.number} · {self.credit_amount} {self.credit_unit}"

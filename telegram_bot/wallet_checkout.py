@@ -15,7 +15,8 @@ from catalog.models import TOMAN_UNIT
 from orders.discounts import DiscountQuote
 from orders.services import get_or_update_customer
 from orders.wallet import InsufficientCredit, confirmed_toman_balance, purchase_with_wallet
-from . import discount_checkout
+from orders.wallet_topups import can_topup_wallet
+from . import discount_checkout, wallet_topup
 from .catalog import (
     CatalogMenu,
     HOME,
@@ -137,6 +138,18 @@ def attach_wallet_option(
         f"👛 اعتبار کیف‌پول شما · {_number(balance)} {TOMAN_UNIT} "
         f"(کمبود اعتبار: {_number(shortage)} {TOMAN_UNIT})"
     )
+    if can_topup_wallet():
+        wallet_topup.set_return_target(bot_id, user.id, message_id, summary_callback)
+        topup_btn = InlineKeyboardButton(
+            text=f"➕ شارژ کیف‌پول (تکمیل کسری {_number(shortage)} {TOMAN_UNIT})",
+            callback_data=f"{wallet_topup.FROM_SUMMARY_PREFIX}{b62_encode(int(shortage))}",
+        )
+        rows = [[topup_btn], *menu.markup.inline_keyboard]
+        return replace(
+            menu,
+            text=_message(menu.text, wallet_line),
+            markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
     return replace(menu, text=_message(menu.text, wallet_line))
 
 

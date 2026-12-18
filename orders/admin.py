@@ -18,7 +18,9 @@ from catalog.models import TOMAN_UNIT
 from .admin_filters import DueReservationFilter, OrderPeriodProductFilter
 from .delivery import delayed_deliveries, request_redelivery
 from .gateways import get_gateway_runtime_config, toman_routing_status_label
-from .models import CreditEntry, Customer, DeliveryJob, Order, PaymentAttempt, PaymentGatewaySettings, PaymentReceipt
+from .models import (
+    CreditEntry, Customer, DeliveryJob, Order, PaymentAttempt, PaymentGatewaySettings, PaymentReceipt, WalletTopUp,
+)
 from .selectors import (
     customers_with_wallet_summary,
     financial_review_order_ids,
@@ -508,7 +510,7 @@ class CustomerAdmin(SalesReadOnlyAdmin):
 class CreditEntryAdmin(SalesReadOnlyAdmin):
     list_display = (
         "id", "customer_link", "kind", "formatted_amount", "confirmed",
-        "order_link", "note", "actor_display", "created_at",
+        "order_link", "topup_link", "note", "actor_display", "created_at",
     )
     list_filter = ("kind", "confirmed")
     search_fields = (
@@ -517,15 +519,16 @@ class CreditEntryAdmin(SalesReadOnlyAdmin):
         "customer__username",
         "customer__telegram_id__exact",
         "order__number__exact",
+        "wallet_topup__number__exact",
         "note",
     )
-    list_select_related = ("customer", "order", "actor")
+    list_select_related = ("customer", "order", "wallet_topup", "actor")
     ordering = ("-created_at", "-pk")
     list_per_page = 50
     show_full_result_count = False
     fields = readonly_fields = (
         "id", "customer_link", "kind", "formatted_amount", "confirmed",
-        "order_link", "note", "actor_display", "reference", "created_at",
+        "order_link", "topup_link", "note", "actor_display", "reference", "created_at",
     )
 
     def lookup_allowed(self, lookup, value, request=None):
@@ -551,9 +554,64 @@ class CreditEntryAdmin(SalesReadOnlyAdmin):
         url = reverse("admin:orders_order_change", args=[obj.order_id])
         return format_html('<a href="{}">{}</a>', url, obj.order.number)
 
+    @admin.display(description="شارژ درگاهی")
+    def topup_link(self, obj):
+        if obj.wallet_topup_id is None:
+            return "—"
+        url = reverse("admin:orders_wallettopup_change", args=[obj.wallet_topup_id])
+        return format_html('<a href="{}">{}</a>', url, obj.wallet_topup.number)
+
     @admin.display(description="ثبت‌کننده")
     def actor_display(self, obj):
         return obj.actor.get_username() if obj.actor_id else "سیستم"
+
+
+@admin.register(WalletTopUp)
+class WalletTopUpAdmin(SalesReadOnlyAdmin):
+    list_display = (
+        "number", "customer_link", "formatted_credit_amount", "channel",
+        "provider", "environment", "formatted_gateway_amount", "status", "created_at",
+    )
+    list_filter = ("status", "channel", "provider")
+    list_select_related = ("customer", "credit_entry")
+    ordering = ("-pk",)
+    search_fields = (
+        "number__exact",
+        "provider_reference__exact",
+        "transaction_reference__exact",
+        "bank_reference__exact",
+        "customer__telegram_id__exact",
+        "customer__display_name",
+    )
+    list_per_page = 50
+    show_full_result_count = False
+    fields = readonly_fields = (
+        "number", "customer_link", "status", "reason",
+        "formatted_credit_amount", "channel", "provider", "environment", "merchant_account",
+        "formatted_gateway_amount", "provider_reference", "transaction_reference", "bank_reference",
+        "credit_entry_link", "settled_at", "created_at", "updated_at",
+    )
+
+    @admin.display(description="مشتری")
+    def customer_link(self, obj):
+        url = reverse("admin:orders_customer_change", args=[obj.customer_id])
+        return format_html('<a href="{}">{}</a>', url, obj.customer.display_name)
+
+    @admin.display(description="مبلغ شارژ کیف‌پول", ordering="credit_amount")
+    def formatted_credit_amount(self, obj):
+        return f"{display_amount(obj.credit_amount)} {obj.credit_unit}"
+
+    @admin.display(description="مبلغ درگاه", ordering="expected_amount")
+    def formatted_gateway_amount(self, obj):
+        return f"{display_amount(obj.expected_amount)} {obj.expected_unit}"
+
+    @admin.display(description="سند گردش اعتبار")
+    def credit_entry_link(self, obj):
+        entry = getattr(obj, "credit_entry", None)
+        if entry is None:
+            return "—"
+        url = reverse("admin:orders_creditentry_change", args=[entry.pk])
+        return format_html('<a href="{}">گردش #{}</a>', url, entry.pk)
 
 
 @admin.register(PaymentGatewaySettings)

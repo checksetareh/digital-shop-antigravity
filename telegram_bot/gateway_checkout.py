@@ -22,10 +22,16 @@ from orders.gateways import (
     start_toman_gateway_checkout,
     validate_stars_pre_checkout,
 )
-from orders.models import Order, PaymentAttempt
+from orders.models import Order, PaymentAttempt, WalletTopUp
 from orders.services import get_or_update_customer
+from orders.wallet_topups import (
+    confirm_stars_wallet_topup,
+    has_applied_topup_credit,
+    validate_stars_topup_pre_checkout,
+)
 from . import discount_checkout
 from .catalog import (
+    ACCOUNT,
     CatalogMenu,
     HOME,
     HOME_LABEL,
@@ -340,6 +346,12 @@ def check_gateway_order_status_sync(data: str, *, user: User, bot_id: int, messa
         connections.close_all()
 
 
+@dataclass(frozen=True, slots=True)
+class StarsPaymentNotification:
+    text: str
+    markup: InlineKeyboardMarkup | None = None
+
+
 def run_stars_pre_checkout_sync(
     *,
     bot_id: int,
@@ -349,6 +361,14 @@ def run_stars_pre_checkout_sync(
     total_amount: int,
 ) -> tuple[bool, str]:
     try:
+        if invoice_payload.startswith("w."):
+            return validate_stars_topup_pre_checkout(
+                bot_id=bot_id,
+                telegram_user_id=telegram_user_id,
+                invoice_payload=invoice_payload,
+                currency=currency,
+                total_amount=total_amount,
+            )
         return validate_stars_pre_checkout(
             bot_id=bot_id,
             telegram_user_id=telegram_user_id,
@@ -369,9 +389,32 @@ def run_stars_successful_payment_sync(
     total_amount: int,
     telegram_payment_charge_id: str,
     provider_payment_charge_id: str,
-) -> tuple[str, bool]:
-    """Return (order_number, is_confirmed)."""
+) -> StarsPaymentNotification:
+    """Settle either a product order Stars invoice or a wallet top-up Stars invoice."""
     try:
+        if invoice_payload.startswith("w."):
+            topup, new_balance = confirm_stars_wallet_topup(
+                bot_id=bot_id,
+                telegram_user_id=telegram_user_id,
+                invoice_payload=invoice_payload,
+                currency=currency,
+                total_amount=total_amount,
+                telegram_payment_charge_id=telegram_payment_charge_id,
+                provider_payment_charge_id=provider_payment_charge_id,
+            )
+            if topup is not None and has_applied_topup_credit(topup) and new_balance is not None:
+                text = (
+                    f"✅ کیف‌پول شما با موفقیت شارژ شد!\n"
+                    f"شمارهٔ تراکنش · {topup.number}\n"
+                    f"مبلغ افزوده‌شده · {_number(topup.credit_amount)} {topup.credit_unit}\n"
+                    f"👛 اعتبار فعلی کیف‌پول · {_number(new_balance)} {TOMAN_UNIT}"
+                )
+                markup = InlineKeyboardMarkup(
+                    inline_keyboard=[[_button("👤 حساب من", ACCOUNT), _button(HOME_LABEL, HOME)]]
+                )
+                return StarsPaymentNotification(text=text, markup=markup)
+            return StarsPaymentNotification(text="پرداخت شارژ کیف‌پول دریافت شد و در حال بررسی است.")
+
         attempt = confirm_stars_successful_payment(
             bot_id=bot_id,
             telegram_user_id=telegram_user_id,
@@ -381,10 +424,16 @@ def run_stars_successful_payment_sync(
             telegram_payment_charge_id=telegram_payment_charge_id,
             provider_payment_charge_id=provider_payment_charge_id,
         )
-        if attempt is None:
-            return "", False
-        attempt.order.refresh_from_db()
-        return attempt.order.number, attempt.order.status == Order.Status.CONFIRMED
+        if attempt is not None:
+            attempt.order.refresh_from_db()
+            if attempt.order.status == Order.Status.CONFIRMED:
+                text = (
+                    f"✅ پرداخت استارز با موفقیت تأیید شد!\n"
+                    f"شمارهٔ سفارش · {attempt.order.number}\n\n"
+                    f"📦 سفارش شما در صف تحویل ثبت شد و محتوای آن در همین گفت‌وگو ارسال می‌شود."
+                )
+                return StarsPaymentNotification(text=text)
+        return StarsPaymentNotification(text="پرداخت شما دریافت شد و در حال بررسی است.")
     finally:
         connections.close_all()
 

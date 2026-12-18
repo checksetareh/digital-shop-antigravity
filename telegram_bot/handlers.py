@@ -28,7 +28,7 @@ from .catalog import (
     render_account, render_menu, render_purchases, search_back, search_prompt, search_results,
 )
 from .menu_threads import MenuThreads
-from . import admin_panel, discount_checkout, gateway_checkout, wallet_checkout, zibal_checkout
+from . import admin_panel, discount_checkout, gateway_checkout, wallet_checkout, wallet_topup, zibal_checkout
 
 
 UNAVAILABLE_MESSAGE = "این پیام در دسترس نیست. برای باز کردن ویترین /start را بفرستید."
@@ -42,7 +42,17 @@ def _purchase_callback(data: str) -> bool:
     return data == PURCHASES or data.startswith(PURCHASES + ":")
 
 
-async def read_menu(data, *, threads, chat_id, owner=None, search=None, wallet_context=None, coupon_input_args=None):
+async def read_menu(
+    data,
+    *,
+    threads,
+    chat_id,
+    owner=None,
+    search=None,
+    wallet_context=None,
+    coupon_input_args=None,
+    topup_input_args=None,
+):
     return await threads.run(
         chat_id,
         _read_menu,
@@ -51,6 +61,7 @@ async def read_menu(data, *, threads, chat_id, owner=None, search=None, wallet_c
         search=search,
         wallet_context=wallet_context,
         coupon_input_args=coupon_input_args,
+        topup_input_args=topup_input_args,
     )
 
 
@@ -81,7 +92,15 @@ def _decorate_private_summary(menu, *, user, bot_id, message_id, summary_callbac
     )
 
 
-def _read_menu(data: str, *, owner: User | None = None, search=None, wallet_context=None, coupon_input_args=None):
+def _read_menu(
+    data: str,
+    *,
+    owner: User | None = None,
+    search=None,
+    wallet_context=None,
+    coupon_input_args=None,
+    topup_input_args=None,
+):
     # The polling worker doesn't pass through Django's HTTP connection lifecycle.
     close_old_connections()
     try:
@@ -91,9 +110,33 @@ def _read_menu(data: str, *, owner: User | None = None, search=None, wallet_cont
             if not admin_panel.is_authorized_bot_admin(owner.id):
                 return None
             return admin_panel.render_bot_admin_panel()
+        if data == "__wallet_command__" and owner is not None:
+            customer = get_or_update_customer(
+                telegram_id=owner.id, display_name=owner.full_name, username=owner.username,
+            )
+            return render_account(customer, get_credit_balance(customer))
         if data.startswith(admin_panel.PREFIX) and wallet_context is not None:
             user, _, _, _ = wallet_context
             return admin_panel.handle_bot_admin_callback(data, telegram_id=user.id)
+        if topup_input_args is not None:
+            raw_text, user, bot_id, chat_id, target_msg_id, back_cb = topup_input_args
+            return wallet_topup.apply_typed_topup_amount(
+                raw_text,
+                user=user,
+                bot_id=bot_id,
+                chat_id=chat_id,
+                target_message_id=target_msg_id,
+                back_callback=back_cb,
+            )
+        if data.startswith(wallet_topup.PREFIX) and wallet_context is not None:
+            user, bot_id, message_id, _ = wallet_context
+            return wallet_topup.handle_topup_menu_callback(
+                data,
+                user=user,
+                bot_id=bot_id,
+                chat_id=user.id,
+                message_id=message_id,
+            )
         if coupon_input_args is not None:
             raw_text, user, bot_id, chat_id, target_msg_id, plan_id, summary_cb = coupon_input_args
             menu, applied_cb, flash = discount_checkout.apply_typed_coupon(
@@ -195,6 +238,10 @@ async def _observe_handler(handler, event, data):
         operation = "bot.search"
     elif data["handler"].callback is coupon_input:
         operation = "bot.discount"
+    elif data["handler"].callback is topup_amount_input:
+        operation = "bot.wallet_topup"
+    elif data["handler"].callback is wallet_command:
+        operation = "bot.account"
     elif data["handler"].callback is admin_command:
         operation = "bot.admin"
     elif data["handler"].callback is handle_successful_payment:
@@ -213,6 +260,8 @@ async def _observe_handler(handler, event, data):
             operation = "bot.home"
         elif callback.startswith(admin_panel.PREFIX):
             operation = "bot.admin"
+        elif callback.startswith(wallet_topup.PREFIX):
+            operation = "bot.wallet_topup"
         elif callback.startswith(gateway_checkout.PREFIX):
             operation = "bot.gateway"
         elif callback.startswith(discount_checkout.PREFIX):
@@ -234,7 +283,19 @@ async def start(message: Message, menu_reader):
     if owner:
         cache.delete(_pending_key(message))
         discount_checkout.clear_pending_input(message.bot.id, message.chat.id)
+        wallet_topup.clear_pending_input(message.bot.id, message.chat.id)
     menu = await menu_reader(HOME, owner=owner)
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
+async def wallet_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        await message.answer(PRIVATE_ACCOUNT_NOTICE, parse_mode=None)
+        return
+    cache.delete(_pending_key(message))
+    discount_checkout.clear_pending_input(message.bot.id, message.chat.id)
+    wallet_topup.clear_pending_input(message.bot.id, message.chat.id)
+    menu = await menu_reader("__wallet_command__", owner=message.from_user)
     await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
 
 
@@ -243,6 +304,7 @@ async def admin_command(message: Message, menu_reader):
         return
     cache.delete(_pending_key(message))
     discount_checkout.clear_pending_input(message.bot.id, message.chat.id)
+    wallet_topup.clear_pending_input(message.bot.id, message.chat.id)
     menu = await menu_reader("__bot_admin_command__", owner=message.from_user)
     if menu is None:
         await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
@@ -271,7 +333,7 @@ async def handle_successful_payment(message: Message):
     if not _own_private_chat(message, message.from_user) or not message.successful_payment:
         return
     sp = message.successful_payment
-    order_number, is_confirmed = await asyncio.to_thread(
+    notification = await asyncio.to_thread(
         gateway_checkout.run_stars_successful_payment_sync,
         bot_id=message.bot.id,
         telegram_user_id=message.from_user.id,
@@ -281,15 +343,7 @@ async def handle_successful_payment(message: Message):
         telegram_payment_charge_id=sp.telegram_payment_charge_id,
         provider_payment_charge_id=sp.provider_payment_charge_id or "",
     )
-    if is_confirmed and order_number:
-        text = (
-            f"✅ پرداخت استارز با موفقیت تأیید شد!\n"
-            f"شمارهٔ سفارش · {order_number}\n\n"
-            f"📦 سفارش شما در صف تحویل ثبت شد و محتوای آن در همین گفت‌وگو ارسال می‌شود."
-        )
-    else:
-        text = "پرداخت شما دریافت شد و در حال بررسی است."
-    await message.answer(text, parse_mode=None)
+    await message.answer(notification.text, reply_markup=notification.markup, parse_mode=None)
 
 
 def _pending_key(message):
@@ -344,6 +398,29 @@ async def coupon_input(message: Message, coupon_target, menu_reader):
     await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
 
 
+async def pending_topup_amount(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    pending = cache.get(wallet_topup.pending_input_key(message.bot.id, message.chat.id))
+    return {"topup_target": pending} if pending else False
+
+
+async def topup_amount_input(message: Message, topup_target, menu_reader):
+    target_message_id, back_callback = topup_target
+    menu = await menu_reader(
+        wallet_topup.PREFIX,
+        topup_input_args=(
+            message.text,
+            message.from_user,
+            message.bot.id,
+            message.chat.id,
+            target_message_id,
+            back_callback,
+        ),
+    )
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+
+
 def _button_in_message(message, data):
     return bool(message.reply_markup and any(
         button.callback_data == data for row in message.reply_markup.inline_keyboard for button in row
@@ -358,12 +435,18 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
     wallet_page = data.startswith(wallet_checkout.PREFIX)
     discount_page = data.startswith(discount_checkout.PREFIX)
     gateway_page = data.startswith(gateway_checkout.PREFIX)
+    topup_page = data.startswith(wallet_topup.PREFIX)
+    topup_io_page = data.startswith((
+        wallet_topup.PAY_TOMAN_PREFIX, wallet_topup.PAY_STARS_PREFIX, wallet_topup.CHECK_PREFIX,
+    ))
     admin_page = data.startswith(admin_panel.PREFIX)
     notice = None
     if not isinstance(message, Message):
         notice = UNAVAILABLE_MESSAGE
     elif admin_page and not _own_private_chat(message, query.from_user):
         notice = admin_panel.DENIED_NOTICE
+    elif topup_page and not _own_private_chat(message, query.from_user):
+        notice = wallet_topup.PRIVATE_NOTICE
     elif gateway_page and not _own_private_chat(message, query.from_user):
         notice = gateway_checkout.PRIVATE_NOTICE
     elif discount_page and not _own_private_chat(message, query.from_user):
@@ -384,7 +467,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
             raise
         if data.startswith((
             zibal_checkout.PREFIX, wallet_checkout.PREFIX, discount_checkout.PREFIX,
-            gateway_checkout.PREFIX, admin_panel.PREFIX,
+            gateway_checkout.PREFIX, wallet_topup.PREFIX, admin_panel.PREFIX,
         )):
             return
         acknowledged = False
@@ -405,7 +488,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
     ):
         sandbox = zibal_checkout.SandboxMenu(query.bot.id, query.from_user.id, message.message_id, message.date)
         lock = sandbox_locks.setdefault(query.from_user.id, asyncio.Lock())
-    if (wallet_page or gateway_page) and acknowledged and _own_private_chat(message, query.from_user) and not query.from_user.is_bot:
+    if (wallet_page or gateway_page or topup_page) and acknowledged and _own_private_chat(message, query.from_user) and not query.from_user.is_bot:
         lock = wallet_locks.setdefault(query.from_user.id, asyncio.Lock())
     # Keep Back/Home behind an in-flight checkout edit for this tester.
     async with lock if lock is not None else nullcontext():
@@ -417,11 +500,15 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         if gateway_page:
             await _handle_gateway_navigation(query, message, data)
             return
+        if topup_io_page:
+            await _handle_topup_payment_navigation(query, message, data)
+            return
         await _navigate_menu(query, menu_reader, sandbox=sandbox)
 
 
 async def _handle_gateway_navigation(query: CallbackQuery, message: Message, data: str):
     discount_checkout.clear_pending_input(query.bot.id, message.chat.id)
+    wallet_topup.clear_pending_input(query.bot.id, message.chat.id)
     cache.delete(_pending_key(message))
     if data.startswith(gateway_checkout.TOMAN_PREFIX):
         task = asyncio.create_task(
@@ -476,18 +563,84 @@ async def _handle_gateway_navigation(query: CallbackQuery, message: Message, dat
         return
 
 
+async def _handle_topup_payment_navigation(query: CallbackQuery, message: Message, data: str):
+    discount_checkout.clear_pending_input(query.bot.id, message.chat.id)
+    wallet_topup.clear_pending_input(query.bot.id, message.chat.id)
+    cache.delete(_pending_key(message))
+
+    if data.startswith(wallet_topup.PAY_TOMAN_PREFIX):
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                wallet_topup.prepare_toman_topup_sync,
+                data,
+                user=query.from_user,
+                bot_id=query.bot.id,
+                message_id=message.message_id,
+            )
+        )
+        done, _ = await asyncio.wait((task,), timeout=CHECKOUT_PROGRESS_DELAY)
+        if not done:
+            progress = zibal_checkout.render_zibal_notice("در حال اتصال به درگاه پرداخت…")
+            await _edit_menu(query.bot, message.chat.id, message.message_id, progress)
+        menu = await task
+        await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+        return
+
+    if data.startswith(wallet_topup.PAY_STARS_PREFIX):
+        outcome = await asyncio.to_thread(
+            wallet_topup.prepare_stars_topup_sync,
+            data,
+            user=query.from_user,
+            bot_id=query.bot.id,
+            message_id=message.message_id,
+        )
+        if isinstance(outcome, gateway_checkout.StarsInvoiceEnvelope):
+            await _edit_menu(query.bot, message.chat.id, message.message_id, outcome.menu)
+            await query.bot.send_invoice(
+                chat_id=query.from_user.id,
+                title=outcome.title,
+                description=outcome.description,
+                payload=outcome.payload,
+                provider_token="",
+                currency="XTR",
+                prices=gateway_checkout.stars_labeled_prices(outcome),
+            )
+        else:
+            await _edit_menu(query.bot, message.chat.id, message.message_id, outcome)
+        return
+
+    if data.startswith(wallet_topup.CHECK_PREFIX):
+        menu = await asyncio.to_thread(
+            wallet_topup.check_topup_status_sync,
+            data,
+            user=query.from_user,
+            bot_id=query.bot.id,
+            message_id=message.message_id,
+        )
+        await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+        return
+
+
 async def _navigate_menu(query, menu_reader, *, sandbox=None):
     message = query.message
     data = query.data or ""
     if _own_private_chat(message, query.from_user):
         pending = cache.get(_pending_key(message))
-        if (pending and pending[0] == message.message_id) or data.startswith(discount_checkout.ASK_PREFIX):
+        if (pending and pending[0] == message.message_id) or data.startswith(
+            (discount_checkout.ASK_PREFIX, wallet_topup.CUSTOM_CALLBACK)
+        ):
             cache.delete(_pending_key(message))
         pending_disc = cache.get(discount_checkout.pending_input_key(query.bot.id, message.chat.id))
-        if pending_disc and pending_disc[0] == message.message_id and not data.startswith(discount_checkout.ASK_PREFIX):
+        if (pending_disc and pending_disc[0] == message.message_id and not data.startswith(discount_checkout.ASK_PREFIX)) or (
+            data == wallet_topup.CUSTOM_CALLBACK
+        ):
             discount_checkout.clear_pending_input(query.bot.id, message.chat.id)
+        pending_topup = cache.get(wallet_topup.pending_input_key(query.bot.id, message.chat.id))
+        if pending_topup and pending_topup[0] == message.message_id and data != wallet_topup.CUSTOM_CALLBACK:
+            wallet_topup.clear_pending_input(query.bot.id, message.chat.id)
     if data == SEARCH or data.startswith(SEARCH_FROM):
         discount_checkout.clear_pending_input(query.bot.id, message.chat.id)
+        wallet_topup.clear_pending_input(query.bot.id, message.chat.id)
         back = search_back(data)
         cache.set(_pending_key(message), (message.message_id, back), SEARCH_TTL)
         menu = search_prompt(back)
@@ -583,8 +736,10 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.pre_checkout_query.register(handle_pre_checkout)
     dispatcher.message.register(handle_successful_payment, F.successful_payment)
     dispatcher.message.register(start, CommandStart())
+    dispatcher.message.register(wallet_command, Command("wallet"))
     dispatcher.message.register(admin_command, Command("admin", "panel"))
     dispatcher.message.register(search_input, F.text, pending_search)
     dispatcher.message.register(coupon_input, F.text, pending_coupon)
+    dispatcher.message.register(topup_amount_input, F.text, pending_topup_amount)
     dispatcher.callback_query.register(navigate, F.data.startswith(("catalog:", CATEGORY_SELECTION_PREFIX, SEARCH_SELECTION_PREFIX)))
     return dispatcher

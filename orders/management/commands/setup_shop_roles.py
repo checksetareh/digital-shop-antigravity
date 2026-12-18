@@ -28,8 +28,8 @@ class Command(BaseCommand):
             CATALOG: catalog_read | catalog_write,
             OPERATIONS: sales_read | catalog_read | {
                 "orders.retry_deliveryjob", "orders.view_ordersettlement", "orders.view_paymentreceipt",
-                "orders.view_paymentattempt", "orders.view_customer", "orders.view_creditentry",
-                "orders.add_creditentry", "orders.view_paymentgatewaysettings",
+                "orders.view_paymentattempt", "orders.view_wallettopup", "orders.view_customer",
+                "orders.view_creditentry", "orders.add_creditentry", "orders.view_paymentgatewaysettings",
                 "orders.add_paymentgatewaysettings", "orders.change_paymentgatewaysettings",
             },
         }
