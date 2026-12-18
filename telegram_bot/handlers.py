@@ -15,7 +15,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from aiogram.types.update import UpdateTypeLookupError
 from django.conf import settings
 from django.core.cache import cache
-from django.db import close_old_connections
+from django.db import close_old_connections, connections
 
 from config.operations import logger, observe
 from catalog.selectors import normalize_product_search
@@ -30,9 +30,11 @@ from .catalog import (
 from .menu_threads import MenuThreads
 from . import (
     admin_alerts,
+    admin_joins,
     admin_panel,
     alert_worker,
     discount_checkout,
+    forced_join,
     gateway_checkout,
     support_tickets,
     support_worker,
@@ -65,6 +67,7 @@ async def read_menu(
     topup_input_args=None,
     ticket_input_args=None,
     admin_alert_input_args=None,
+    admin_join_input_args=None,
 ):
     return await threads.run(
         chat_id,
@@ -77,6 +80,7 @@ async def read_menu(
         topup_input_args=topup_input_args,
         ticket_input_args=ticket_input_args,
         admin_alert_input_args=admin_alert_input_args,
+        admin_join_input_args=admin_join_input_args,
     )
 
 
@@ -117,6 +121,7 @@ def _read_menu(
     topup_input_args=None,
     ticket_input_args=None,
     admin_alert_input_args=None,
+    admin_join_input_args=None,
 ):
     # The polling worker doesn't pass through Django's HTTP connection lifecycle.
     close_old_connections()
@@ -131,6 +136,27 @@ def _read_menu(
             if not admin_panel.is_authorized_bot_admin(owner.id):
                 return None
             return admin_alerts.render_admin_alerts_panel()
+        if data == "__bot_joins_command__" and owner is not None:
+            if not admin_panel.is_authorized_bot_admin(owner.id):
+                return None
+            return admin_joins.render_admin_joins_panel()
+        if data == "__bot_joins_diag__" and wallet_context is not None:
+            user, bot_id, _msg_id, diag_notice = wallet_context
+            if not admin_panel.is_authorized_bot_admin(user.id):
+                return None
+            admin_joins.clear_pending_input(bot_id, user.id)
+            return admin_joins.render_admin_joins_panel(notice=diag_notice)
+        if admin_join_input_args is not None:
+            raw_text, pending_state, user, bot_id, chat_id = admin_join_input_args
+            if not admin_panel.is_authorized_bot_admin(user.id):
+                admin_joins.clear_pending_input(bot_id, chat_id)
+                return None
+            return admin_joins.apply_typed_admin_join_input(
+                raw_text,
+                pending_state=pending_state,
+                bot_id=bot_id,
+                chat_id=chat_id,
+            )
         if data == "__bind_group_alerts__" and wallet_context is not None:
             user, _, _, target_meta = wallet_context
             if not admin_panel.is_authorized_bot_admin(user.id):
@@ -327,8 +353,10 @@ async def _observe_handler(handler, event, data):
         report_command,
         admin_tickets_command,
         alerts_command,
+        joins_command,
         bind_alerts_command,
         admin_alert_text_input,
+        admin_join_text_input,
     ):
         operation = "bot.admin"
     elif data["handler"].callback is handle_successful_payment:
@@ -347,6 +375,8 @@ async def _observe_handler(handler, event, data):
             operation = "bot.home"
         elif callback.startswith(admin_panel.PREFIX):
             operation = "bot.admin"
+        elif callback.startswith(forced_join.JOIN_PREFIX):
+            operation = "bot.forced_join"
         elif callback.startswith(support_tickets.PREFIX):
             operation = "bot.support"
         elif callback.startswith(wallet_topup.PREFIX):
@@ -367,17 +397,54 @@ async def _observe_handler(handler, event, data):
         return await handler(event, data)
 
 
+def _clear_all_pending_inputs_for_chat(bot_id: int, chat_id: int) -> None:
+    cache.delete(f"store-search:{bot_id}:{chat_id}:input")
+    discount_checkout.clear_pending_input(bot_id, chat_id)
+    wallet_topup.clear_pending_input(bot_id, chat_id)
+    support_tickets.clear_pending_input(bot_id, chat_id)
+    admin_alerts.clear_pending_input(bot_id, chat_id)
+    admin_joins.clear_pending_input(bot_id, chat_id)
+
+
 def _clear_all_pending_inputs(message: Message) -> None:
-    cache.delete(_pending_key(message))
-    discount_checkout.clear_pending_input(message.bot.id, message.chat.id)
-    wallet_topup.clear_pending_input(message.bot.id, message.chat.id)
-    support_tickets.clear_pending_input(message.bot.id, message.chat.id)
-    admin_alerts.clear_pending_input(message.bot.id, message.chat.id)
+    _clear_all_pending_inputs_for_chat(message.bot.id, message.chat.id)
+
+
+def _check_is_bot_admin_sync(telegram_id: int) -> bool:
+    try:
+        return admin_panel.is_authorized_bot_admin(telegram_id)
+    finally:
+        connections.close_all()
+
+
+async def _is_bot_admin_async(telegram_id: int) -> bool:
+    if telegram_id in settings.BOT_ADMIN_IDS:
+        return True
+    return await asyncio.to_thread(_check_is_bot_admin_sync, telegram_id)
+
+
+async def _enforce_private_join_gate_for_message(message: Message, *, resume_key: str = "home") -> bool:
+    if not _own_private_chat(message, message.from_user):
+        return True
+    evaluation = await forced_join.evaluate_user_forced_join(message.bot, message.from_user.id)
+    if evaluation.passed:
+        return True
+    _clear_all_pending_inputs(message)
+    is_admin = await _is_bot_admin_async(message.from_user.id)
+    gate_menu = forced_join.render_forced_join_gate(
+        evaluation,
+        resume_key=resume_key,
+        is_admin=is_admin,
+    )
+    await message.answer(gate_menu.text, entities=gate_menu.entities, reply_markup=gate_menu.markup, parse_mode=None)
+    return False
 
 
 async def start(message: Message, menu_reader):
     owner = message.from_user if _own_private_chat(message, message.from_user) else None
     if owner:
+        if not await _enforce_private_join_gate_for_message(message, resume_key="home"):
+            return
         _clear_all_pending_inputs(message)
     menu = await menu_reader(HOME, owner=owner)
     await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
@@ -387,6 +454,8 @@ async def wallet_command(message: Message, menu_reader):
     if not _own_private_chat(message, message.from_user):
         await message.answer(PRIVATE_ACCOUNT_NOTICE, parse_mode=None)
         return
+    if not await _enforce_private_join_gate_for_message(message, resume_key="wallet"):
+        return
     _clear_all_pending_inputs(message)
     menu = await menu_reader("__wallet_command__", owner=message.from_user)
     await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
@@ -395,6 +464,8 @@ async def wallet_command(message: Message, menu_reader):
 async def support_command(message: Message, menu_reader):
     if not _own_private_chat(message, message.from_user):
         await message.answer(support_tickets.PRIVATE_NOTICE, parse_mode=None)
+        return
+    if not await _enforce_private_join_gate_for_message(message, resume_key="support"):
         return
     _clear_all_pending_inputs(message)
     menu = await menu_reader("__support_command__", owner=message.from_user)
@@ -439,6 +510,17 @@ async def alerts_command(message: Message, menu_reader):
         return
     _clear_all_pending_inputs(message)
     menu = await menu_reader("__bot_alerts_command__", owner=message.from_user)
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
+async def joins_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    _clear_all_pending_inputs(message)
+    menu = await menu_reader("__bot_joins_command__", owner=message.from_user)
     if menu is None:
         await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
         return
@@ -526,6 +608,8 @@ async def pending_search(message: Message):
 
 
 async def search_input(message: Message, search_target, menu_reader):
+    if not await _enforce_private_join_gate_for_message(message, resume_key="home"):
+        return
     target, back = search_target
     term = " ".join(message.text.split())
     if not normalize_product_search(term) or len(term) > 200:
@@ -546,6 +630,8 @@ async def pending_coupon(message: Message):
 
 
 async def coupon_input(message: Message, coupon_target, menu_reader):
+    if not await _enforce_private_join_gate_for_message(message, resume_key="home"):
+        return
     target_message_id, plan_id, summary_callback = coupon_target
     menu = await menu_reader(
         discount_checkout.PREFIX,
@@ -570,6 +656,8 @@ async def pending_topup_amount(message: Message):
 
 
 async def topup_amount_input(message: Message, topup_target, menu_reader):
+    if not await _enforce_private_join_gate_for_message(message, resume_key="wallet"):
+        return
     target_message_id, back_callback = topup_target
     menu = await menu_reader(
         wallet_topup.PREFIX,
@@ -593,6 +681,9 @@ async def pending_ticket_input(message: Message):
 
 
 async def ticket_text_input(message: Message, ticket_target, menu_reader):
+    if ticket_target[0] != "admin_reply":
+        if not await _enforce_private_join_gate_for_message(message, resume_key="support"):
+            return
     target_message_id = ticket_target[1]
     menu = await menu_reader(
         support_tickets.PREFIX,
@@ -633,10 +724,46 @@ async def admin_alert_text_input(message: Message, alert_input_target, menu_read
     await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
 
 
+async def pending_admin_join_input(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    pending = cache.get(admin_joins.pending_input_key(message.bot.id, message.chat.id))
+    return {"join_input_target": pending} if pending else False
+
+
+async def admin_join_text_input(message: Message, join_input_target, menu_reader):
+    target_message_id = join_input_target[1]
+    menu = await menu_reader(
+        admin_joins.JOINS_PREFIX,
+        admin_join_input_args=(
+            message.text,
+            join_input_target,
+            message.from_user,
+            message.bot.id,
+            message.chat.id,
+        ),
+    )
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+
+
 def _button_in_message(message, data):
     return bool(message.reply_markup and any(
         button.callback_data == data for row in message.reply_markup.inline_keyboard for button in row
     ))
+
+
+async def _safe_answer_callback(query: CallbackQuery, *, text: str | None = None, show_alert: bool = False) -> bool:
+    try:
+        await query.answer(text=text, show_alert=show_alert)
+    except TelegramBadRequest as exc:
+        detail = exc.message.lower()
+        if "query is too old" not in detail and "query id is invalid" not in detail:
+            raise
+        return False
+    return True
 
 
 async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_locks):
@@ -649,6 +776,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
     gateway_page = data.startswith(gateway_checkout.PREFIX)
     topup_page = data.startswith(wallet_topup.PREFIX)
     support_page = data.startswith(support_tickets.PREFIX)
+    join_page = data.startswith(forced_join.JOIN_PREFIX)
     topup_io_page = data.startswith((
         wallet_topup.PAY_TOMAN_PREFIX, wallet_topup.PAY_STARS_PREFIX, wallet_topup.CHECK_PREFIX,
     ))
@@ -658,6 +786,8 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         notice = UNAVAILABLE_MESSAGE
     elif admin_page and not _own_private_chat(message, query.from_user):
         notice = admin_panel.DENIED_NOTICE
+    elif join_page and not _own_private_chat(message, query.from_user):
+        notice = forced_join.PRIVATE_JOIN_NOTICE
     elif support_page and not _own_private_chat(message, query.from_user):
         notice = support_tickets.PRIVATE_NOTICE
     elif topup_page and not _own_private_chat(message, query.from_user):
@@ -674,6 +804,54 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         notice = PRIVATE_ACCOUNT_NOTICE
     elif search_page and not _own_private_chat(message, query.from_user):
         notice = PRIVATE_SEARCH_NOTICE
+
+    if notice is None and isinstance(message, Message) and _own_private_chat(message, query.from_user):
+        if join_page:
+            resume_key = forced_join.parse_resume_key(data)
+            evaluation = await forced_join.evaluate_user_forced_join(query.bot, query.from_user.id)
+            if not evaluation.passed:
+                await _safe_answer_callback(query, text=forced_join.STILL_NOT_JOINED_ALERT, show_alert=True)
+                is_admin = await _is_bot_admin_async(query.from_user.id)
+                gate_menu = forced_join.render_forced_join_gate(
+                    evaluation,
+                    resume_key=resume_key,
+                    is_admin=is_admin,
+                )
+                await _edit_menu(query.bot, message.chat.id, message.message_id, gate_menu)
+                return
+            await _safe_answer_callback(query, text=forced_join.JOIN_CONFIRMED_TOAST, show_alert=False)
+            destination_map = {
+                "home": HOME,
+                "wallet": "__wallet_command__",
+                "support": "__support_command__",
+            }
+            target_data = destination_map.get(resume_key, HOME)
+            menu = await menu_reader(target_data, owner=query.from_user)
+            await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+            return
+
+        payment_status_inquiry = data.startswith(
+            (gateway_checkout.CHECK_PREFIX, wallet_topup.CHECK_PREFIX, zibal_checkout.PREFIX)
+        )
+        if not admin_page and not payment_status_inquiry:
+            evaluation = await forced_join.evaluate_user_forced_join(query.bot, query.from_user.id)
+            if not evaluation.passed:
+                _clear_all_pending_inputs_for_chat(query.bot.id, message.chat.id)
+                await _safe_answer_callback(query, text=forced_join.REJOIN_REQUIRED_ALERT, show_alert=True)
+                resume_key = (
+                    "wallet"
+                    if (data == ACCOUNT or topup_page)
+                    else ("support" if support_page else "home")
+                )
+                is_admin = await _is_bot_admin_async(query.from_user.id)
+                gate_menu = forced_join.render_forced_join_gate(
+                    evaluation,
+                    resume_key=resume_key,
+                    is_admin=is_admin,
+                )
+                await _edit_menu(query.bot, message.chat.id, message.message_id, gate_menu)
+                return
+
     try:
         await query.answer(text=notice, show_alert=notice is not None)
     except TelegramBadRequest as exc:
@@ -683,12 +861,26 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         if data.startswith((
             zibal_checkout.PREFIX, wallet_checkout.PREFIX, discount_checkout.PREFIX,
             gateway_checkout.PREFIX, wallet_topup.PREFIX, support_tickets.PREFIX, admin_panel.PREFIX,
+            forced_join.JOIN_PREFIX,
         )):
             return
         acknowledged = False
     else:
         acknowledged = True
     if notice is not None:
+        return
+
+    if data == admin_joins.DIAGNOSE and _own_private_chat(message, query.from_user):
+        if not await _is_bot_admin_async(query.from_user.id):
+            await query.bot.send_message(chat_id=message.chat.id, text=admin_panel.DENIED_NOTICE, parse_mode=None)
+            return
+        diag_notice = await forced_join.diagnose_bot_join_targets(query.bot)
+        menu = await menu_reader(
+            "__bot_joins_diag__",
+            wallet_context=(query.from_user, query.bot.id, message.message_id, diag_notice),
+        )
+        if menu is not None:
+            await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
         return
 
     legacy_checkout = data.startswith(zibal_checkout.PREFIX)
@@ -722,11 +914,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
 
 
 async def _handle_gateway_navigation(query: CallbackQuery, message: Message, data: str):
-    discount_checkout.clear_pending_input(query.bot.id, message.chat.id)
-    wallet_topup.clear_pending_input(query.bot.id, message.chat.id)
-    support_tickets.clear_pending_input(query.bot.id, message.chat.id)
-    admin_alerts.clear_pending_input(query.bot.id, message.chat.id)
-    cache.delete(_pending_key(message))
+    _clear_all_pending_inputs_for_chat(query.bot.id, message.chat.id)
     if data.startswith(gateway_checkout.TOMAN_PREFIX):
         task = asyncio.create_task(
             asyncio.to_thread(
@@ -781,11 +969,7 @@ async def _handle_gateway_navigation(query: CallbackQuery, message: Message, dat
 
 
 async def _handle_topup_payment_navigation(query: CallbackQuery, message: Message, data: str):
-    discount_checkout.clear_pending_input(query.bot.id, message.chat.id)
-    wallet_topup.clear_pending_input(query.bot.id, message.chat.id)
-    support_tickets.clear_pending_input(query.bot.id, message.chat.id)
-    admin_alerts.clear_pending_input(query.bot.id, message.chat.id)
-    cache.delete(_pending_key(message))
+    _clear_all_pending_inputs_for_chat(query.bot.id, message.chat.id)
 
     if data.startswith(wallet_topup.PAY_TOMAN_PREFIX):
         task = asyncio.create_task(
@@ -850,37 +1034,44 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         support_tickets.ADMIN_REPLY_PREFIX,
     )
     alert_prompt_prefixes = (admin_alerts.ASK_THRESHOLD, admin_alerts.ASK_CHAT_ID)
+    join_prompt_prefixes = (admin_joins.ADD_CHANNEL, admin_joins.ADD_GROUP, admin_joins.EDIT_MESSAGE)
     if _own_private_chat(message, query.from_user):
         pending = cache.get(_pending_key(message))
         if (pending and pending[0] == message.message_id) or data.startswith(
-            (discount_checkout.ASK_PREFIX, wallet_topup.CUSTOM_CALLBACK, *ticket_prompt_prefixes, *alert_prompt_prefixes)
+            (discount_checkout.ASK_PREFIX, wallet_topup.CUSTOM_CALLBACK, *ticket_prompt_prefixes, *alert_prompt_prefixes, *join_prompt_prefixes)
         ):
             cache.delete(_pending_key(message))
         pending_disc = cache.get(discount_checkout.pending_input_key(query.bot.id, message.chat.id))
         if (pending_disc and pending_disc[0] == message.message_id and not data.startswith(discount_checkout.ASK_PREFIX)) or (
-            data.startswith((wallet_topup.CUSTOM_CALLBACK, *ticket_prompt_prefixes, *alert_prompt_prefixes))
+            data.startswith((wallet_topup.CUSTOM_CALLBACK, *ticket_prompt_prefixes, *alert_prompt_prefixes, *join_prompt_prefixes))
         ):
             discount_checkout.clear_pending_input(query.bot.id, message.chat.id)
         pending_topup = cache.get(wallet_topup.pending_input_key(query.bot.id, message.chat.id))
         if (pending_topup and pending_topup[0] == message.message_id and data != wallet_topup.CUSTOM_CALLBACK) or (
-            data.startswith((discount_checkout.ASK_PREFIX, *ticket_prompt_prefixes, *alert_prompt_prefixes))
+            data.startswith((discount_checkout.ASK_PREFIX, *ticket_prompt_prefixes, *alert_prompt_prefixes, *join_prompt_prefixes))
         ):
             wallet_topup.clear_pending_input(query.bot.id, message.chat.id)
         pending_ticket = cache.get(support_tickets.pending_input_key(query.bot.id, message.chat.id))
         if (pending_ticket and pending_ticket[1] == message.message_id and not data.startswith(ticket_prompt_prefixes)) or (
-            data.startswith((discount_checkout.ASK_PREFIX, wallet_topup.CUSTOM_CALLBACK, *alert_prompt_prefixes))
+            data.startswith((discount_checkout.ASK_PREFIX, wallet_topup.CUSTOM_CALLBACK, *alert_prompt_prefixes, *join_prompt_prefixes))
         ):
             support_tickets.clear_pending_input(query.bot.id, message.chat.id)
         pending_alert = cache.get(admin_alerts.pending_input_key(query.bot.id, message.chat.id))
         if (pending_alert and pending_alert[1] == message.message_id and not data.startswith(alert_prompt_prefixes)) or (
-            data.startswith((discount_checkout.ASK_PREFIX, wallet_topup.CUSTOM_CALLBACK, *ticket_prompt_prefixes))
+            data.startswith((discount_checkout.ASK_PREFIX, wallet_topup.CUSTOM_CALLBACK, *ticket_prompt_prefixes, *join_prompt_prefixes))
         ):
             admin_alerts.clear_pending_input(query.bot.id, message.chat.id)
+        pending_join = cache.get(admin_joins.pending_input_key(query.bot.id, message.chat.id))
+        if (pending_join and pending_join[1] == message.message_id and not data.startswith(join_prompt_prefixes)) or (
+            data.startswith((discount_checkout.ASK_PREFIX, wallet_topup.CUSTOM_CALLBACK, *ticket_prompt_prefixes, *alert_prompt_prefixes))
+        ):
+            admin_joins.clear_pending_input(query.bot.id, message.chat.id)
     if data == SEARCH or data.startswith(SEARCH_FROM):
         discount_checkout.clear_pending_input(query.bot.id, message.chat.id)
         wallet_topup.clear_pending_input(query.bot.id, message.chat.id)
         support_tickets.clear_pending_input(query.bot.id, message.chat.id)
         admin_alerts.clear_pending_input(query.bot.id, message.chat.id)
+        admin_joins.clear_pending_input(query.bot.id, message.chat.id)
         back = search_back(data)
         cache.set(_pending_key(message), (message.message_id, back), SEARCH_TTL)
         menu = search_prompt(back)
@@ -984,11 +1175,13 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(report_command, Command("report", "stats"))
     dispatcher.message.register(admin_tickets_command, Command("tickets"))
     dispatcher.message.register(alerts_command, Command("alerts"))
+    dispatcher.message.register(joins_command, Command("joins", "channels"))
     dispatcher.message.register(bind_alerts_command, Command("bind_alerts", "set_alert_group"))
     dispatcher.message.register(search_input, F.text, pending_search)
     dispatcher.message.register(coupon_input, F.text, pending_coupon)
     dispatcher.message.register(topup_amount_input, F.text, pending_topup_amount)
     dispatcher.message.register(ticket_text_input, F.text, pending_ticket_input)
     dispatcher.message.register(admin_alert_text_input, F.text, pending_admin_alert_input)
+    dispatcher.message.register(admin_join_text_input, F.text, pending_admin_join_input)
     dispatcher.callback_query.register(navigate, F.data.startswith(("catalog:", CATEGORY_SELECTION_PREFIX, SEARCH_SELECTION_PREFIX)))
     return dispatcher

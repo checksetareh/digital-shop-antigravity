@@ -7,17 +7,32 @@ import json
 from django.conf import settings
 from django.contrib.postgres.aggregates import ArrayAgg
 from django.db import connection
-from django.db.models import CharField, Count, FilteredRelation, Func, IntegerField, Max, Min, Prefetch, Q, Subquery, Value
+from django.db.models import (
+    CharField,
+    Count,
+    Exists,
+    FilteredRelation,
+    Func,
+    IntegerField,
+    Max,
+    Min,
+    Prefetch,
+    Q,
+    Subquery,
+    Value,
+)
 from django.db.models.functions import Coalesce
 
 from .models import (
     Category,
     DEFAULT_EMPTY_CATALOG_MESSAGE,
+    DEFAULT_FORCED_JOIN_MESSAGE,
     DEFAULT_STOREFRONT_TAGLINE,
     DEFAULT_STOREFRONT_WELCOME,
     DiscountCode,
     Product,
     ProductPlan,
+    RequiredJoinTarget,
     StockUnit,
     StorefrontButton,
     StorefrontSettings,
@@ -35,6 +50,8 @@ _STOREFRONT_SETTINGS_FIELDS = (
     "featured_products_limit",
     "store_credit_enabled",
     "support_tickets_enabled",
+    "forced_join_enabled",
+    "forced_join_message",
 )
 
 
@@ -49,6 +66,8 @@ class StorefrontConfig:
     featured_limit: int
     store_credit_enabled: bool
     support_tickets_enabled: bool = False
+    forced_join_enabled: bool = True
+    forced_join_message: str = DEFAULT_FORCED_JOIN_MESSAGE
     from_database: bool = False
 
 
@@ -91,6 +110,8 @@ def _build_storefront_config(data: dict | None) -> StorefrontConfig:
             featured_limit=DEFAULT_FEATURED_LIMIT,
             store_credit_enabled=settings.STORE_CREDIT_ENABLED,
             support_tickets_enabled=settings.SUPPORT_TICKETS_ENABLED,
+            forced_join_enabled=settings.FORCED_JOIN_ENABLED,
+            forced_join_message=DEFAULT_FORCED_JOIN_MESSAGE,
             from_database=False,
         )
     return StorefrontConfig(
@@ -103,6 +124,8 @@ def _build_storefront_config(data: dict | None) -> StorefrontConfig:
         featured_limit=int(data["featured_products_limit"]),
         store_credit_enabled=bool(data["store_credit_enabled"]),
         support_tickets_enabled=bool(data.get("support_tickets_enabled", False)),
+        forced_join_enabled=bool(data.get("forced_join_enabled", True)),
+        forced_join_message=(data.get("forced_join_message") or "").strip() or DEFAULT_FORCED_JOIN_MESSAGE,
         from_database=True,
     )
 
@@ -135,6 +158,63 @@ def get_active_storefront_page(button_id: int) -> StorefrontButton | None:
 
 def has_usable_discount_codes() -> bool:
     return DiscountCode.objects.usable_now().exists()
+
+
+@dataclass(frozen=True, slots=True)
+class ForcedJoinTargetItem:
+    pk: int
+    title: str
+    kind: str
+    chat_reference: str
+    join_url: str
+
+    @property
+    def telegram_chat_id(self) -> int | str:
+        ref = (self.chat_reference or "").strip()
+        if ref.startswith("-") and ref[1:].isdecimal():
+            return int(ref)
+        return ref
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveForcedJoinRules:
+    prompt_message: str
+    targets: tuple[ForcedJoinTargetItem, ...]
+
+
+def get_active_forced_join_rules() -> ActiveForcedJoinRules:
+    """Return active required channels & groups and prompt text in a single SQL round-trip."""
+    gate_condition = (
+        ~Exists(StorefrontSettings.objects.filter(pk=1, forced_join_enabled=False))
+        if settings.FORCED_JOIN_ENABLED
+        else Exists(StorefrontSettings.objects.filter(pk=1, forced_join_enabled=True))
+    )
+    rows = list(
+        RequiredJoinTarget.objects.active()
+        .filter(gate_condition)
+        .annotate(
+            custom_message=Subquery(
+                StorefrontSettings.objects.filter(pk=1).values("forced_join_message")[:1],
+                output_field=CharField(),
+            )
+        )
+        .order_by(*RequiredJoinTarget._meta.ordering)
+        .values("id", "title", "kind", "chat_reference", "join_url", "custom_message")
+    )
+    if not rows:
+        return ActiveForcedJoinRules(prompt_message=DEFAULT_FORCED_JOIN_MESSAGE, targets=())
+    prompt = (rows[0].get("custom_message") or "").strip() or DEFAULT_FORCED_JOIN_MESSAGE
+    targets = tuple(
+        ForcedJoinTargetItem(
+            pk=int(r["id"]),
+            title=r["title"],
+            kind=r["kind"],
+            chat_reference=r["chat_reference"],
+            join_url=r["join_url"],
+        )
+        for r in rows
+    )
+    return ActiveForcedJoinRules(prompt_message=prompt, targets=targets)
 
 
 def get_home_snapshot() -> HomeSnapshot:

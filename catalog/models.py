@@ -6,13 +6,25 @@ from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.utils import timezone
 
-from .validators import is_valid_https_url, is_valid_telegram_support_url
+from .validators import (
+    extract_public_username_from_join_url,
+    is_valid_https_url,
+    is_valid_telegram_chat_reference,
+    is_valid_telegram_join_url,
+    is_valid_telegram_support_url,
+    normalize_telegram_chat_reference,
+    normalize_telegram_join_url,
+)
 
 
 TOMAN_UNIT = "تومان"
 DEFAULT_STOREFRONT_TAGLINE = "اشتراک‌های هوش مصنوعی و محصولات دیجیتال"
 DEFAULT_STOREFRONT_WELCOME = "برای دیدن قیمت و مدت، محصول دلخواهت را انتخاب کن."
 DEFAULT_EMPTY_CATALOG_MESSAGE = "فعلاً محصولی برای نمایش نداریم"
+DEFAULT_FORCED_JOIN_MESSAGE = (
+    "برای استفاده از امکانات ربات، ابتدا در کانال‌ها و گروه‌های زیر عضو شوید "
+    "و سپس دکمهٔ «✅ عضو شدم / بررسی عضویت» را بزنید."
+)
 _DISCOUNT_CODE_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 _DISCOUNT_CODE_STRIP = " \t\r\n\v\f\u00a0\u200c"
 DISCOUNT_CODE_REGEX = r"^[A-Z0-9_-]{3,40}$"
@@ -269,6 +281,19 @@ class StorefrontSettings(models.Model):
         db_default=False,
         help_text="با فعال‌سازی، مشتری می‌تواند از داخل ربات تیکت پشتیبانی ثبت کند و پاسخ کارشناسان را در تلگرام بگیرد.",
     )
+    forced_join_enabled = models.BooleanField(
+        "فعال‌بودن عضویت اجباری کانال و گروه",
+        default=True,
+        db_default=True,
+        help_text="در صورت فعال‌بودن و وجود حداقل یک کانال یا گروه فعال در فهرست عضویت اجباری، کاربران پیش از استفاده از ربات باید عضو آن‌ها شوند.",
+    )
+    forced_join_message = models.TextField(
+        "متن پیام عضویت اجباری",
+        max_length=1000,
+        blank=True,
+        default="",
+        help_text=f"اختیاری؛ پیش‌فرض: {DEFAULT_FORCED_JOIN_MESSAGE}",
+    )
     updated_at = models.DateTimeField("زمان ویرایش", auto_now=True)
 
     class Meta:
@@ -291,6 +316,7 @@ class StorefrontSettings(models.Model):
         self.empty_catalog_message = (self.empty_catalog_message or "").strip()
         self.website_url = (self.website_url or "").strip()
         self.support_url = (self.support_url or "").strip()
+        self.forced_join_message = (self.forced_join_message or "").strip()
         errors = {}
         if self.website_url and not is_valid_https_url(self.website_url):
             errors["website_url"] = "نشانی سایت باید یک لینک معتبر با پیشوند https:// باشد."
@@ -396,6 +422,138 @@ class StorefrontButton(CatalogRecord):
 
     def __str__(self):
         return self.label
+
+
+class RequiredJoinTarget(CatalogRecord):
+    """Database-managed required Telegram channels & groups verified via getChatMember."""
+
+    class Kind(models.TextChoices):
+        CHANNEL = "channel", "کانال تلگرام"
+        GROUP = "group", "گروه تلگرام"
+
+    title = models.CharField(
+        "عنوان نمایشی دکمه",
+        max_length=100,
+        help_text="عنوانی که در دکمهٔ عضویت به کاربر نمایش داده می‌شود (مثلاً: کانال رسمی فروشگاه یا گروه مشتریان).",
+    )
+    kind = models.CharField(
+        "نوع مقصد",
+        max_length=16,
+        choices=Kind,
+        default=Kind.CHANNEL,
+    )
+    chat_reference = models.CharField(
+        "شناسه یا آیدی کانال/گروه (@username یا -100...)",
+        max_length=100,
+        blank=True,
+        help_text=(
+            "برای کانال/گروه عمومی آیدی با @ (مثل @MyShopChannel) یا لینک t.me/MyShopChannel "
+            "و برای کانال/گروه خصوصی شناسهٔ عددی منفی (مثل -1001234567890) را وارد کنید. "
+            "ربات حتماً باید در کانال/گروه ادمین باشد."
+        ),
+    )
+    join_url = models.CharField(
+        "لینک عضویت کاربر (https://t.me/...)",
+        max_length=500,
+        blank=True,
+        help_text=(
+            "لینکی که با لمس دکمه باز می‌شود. برای کانال/گروه عمومی در صورت خالی‌بودن خودکار از روی @username ساخته می‌شود؛ "
+            "برای کانال/گروه خصوصی لینک دعوت (https://t.me/+...) را وارد کنید."
+        ),
+    )
+
+    objects = CatalogQuerySet.as_manager()
+
+    class Meta(CatalogRecord.Meta):
+        ordering = ("sort_order", "pk")
+        verbose_name = "کانال یا گروه عضویت اجباری"
+        verbose_name_plural = "کانال‌ها و گروه‌های عضویت اجباری"
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(title__regex=r"\S"),
+                name="catalog_join_title_present",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    chat_reference__regex=r"^(@[A-Za-z][A-Za-z0-9_]{3,30}[A-Za-z0-9]|-[1-9][0-9]{3,19})$"
+                ),
+                name="catalog_join_chat_ref_format",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    join_url__regex=r"^https://t\.me/([A-Za-z][A-Za-z0-9_]{3,30}[A-Za-z0-9]|(\+|joinchat/)[A-Za-z0-9_-]{4,128})$"
+                ),
+                name="catalog_join_url_https_tg",
+            ),
+        ]
+
+    @property
+    def telegram_chat_id(self) -> int | str:
+        ref = (self.chat_reference or "").strip()
+        if ref.startswith("-") and ref[1:].isdecimal():
+            return int(ref)
+        return ref
+
+    def clean(self):
+        super().clean()
+        self.title = " ".join((self.title or "").split())
+        raw_ref = (self.chat_reference or "").strip()
+        raw_url = (self.join_url or "").strip()
+
+        # If admin pasted a private invite link into chat_reference and left join_url empty, keep clear error.
+        normalized_url = normalize_telegram_join_url(raw_url)
+        normalized_ref = normalize_telegram_chat_reference(raw_ref)
+
+        # Auto-infer public @username <-> https://t.me/username when either side is provided.
+        if not normalized_ref and normalized_url:
+            inferred_username = extract_public_username_from_join_url(normalized_url)
+            if inferred_username:
+                normalized_ref = f"@{inferred_username}"
+        if not normalized_url and normalized_ref.startswith("@") and is_valid_telegram_chat_reference(normalized_ref):
+            normalized_url = f"https://t.me/{normalized_ref[1:]}"
+
+        self.chat_reference = normalized_ref
+        self.join_url = normalized_url
+
+        errors = {}
+        if not self.title:
+            errors["title"] = "عنوان نمایشی کانال یا گروه نمی‌تواند خالی باشد."
+
+        if normalized_url.lower().startswith("https://t.me/c/"):
+            errors["join_url"] = (
+                "لینک‌های t.me/c/... فقط برای اعضای فعلی باز می‌شوند؛ "
+                "لطفاً لینک دعوت (https://t.me/+...) یا لینک عمومی کانال/گروه را وارد کنید."
+            )
+        elif not self.join_url:
+            if normalized_ref.startswith("-"):
+                errors["join_url"] = (
+                    "برای کانال یا گروه دارای شناسهٔ عددی، لینک عضویت کاربر (مثلاً https://t.me/+... یا https://t.me/Username) را وارد کنید."
+                )
+            else:
+                errors["join_url"] = "لینک عضویت معتبر تلگرام (مانند https://t.me/Channel یا https://t.me/+Invite) وارد کنید."
+        elif not is_valid_telegram_join_url(self.join_url):
+            errors["join_url"] = (
+                "لینک عضویت باید یک لینک معتبر تلگرام به شکل https://t.me/Username یا https://t.me/+InviteCode باشد."
+            )
+
+        if not self.chat_reference:
+            if self.join_url and not extract_public_username_from_join_url(self.join_url):
+                errors["chat_reference"] = (
+                    "برای لینک دعوت خصوصی (https://t.me/+...)، شناسهٔ عددی منفی کانال یا گروه (مانند -1001234567890) الزامی است "
+                    "تا ربات بتواند عضویت کاربر را بررسی کند."
+                )
+            else:
+                errors["chat_reference"] = "شناسهٔ کانال یا گروه (@Username یا شناسهٔ عددی منفی -100...) را وارد کنید."
+        elif not is_valid_telegram_chat_reference(self.chat_reference):
+            errors["chat_reference"] = (
+                "شناسهٔ کانال/گروه باید به شکل @Username معتبر تلگرام یا شناسهٔ عددی منفی (مانند -1001234567890) باشد."
+            )
+
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return f"{self.title} ({self.chat_reference})"
 
 
 class DiscountCodeQuerySet(CatalogQuerySet):

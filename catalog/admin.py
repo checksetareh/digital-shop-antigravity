@@ -29,6 +29,7 @@ from .models import (
     DiscountCode,
     Product,
     ProductPlan,
+    RequiredJoinTarget,
     StockUnit,
     StorefrontButton,
     StorefrontSettings,
@@ -38,8 +39,8 @@ from .selectors import low_stock_plans, plans_with_stock_totals
 from .stock import archive_units, insert_stock_codes, persist_stock_unit, prepare_stock_unit, preview_stock_codes, restore_units
 from .stock_crypto import stock_key_identity
 from .services import (
-    archive_buttons, archive_categories, archive_discount_codes, archive_plans, archive_products,
-    deletion_block_reason, restore_buttons, restore_categories, restore_discount_codes,
+    archive_buttons, archive_categories, archive_discount_codes, archive_join_targets, archive_plans, archive_products,
+    deletion_block_reason, restore_buttons, restore_categories, restore_discount_codes, restore_join_targets,
     restore_plans, restore_products,
 )
 
@@ -530,6 +531,9 @@ class StorefrontSettingsAdmin(admin.ModelAdmin):
         ("چیدمان و امکانات حساب مشتری", {
             "fields": ("featured_products_limit", "store_credit_enabled", "support_tickets_enabled"),
         }),
+        ("عضویت اجباری کانال و گروه", {
+            "fields": ("forced_join_enabled", "forced_join_message"),
+        }),
         ("دکمه‌های ارتباطی ثابت", {
             "fields": ("website_url", "support_url", "updated_at"),
         }),
@@ -578,6 +582,45 @@ class StorefrontButtonAdmin(CatalogAdmin):
     @admin.action(description="فعال‌سازی مجدد دکمه‌های انتخاب‌شده", permissions=["change"])
     def restore_selected(self, request, queryset):
         self.change_active_status(request, queryset, active=True, service=restore_buttons)
+
+
+@admin.register(RequiredJoinTarget)
+class RequiredJoinTargetAdmin(CatalogAdmin):
+    list_display = (
+        "title",
+        "kind",
+        "chat_reference",
+        "join_url_link",
+        "sort_order",
+        "status_badge",
+        "updated_at",
+    )
+    list_filter = (ArchiveStatusFilter, "kind")
+    search_fields = ("title", "chat_reference", "join_url")
+    ordering = ("sort_order", "pk")
+    fields = (
+        "title",
+        "kind",
+        "chat_reference",
+        "join_url",
+        "sort_order",
+        "is_active",
+        "created_at",
+        "updated_at",
+    )
+    actions = ("archive_selected", "restore_selected")
+
+    @admin.display(description="لینک عضویت")
+    def join_url_link(self, obj):
+        return format_html('<a href="{}" target="_blank" rel="noopener noreferrer">{}</a>', obj.join_url, obj.join_url)
+
+    @admin.action(description="بایگانی کانال‌ها/گروه‌های انتخاب‌شده", permissions=["change"])
+    def archive_selected(self, request, queryset):
+        self.change_active_status(request, queryset, active=False, service=archive_join_targets)
+
+    @admin.action(description="فعال‌سازی مجدد کانال‌ها/گروه‌های انتخاب‌شده", permissions=["change"])
+    def restore_selected(self, request, queryset):
+        self.change_active_status(request, queryset, active=True, service=restore_join_targets)
 
 
 def _persian_int(value) -> str:

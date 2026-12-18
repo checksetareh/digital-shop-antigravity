@@ -16,12 +16,17 @@ class Command(BaseCommand):
         sales_read = {"orders.view_order", "orders.view_deliveryjob"}
         catalog_models = (
             "category", "product", "productplan", "stockunit",
-            "storefrontsettings", "storefrontbutton", "discountcode",
+            "storefrontsettings", "storefrontbutton", "requiredjointarget", "discountcode",
         )
         catalog_read = {f"catalog.view_{model}" for model in catalog_models}
         catalog_write = {
             f"catalog.{verb}_{model}" for verb in ("add", "change")
             for model in catalog_models
+        }
+        join_target_manage = {
+            "catalog.add_requiredjointarget",
+            "catalog.change_requiredjointarget",
+            "catalog.delete_requiredjointarget",
         }
         support_ticket_rw = {
             "orders.view_supportticket",
@@ -31,8 +36,8 @@ class Command(BaseCommand):
         }
         roles = {
             SUPPORT: sales_read | support_ticket_rw | {"orders.view_customer"},
-            CATALOG: catalog_read | catalog_write | {"orders.view_adminalertsettings"},
-            OPERATIONS: sales_read | catalog_read | support_ticket_rw | {
+            CATALOG: catalog_read | catalog_write | {"catalog.delete_requiredjointarget", "orders.view_adminalertsettings"},
+            OPERATIONS: sales_read | catalog_read | support_ticket_rw | join_target_manage | {
                 "orders.view_supportnotification",
                 "orders.view_adminalertsettings",
                 "orders.add_adminalertsettings",

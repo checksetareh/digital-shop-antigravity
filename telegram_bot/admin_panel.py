@@ -3,7 +3,7 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
 from django.conf import settings
 
-from catalog.models import TOMAN_UNIT
+from catalog.models import RequiredJoinTarget, TOMAN_UNIT
 from catalog.selectors import get_storefront_config
 from orders.gateways import (
     get_gateway_runtime_config,
@@ -17,7 +17,7 @@ from orders.models import Customer, PaymentGatewaySettings, SupportTicket
 from orders.reporting import build_financial_dashboard_report, resolve_report_window
 from orders.support import toggle_support_tickets_flag
 from orders.wallet_topups import toggle_store_credit_flag
-from . import admin_alerts, support_tickets
+from . import admin_alerts, admin_joins, support_tickets
 from .catalog import CatalogMenu, HOME, HOME_LABEL, _button, _message, _number, _shorten, _text_length
 
 
@@ -81,6 +81,12 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
         if alert_cfg.enabled and alert_cfg.target_chat_id
         else ("🟡 روشن (بدون گروه مقصد)" if alert_cfg.enabled else "🔴 خاموش")
     )
+    active_joins_cnt = RequiredJoinTarget.objects.active().count()
+    join_state = (
+        f"🟢 فعال ({_number(active_joins_cnt)} کانال/گروه الزامی)"
+        if storefront_cfg.forced_join_enabled and active_joins_cnt > 0
+        else ("⚪ آماده (بدون کانال/گروه فعال)" if storefront_cfg.forced_join_enabled else "🔴 غیرفعال")
+    )
 
     summary = (
         f"وضعیت درگاه تومانی · {toman_routing_status_label(cfg)}\n\n"
@@ -89,7 +95,8 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
         f"• تلگرام استارز · {stars_state}{stars_rate}\n"
         f"• کیف‌پول فروشگاه · {wallet_state}\n"
         f"• تیکت پشتیبانی دوطرفه · {tickets_state}\n"
-        f"• اعلان خودکار گروه · {alert_state}"
+        f"• اعلان خودکار گروه · {alert_state}\n"
+        f"• عضویت اجباری کانال و گروه · {join_state}"
     )
     hint = "با لمس هر دکمه، وضعیت فعال یا غیرفعال بودن آن گزینه بلافاصله در دیتابیس تغییر می‌کند."
     text = _message(title, notice, summary, hint)
@@ -111,6 +118,12 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
             InlineKeyboardButton(
                 text="🔔 تنظیمات اعلان خودکار گروه",
                 callback_data=admin_alerts.OPEN_ALERTS,
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"🔒 عضویت اجباری کانال و گروه ({_number(active_joins_cnt)} فعال)",
+                callback_data=admin_joins.OPEN_JOINS,
             )
         ],
         [
@@ -239,14 +252,23 @@ def handle_bot_admin_callback(
     if data == OPEN_PANEL:
         support_tickets.clear_pending_input(bot_id, chat_id)
         admin_alerts.clear_pending_input(bot_id, chat_id)
+        admin_joins.clear_pending_input(bot_id, chat_id)
         return render_bot_admin_panel()
     if data.startswith(REPORT_PREFIX):
         support_tickets.clear_pending_input(bot_id, chat_id)
         admin_alerts.clear_pending_input(bot_id, chat_id)
+        admin_joins.clear_pending_input(bot_id, chat_id)
         return render_bot_financial_report(data[len(REPORT_PREFIX):])
     if data.startswith(admin_alerts.ALERTS_PREFIX):
         support_tickets.clear_pending_input(bot_id, chat_id)
+        admin_joins.clear_pending_input(bot_id, chat_id)
         return admin_alerts.handle_admin_alerts_callback(
+            data, bot_id=bot_id, chat_id=chat_id, message_id=message_id,
+        )
+    if data.startswith(admin_joins.JOINS_PREFIX):
+        support_tickets.clear_pending_input(bot_id, chat_id)
+        admin_alerts.clear_pending_input(bot_id, chat_id)
+        return admin_joins.handle_admin_joins_callback(
             data, bot_id=bot_id, chat_id=chat_id, message_id=message_id,
         )
     if data.startswith((
@@ -257,12 +279,14 @@ def handle_bot_admin_callback(
         support_tickets.ADMIN_REOPEN_PREFIX,
     )):
         admin_alerts.clear_pending_input(bot_id, chat_id)
+        admin_joins.clear_pending_input(bot_id, chat_id)
         return support_tickets.handle_admin_ticket_callback(
             data, bot_id=bot_id, chat_id=chat_id, message_id=message_id,
         )
     if data.startswith(TOGGLE_PREFIX):
         support_tickets.clear_pending_input(bot_id, chat_id)
         admin_alerts.clear_pending_input(bot_id, chat_id)
+        admin_joins.clear_pending_input(bot_id, chat_id)
         key = data[len(TOGGLE_PREFIX):]
         if key == "wallet":
             updated_storefront = toggle_store_credit_flag()
