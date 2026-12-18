@@ -10,6 +10,7 @@ from django.db import InterfaceError, OperationalError, close_old_connections, c
 
 from config.operations import logger
 from orders.reservations import expire_due_reservations
+from telegram_bot.alert_worker import process_one_admin_alert
 from telegram_bot.db_connections import close_worker_connection, configure_worker_connection
 from telegram_bot.delivery_worker import process_one
 from telegram_bot.support_worker import process_one_support_notification
@@ -54,6 +55,8 @@ class Command(BaseCommand):
                         worked = await process_one(bot)
                         if not worked:
                             worked = await process_one_support_notification(bot)
+                        if not worked:
+                            worked = await process_one_admin_alert(bot)
                     except (OperationalError, InterfaceError):
                         await sync_to_async(connections.close_all)()
                         logger.warning("event=worker.database outcome=unavailable")

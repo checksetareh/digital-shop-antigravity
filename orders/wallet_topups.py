@@ -36,6 +36,7 @@ from .gateways import (
     get_gateway_runtime_config,
     has_active_toman_gateway,
 )
+from .alerts import enqueue_wallet_topup_alert
 from .models import CreditEntry, Customer, PaymentAttempt, PaymentGatewaySettings, WalletTopUp
 from .payment_adapters import CreationRejected, CreationUncertain, quote_amount
 from .wallet import WalletDisabled, confirmed_toman_balance
@@ -567,7 +568,9 @@ def _apply_paid_wallet_topup(
                 "note": f"شارژ کیف‌پول از {provider_label} · شماره {current.number}",
             },
         )
-        return current, confirmed_toman_balance(customer_id)
+        new_balance = confirmed_toman_balance(customer_id)
+        enqueue_wallet_topup_alert(topup=current, new_balance=new_balance)
+        return current, new_balance
 
 
 @observe("wallet.topup.inquiry", expected=(ValidationError,))

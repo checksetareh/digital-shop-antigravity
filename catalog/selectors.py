@@ -7,7 +7,8 @@ import json
 from django.conf import settings
 from django.contrib.postgres.aggregates import ArrayAgg
 from django.db import connection
-from django.db.models import CharField, Count, FilteredRelation, Func, Max, Min, Prefetch, Q, Value
+from django.db.models import CharField, Count, FilteredRelation, Func, IntegerField, Max, Min, Prefetch, Q, Subquery, Value
+from django.db.models.functions import Coalesce
 
 from .models import (
     Category,
@@ -204,8 +205,18 @@ def plans_with_stock_totals(plans):
     })
 
 
-def low_stock_plans():
-    return plans_with_stock_totals(ProductPlan.objects.sellable()).filter(available_total__lte=LOW_STOCK_LIMIT)
+def low_stock_plans(threshold: int | None = None):
+    if threshold is None:
+        from orders.models import AdminAlertSettings
+
+        limit_expr = Coalesce(
+            Subquery(AdminAlertSettings.objects.filter(pk=1).values("low_stock_threshold")[:1]),
+            Value(LOW_STOCK_LIMIT),
+            output_field=IntegerField(),
+        )
+    else:
+        limit_expr = int(threshold)
+    return plans_with_stock_totals(ProductPlan.objects.sellable()).filter(available_total__lte=limit_expr)
 
 
 def _plans_with_stock():

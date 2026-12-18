@@ -1,0 +1,23 @@
+{% extends "admin/change_form.html" %}
+
+{% block after_field_sets %}
+  {{ block.super }}
+  {% if can_send_test_alert %}
+    <section class="ticket-thread-panel" aria-labelledby="test-alert-heading">
+      <h2 id="test-alert-heading">🧪 آزمون اتصال ربات به گروه تلگرام</h2>
+      <p class="fin-panel__hint">پس از ذخیرهٔ شناسهٔ گروه (یا ارسال دستور <code>/bind_alerts</code> داخل گروه)، با دکمهٔ زیر یک پیام آزمایشی در گروه منتشر کنید تا از دسترسی ارسال پیام ربات مطمئن شوید.</p>
+      <div style="margin-top: 12px;">
+        <button type="submit" form="admin-test-alert-form" class="fin-btn fin-btn--primary">📡 ارسال پیام آزمایشی به گروه</button>
+      </div>
+    </section>
+  {% endif %}
+{% endblock %}
+
+{% block content %}
+  {{ block.super }}
+  {% if can_send_test_alert %}
+    <form id="admin-test-alert-form" method="post" action="{{ send_test_alert_url }}" style="display:none;">
+      {% csrf_token %}
+    </form>
+  {% endif %}
+{% endblock %}

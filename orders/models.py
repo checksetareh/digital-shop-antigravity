@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.core.validators import MinValueValidator
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.db.models.functions import Now
 from django.utils import timezone
@@ -695,3 +695,166 @@ class SupportNotification(models.Model):
 
     def __str__(self):
         return f"اعلان {self.message.ticket.number} -> {self.chat_id} ({self.get_status_display()})"
+
+
+class AdminAlertSettings(models.Model):
+    """Singleton database configuration for automated Telegram group operational alerts."""
+
+    enabled = models.BooleanField(
+        "فعال‌بودن سیستم اعلان خودکار",
+        default=False,
+        db_default=False,
+        help_text="کلید اصلی روشن یا خاموش کردن ارسال اعلان‌های خودکار به گروه تلگرام.",
+    )
+    target_chat_id = models.BigIntegerField(
+        "شناسهٔ عددی گروه یا کانال مقصد (Chat ID)",
+        null=True,
+        blank=True,
+        help_text=(
+            "شناسهٔ عددی گروه تلگرام (برای گروه‌ها و سوپرگروه‌ها منفی است، مانند -1001234567890). "
+            "همچنین می‌توانید ربات را عضو گروه کنید و دستور /bind_alerts را در گروه بفرستید تا خودکار ثبت شود."
+        ),
+    )
+    target_chat_title = models.CharField(
+        "عنوان گروه متصل‌شده",
+        max_length=200,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    notify_successful_purchase = models.BooleanField(
+        "اعلان خرید موفق محصول",
+        default=True,
+        db_default=True,
+        help_text="اطلاع‌رسانی فوری در گروه پس از هر خرید قطعی (درگاه تومانی، استارز، کیف‌پول یا کد تخفیف).",
+    )
+    notify_wallet_topup = models.BooleanField(
+        "اعلان شارژ موفق کیف‌پول",
+        default=True,
+        db_default=True,
+        help_text="اطلاع‌رسانی فوری در گروه پس از هر شارژ موفق کیف‌پول مشتری.",
+    )
+    notify_low_stock = models.BooleanField(
+        "اعلان موجودی اندک / اتمام موجودی محصولات",
+        default=True,
+        db_default=True,
+        help_text="هشدار فوری در گروه هرگاه موجودی آزاد یک پلن قابل فروش به عدد آستانهٔ زیر یا کمتر برسد.",
+    )
+    low_stock_threshold = models.PositiveIntegerField(
+        "حد آستانهٔ موجودی اندک (عدد دقیق)",
+        default=2,
+        db_default=2,
+        validators=[MaxValueValidator(10000)],
+        help_text="عدد دقیق آستانهٔ هشدار؛ مثلاً با مقدار ۵، رسیدن موجودی آزاد پلن به ۵ عدد یا کمتر در گروه اعلام می‌شود.",
+    )
+    updated_at = models.DateTimeField("آخرین ویرایش", auto_now=True)
+
+    class Meta:
+        verbose_name = "تنظیمات اعلان خودکار گروه"
+        verbose_name_plural = "تنظیمات اعلان خودکار گروه"
+        constraints = [
+            models.CheckConstraint(condition=models.Q(pk=1), name="orders_alert_settings_singleton"),
+            models.CheckConstraint(
+                condition=models.Q(target_chat_id__isnull=True) | ~models.Q(target_chat_id=0),
+                name="orders_alert_chat_id_nonzero",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(low_stock_threshold__lte=10000),
+                name="orders_alert_low_stock_range",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        self.pk = 1
+        self.target_chat_title = (self.target_chat_title or "").strip()
+        if self.target_chat_id == 0:
+            raise ValidationError({"target_chat_id": "شناسهٔ گروه تلگرام نمی‌تواند صفر باشد."})
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return "تنظیمات اعلان خودکار گروه"
+
+
+class AdminAlertEvent(models.Model):
+    """Transactional outbox row for one automated operational alert sent to the admin Telegram group."""
+
+    class Kind(models.TextChoices):
+        PURCHASE = "purchase", "خرید موفق محصول"
+        WALLET_TOPUP = "wallet_topup", "شارژ کیف‌پول"
+        LOW_STOCK = "low_stock", "هشدار موجودی اندک"
+        TEST = "test", "پیام آزمایشی اتصال گروه"
+
+    Error = DeliveryError
+    Status = DeliveryJob.Status
+
+    kind = models.CharField("نوع رویداد", max_length=24, choices=Kind)
+    dedup_key = models.CharField("کلید یکتای رویداد", max_length=160, unique=True)
+    chat_id = models.BigIntegerField("شناسهٔ گروه/گفت‌وگوی مقصد")
+    text = models.TextField("متن اعلان", max_length=3800)
+    order = models.ForeignKey(
+        Order,
+        on_delete=models.PROTECT,
+        related_name="admin_alerts",
+        verbose_name="سفارش مرتبط",
+        null=True,
+        blank=True,
+    )
+    wallet_topup = models.ForeignKey(
+        WalletTopUp,
+        on_delete=models.PROTECT,
+        related_name="admin_alerts",
+        verbose_name="شارژ کیف‌پول مرتبط",
+        null=True,
+        blank=True,
+    )
+    plan = models.ForeignKey(
+        "catalog.ProductPlan",
+        on_delete=models.PROTECT,
+        related_name="admin_alerts",
+        verbose_name="پلن مرتبط",
+        null=True,
+        blank=True,
+    )
+    status = models.CharField("وضعیت ارسال", max_length=16, choices=Status, default=Status.PENDING)
+    attempts = models.PositiveIntegerField("تعداد تلاش‌ها", default=0)
+    automatic_retries = models.PositiveIntegerField("تلاش مجدد خودکار", default=0)
+    available_at = models.DateTimeField("زمان آمادهٔ ارسال", default=timezone.now)
+    lease_token = models.UUIDField(null=True, blank=True)
+    lease_until = models.DateTimeField(null=True, blank=True)
+    delivered_at = models.DateTimeField("زمان تحویل", null=True, blank=True)
+    telegram_message_id = models.BigIntegerField("شناسهٔ پیام تلگرام", null=True, blank=True)
+    last_error = models.CharField("آخرین خطا", max_length=32, choices=Error, blank=True, default="")
+    last_error_at = models.DateTimeField("زمان آخرین خطا", null=True, blank=True)
+    created_at = models.DateTimeField("زمان ثبت", auto_now_add=True)
+
+    class Meta:
+        verbose_name = "لاگ اعلان خودکار گروه"
+        verbose_name_plural = "لاگ اعلان‌های خودکار گروه"
+        indexes = [
+            models.Index(
+                fields=["available_at", "id"],
+                condition=models.Q(status__in=["pending", "processing"]),
+                name="orders_admin_alert_queue_idx",
+            ),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        kind__in=["purchase", "wallet_topup", "low_stock", "test"],
+                        status__in=["pending", "processing", "delivered", "failed"],
+                        dedup_key__regex=r"\S",
+                        text__regex=r"\S",
+                    )
+                    & ~models.Q(chat_id=0)
+                ),
+                name="orders_admin_alert_valid",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.get_kind_display()} -> {self.chat_id} ({self.get_status_display()})"

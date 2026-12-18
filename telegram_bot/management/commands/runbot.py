@@ -10,6 +10,7 @@ from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
 from config.operations import logger
+from telegram_bot.alert_worker import flush_admin_alerts
 from telegram_bot.handlers import create_dispatcher
 from telegram_bot.support_worker import flush_support_notifications
 from telegram_bot.transport import make_session
@@ -90,6 +91,8 @@ class Command(BaseCommand):
                     await asyncio.sleep(3)
                     with suppress(Exception):
                         await flush_support_notifications(bot)
+                    with suppress(Exception):
+                        await flush_admin_alerts(bot)
 
             pump_task = asyncio.create_task(_support_outbox_pump())
             try:

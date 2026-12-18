@@ -13,6 +13,7 @@ from django.utils import timezone
 from catalog.models import ProductPlan, StockUnit, TOMAN_UNIT
 from catalog.selectors import get_storefront_config
 from config.operations import observe
+from .alerts import enqueue_manual_wallet_topup_alert
 from .discounts import evaluate_discount_code, lock_discount_by_raw_code
 from .models import CreditEntry, Customer, Order, PaymentReceipt
 from .payments import VerifiedPayment, _record_verified
@@ -93,6 +94,7 @@ def adjust_customer_credit(*, customer: Customer, amount, note: str, reference: 
         note=cleaned_note,
         reference=cleaned_ref,
     )
+    enqueue_manual_wallet_topup_alert(entry=entry, customer=customer, new_balance=new_balance, actor=actor)
     return entry, new_balance
 
 

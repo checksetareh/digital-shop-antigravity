@@ -31,9 +31,13 @@ class Command(BaseCommand):
         }
         roles = {
             SUPPORT: sales_read | support_ticket_rw | {"orders.view_customer"},
-            CATALOG: catalog_read | catalog_write,
+            CATALOG: catalog_read | catalog_write | {"orders.view_adminalertsettings"},
             OPERATIONS: sales_read | catalog_read | support_ticket_rw | {
                 "orders.view_supportnotification",
+                "orders.view_adminalertsettings",
+                "orders.add_adminalertsettings",
+                "orders.change_adminalertsettings",
+                "orders.view_adminalertevent",
                 "orders.retry_deliveryjob", "orders.view_ordersettlement", "orders.view_paymentreceipt",
                 "orders.view_paymentattempt", "orders.view_wallettopup", "orders.view_customer",
                 "orders.view_creditentry", "orders.add_creditentry", "orders.view_paymentgatewaysettings",

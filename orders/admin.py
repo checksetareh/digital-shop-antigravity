@@ -16,9 +16,12 @@ from django.utils.html import format_html
 from catalog.admin import PriceInput
 from catalog.models import TOMAN_UNIT
 from .admin_filters import DueReservationFilter, OrderPeriodProductFilter
+from .alerts import enqueue_test_group_alert, get_alert_runtime_config
 from .delivery import delayed_deliveries, request_redelivery
 from .gateways import get_gateway_runtime_config, toman_routing_status_label
 from .models import (
+    AdminAlertEvent,
+    AdminAlertSettings,
     CreditEntry,
     Customer,
     DeliveryJob,
@@ -861,4 +864,122 @@ class SupportNotificationAdmin(SalesReadOnlyAdmin):
     @admin.display(description="شمارهٔ تیکت")
     def ticket_number(self, obj):
         return obj.message.ticket.number
+
+
+@admin.register(AdminAlertSettings)
+class AdminAlertSettingsAdmin(admin.ModelAdmin):
+    change_form_template = "admin/orders/adminalertsettings/change_form.html"
+    readonly_fields = ("status_overview", "updated_at")
+    fieldsets = (
+        ("وضعیت کلی و اتصال گروه تلگرام", {
+            "fields": ("status_overview", "enabled", "target_chat_id", "target_chat_title"),
+            "description": (
+                "می‌توانید شناسهٔ عددی گروه تلگرام (مانند -1001234567890) را اینجا وارد کنید، یا ساده‌تر: "
+                "ربات را عضو گروه مورد نظر کنید و یکی از مدیران ربات دستور /bind_alerts را داخل گروه ارسال نماید."
+            ),
+        }),
+        ("رویدادهای فعال برای اطلاع‌رسانی در گروه", {
+            "fields": ("notify_successful_purchase", "notify_wallet_topup", "notify_low_stock"),
+        }),
+        ("تنظیم عدد دقیق هشدار موجودی اندک محصولات", {
+            "fields": ("low_stock_threshold", "updated_at"),
+        }),
+    )
+
+    @admin.display(description="خلاصهٔ وضعیت فعلی")
+    def status_overview(self, obj=None):
+        cfg = get_alert_runtime_config()
+        if not cfg.target_chat_id:
+            return "⚪ هنوز گروهی متصل نشده است (دستور /bind_alerts را داخل گروه بفرستید یا Chat ID وارد کنید)."
+        title_part = f" ({cfg.target_chat_title})" if cfg.target_chat_title else ""
+        if cfg.enabled:
+            return f"🟢 فعال · متصل به گروه {cfg.target_chat_id}{title_part} · حد موجودی اندک: {display_amount(cfg.low_stock_threshold)} عدد"
+        return f"🔴 غیرفعال (خاموش) · گروه ذخیره‌شده: {cfg.target_chat_id}{title_part}"
+
+    def has_add_permission(self, request):
+        return super().has_add_permission(request) and not AdminAlertSettings.objects.filter(pk=1).exists()
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def get_urls(self):
+        custom = [
+            path(
+                "send-test/",
+                self.admin_site.admin_view(self.send_test_alert_view),
+                name="orders_adminalertsettings_send_test",
+            ),
+        ]
+        return custom + super().get_urls()
+
+    def changelist_view(self, request, extra_context=None):
+        if AdminAlertSettings.objects.filter(pk=1).exists() and self.has_view_or_change_permission(request):
+            return redirect(reverse("admin:orders_adminalertsettings_change", args=[1]))
+        if self.has_add_permission(request):
+            return redirect(reverse("admin:orders_adminalertsettings_add"))
+        return super().changelist_view(request, extra_context)
+
+    def change_view(self, request, object_id, form_url="", extra_context=None):
+        ctx = {
+            **(extra_context or {}),
+            "can_send_test_alert": self.has_change_permission(request),
+            "send_test_alert_url": reverse("admin:orders_adminalertsettings_send_test"),
+        }
+        return super().change_view(request, object_id, form_url, extra_context=ctx)
+
+    def send_test_alert_view(self, request):
+        if request.method != "POST":
+            return HttpResponseNotAllowed(["POST"])
+        if not self.has_change_permission(request):
+            raise PermissionDenied
+        try:
+            enqueue_test_group_alert()
+            self.message_user(
+                request,
+                "پیام آزمایشی در صف ارسال ثبت شد و تا چند لحظه دیگر توسط ربات در گروه منتشر می‌شود.",
+                level=messages.SUCCESS,
+            )
+        except ValidationError as exc:
+            self.message_user(request, " ".join(exc.messages), level=messages.ERROR)
+        if AdminAlertSettings.objects.filter(pk=1).exists():
+            return redirect(reverse("admin:orders_adminalertsettings_change", args=[1]))
+        return redirect(reverse("admin:orders_adminalertsettings_changelist"))
+
+
+@admin.register(AdminAlertEvent)
+class AdminAlertEventAdmin(SalesReadOnlyAdmin):
+    list_display = (
+        "id", "kind", "chat_id", "status", "attempts", "order_link", "topup_link", "plan_display", "delivered_at",
+    )
+    list_filter = ("kind", "status")
+    list_select_related = ("order", "wallet_topup", "plan__product")
+    ordering = ("-pk",)
+    list_per_page = 50
+    show_full_result_count = False
+    search_fields = ("dedup_key__exact", "chat_id__exact", "order__number__exact", "wallet_topup__number__exact")
+    fields = readonly_fields = (
+        "id", "kind", "dedup_key", "chat_id", "status", "attempts", "automatic_retries",
+        "order_link", "topup_link", "plan_display", "text",
+        "available_at", "delivered_at", "telegram_message_id", "last_error", "last_error_at", "created_at",
+    )
+
+    @admin.display(description="سفارش مرتبط")
+    def order_link(self, obj):
+        if obj.order_id is None:
+            return "—"
+        url = reverse("admin:orders_order_change", args=[obj.order_id])
+        return format_html('<a href="{}">{}</a>', url, obj.order.number)
+
+    @admin.display(description="شارژ کیف‌پول مرتبط")
+    def topup_link(self, obj):
+        if obj.wallet_topup_id is None:
+            return "—"
+        url = reverse("admin:orders_wallettopup_change", args=[obj.wallet_topup_id])
+        return format_html('<a href="{}">{}</a>', url, obj.wallet_topup.number)
+
+    @admin.display(description="پلن مرتبط")
+    def plan_display(self, obj):
+        if obj.plan_id is None:
+            return "—"
+        return f"{obj.plan.product.name} — {obj.plan.name}"
 
