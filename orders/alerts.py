@@ -179,20 +179,26 @@ def enqueue_purchase_and_stock_alerts(*, order: Order, receipt: PaymentReceipt) 
     remaining_available: int | None = None
     plan_obj: ProductPlan | None = None
     if order.plan_id is not None:
-        remaining_available = StockUnit.objects.filter(
-            plan_id=order.plan_id,
-            status=StockUnit.Status.AVAILABLE,
-        ).count()
         plan_obj = (
             ProductPlan.objects.select_related("product__category")
             .filter(pk=order.plan_id)
             .first()
         )
+        if not order.is_manual_fulfillment:
+            remaining_available = StockUnit.objects.filter(
+                plan_id=order.plan_id,
+                status=StockUnit.Status.AVAILABLE,
+            ).count()
 
     if cfg.notify_successful_purchase:
         customer = order.customer if "customer" in order._state.fields_cache else Customer.objects.get(pk=order.customer_id)
+        heading = (
+            "👨‍💻 خرید جدید (تحویل دستی — منتظر اقدام اپراتور)"
+            if order.is_manual_fulfillment
+            else "🟢 خرید موفق جدید در فروشگاه"
+        )
         lines = [
-            "🟢 خرید موفق جدید در فروشگاه",
+            heading,
             f"شمارهٔ سفارش · {order.number}",
             f"مشتری · {_customer_badge(customer)}",
             f"محصول · {' '.join(order.product_name.split())} — {' '.join(order.plan_name.split())} ({format_persian_amount(order.duration_days)} روز)",
@@ -202,7 +208,11 @@ def enqueue_purchase_and_stock_alerts(*, order: Order, receipt: PaymentReceipt) 
             code_part = f" (کد {order.discount_code_text})" if order.discount_code_text else ""
             lines.append(f"تخفیف اعمال‌شده · {format_persian_amount(order.discount_amount)} {order.unit}{code_part}")
         lines.append(f"روش پرداخت · {_payment_method_label(order, receipt)}")
-        if remaining_available is not None:
+        if order.is_manual_fulfillment:
+            lines.append("نوع تحویل · تحویل دستی توسط اپراتور")
+            if order.customer_input:
+                lines.append(f"📝 مشخصات ارسالی مشتری · {order.customer_input}")
+        elif remaining_available is not None:
             lines.append(f"📦 موجودی آزاد باقی‌ماندهٔ این پلن · {format_persian_amount(remaining_available)} عدد")
 
         AdminAlertEvent.objects.get_or_create(
@@ -218,8 +228,10 @@ def enqueue_purchase_and_stock_alerts(*, order: Order, receipt: PaymentReceipt) 
 
     if (
         cfg.notify_low_stock
+        and not order.is_manual_fulfillment
         and remaining_available is not None
         and plan_obj is not None
+        and not plan_obj.manual_fulfillment
         and plan_obj.is_active
         and plan_obj.product.is_active
         and plan_obj.product.category.is_active

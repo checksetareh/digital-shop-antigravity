@@ -8,3 +8,73 @@
   {% endif %}
   {{ block.super }}
 {% endblock %}
+
+{% block after_field_sets %}
+  {{ block.super }}
+  {% if manual_order_obj and manual_order_obj.is_manual_fulfillment %}
+    <section class="ticket-thread-panel" aria-labelledby="manual-fulfill-heading">
+      <h2 id="manual-fulfill-heading">👨‍💻 پنل اقدام اپراتور برای سفارش تحویل دستی</h2>
+      <p class="fin-panel__hint">
+        وضعیت فعلی تحویل دستی: <strong>{{ manual_order_obj.get_manual_fulfillment_status_display }}</strong>
+      </p>
+
+      {% if manual_order_obj.customer_input %}
+        <div style="margin: 12px 0; padding: 12px 14px; border-radius: 8px; background: rgba(15, 118, 110, 0.08); border: 1px solid rgba(15, 118, 110, 0.25);">
+          <div style="font-weight: 600; margin-bottom: 6px;">
+            📝 {{ manual_order_obj.customer_input_prompt_snapshot|default:"اطلاعات اکانت ارسالی مشتری" }}
+          </div>
+          <pre style="margin: 0; white-space: pre-wrap; font-family: inherit;">{{ manual_order_obj.customer_input }}</pre>
+        </div>
+      {% endif %}
+
+      {% if can_fulfill_manual_order and manual_order_obj.status == "confirmed" and manual_order_obj.manual_fulfillment_status != "refunded" %}
+        <div style="margin-top: 16px;">
+          <label for="id_manual_delivery_note" style="display:block; font-weight:600; margin-bottom:6px;">
+            {% if manual_order_obj.manual_fulfillment_status == "delivered" %}
+              🔄 ارسال مجدد / بروزرسانی پیام تحویل به تلگرام مشتری:
+            {% else %}
+              ✅ متن یا اطلاعات تکمیل سفارش برای ارسال به تلگرام مشتری:
+            {% endif %}
+          </label>
+          <textarea id="id_manual_delivery_note" name="delivery_note" form="manual-order-deliver-form" rows="4" maxlength="3500" style="width:100%; max-width:680px;" placeholder="مثال: اشتراک درخواستی روی اکانت شما فعال شد. جزئیات و نکات استفاده…">{{ manual_order_obj.manual_delivery_note }}</textarea>
+          <div style="margin-top: 10px;">
+            <button type="submit" form="manual-order-deliver-form" class="fin-btn fin-btn--primary">
+              📦 ثبت تکمیل سفارش و ارسال آنی در تلگرام مشتری
+            </button>
+          </div>
+        </div>
+
+        {% if manual_order_obj.manual_fulfillment_status == "waiting" %}
+          <hr style="margin: 20px 0; opacity: 0.25;">
+          <div>
+            <label for="id_manual_refund_reason" style="display:block; font-weight:600; margin-bottom:6px;">
+              ↩️ در صورت عدم امکان انجام سفارش (لغو و بازگشت کامل وجه به کیف‌پول مشتری):
+            </label>
+            <input id="id_manual_refund_reason" type="text" name="refund_reason" form="manual-order-refund-form" maxlength="500" style="width:100%; max-width:680px;" placeholder="علت لغو (مثلاً: ایمیل واردشده اشتباه یا دارای اشتراک فعال قبلی است)">
+            <div style="margin-top: 10px;">
+              <button type="submit" form="manual-order-refund-form" class="fin-btn">
+                ↩️ لغو سفارش و بازگشت وجه به کیف‌پول مشتری
+              </button>
+            </div>
+          </div>
+        {% endif %}
+      {% endif %}
+    </section>
+  {% endif %}
+{% endblock %}
+
+{% block content %}
+  {{ block.super }}
+  {% if manual_order_obj and can_fulfill_manual_order %}
+    <form id="manual-order-deliver-form" method="post" action="{{ manual_fulfill_url }}" style="display:none;">
+      {% csrf_token %}
+      <input type="hidden" name="fulfill_token" value="{{ manual_fulfill_token }}">
+      <input type="hidden" name="action" value="deliver">
+    </form>
+    <form id="manual-order-refund-form" method="post" action="{{ manual_fulfill_url }}" style="display:none;">
+      {% csrf_token %}
+      <input type="hidden" name="fulfill_token" value="{{ manual_fulfill_token }}">
+      <input type="hidden" name="action" value="refund">
+    </form>
+  {% endif %}
+{% endblock %}

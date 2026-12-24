@@ -16,7 +16,7 @@ from orders.discounts import DiscountQuote
 from orders.services import get_or_update_customer
 from orders.wallet import InsufficientCredit, confirmed_toman_balance, purchase_with_wallet
 from orders.wallet_topups import can_topup_wallet
-from . import discount_checkout, wallet_topup
+from . import customer_input_checkout, discount_checkout, wallet_topup
 from .catalog import (
     CatalogMenu,
     HOME,
@@ -94,7 +94,7 @@ def attach_wallet_option(
 ) -> CatalogMenu:
     """Decorate an in-stock private plan summary with live wallet balance or free coupon CTA."""
     selection = menu.selection
-    if selection is None or selection.available_count <= 0:
+    if selection is None or not selection.is_purchasable:
         return menu
     if selection.quoted_price is not None and selection.price != selection.quoted_price:
         return menu
@@ -173,10 +173,14 @@ def handle_wallet_callback(
         plan = selectors.get_sellable_plans().filter(pk=plan_id).first()
         if plan is None:
             return render_zibal_notice("این پلن یا محصول آن اکنون در دسترس نیست.", HOME)
-        if plan.available_count <= 0:
+        if not plan.manual_fulfillment and plan.available_count <= 0:
             return render_zibal_notice("موجودی این پلن به پایان رسیده است.", cancel_target)
         if plan.price != quoted_price:
             return render_zibal_notice("قیمت این پلن تغییر کرده است. خلاصهٔ پلن را دوباره باز کنید.", cancel_target)
+
+        saved_cust_input = customer_input_checkout.get_saved_customer_input(bot_id, user.id, plan.pk)
+        if plan.requires_customer_input and not saved_cust_input:
+            return render_zibal_notice("ابتدا مشخصات اکانت خود را در خلاصهٔ پلن ثبت کنید.", cancel_target)
 
         quote, expiry_notice = discount_checkout.get_active_discount_quote(
             bot_id=bot_id, user=user, message_id=message_id, plan_id=plan_id,
@@ -212,6 +216,8 @@ def handle_wallet_callback(
             f"محصول · {' '.join(plan.product.name.split())}",
             f"پلن · {' '.join(plan.name.split())} ({_number(plan.duration_days)} روز)",
         ]
+        if saved_cust_input:
+            detail_lines.append(f"مشخصات اکانت شما · {saved_cust_input}")
         if quote is not None:
             detail_lines.extend([
                 f"قیمت پایه · {_number(plan.price)} {TOMAN_UNIT}",
@@ -263,6 +269,7 @@ def handle_wallet_callback(
         customer = get_or_update_customer(
             telegram_id=user.id, display_name=user.full_name, username=user.username,
         )
+        saved_cust_input = customer_input_checkout.get_saved_customer_input(bot_id, user.id, plan_id)
         attempt_key = f"wallet:{bot_id}:{user.id}:{plan_id}:{nonce}"
         try:
             result = purchase_with_wallet(
@@ -271,6 +278,7 @@ def handle_wallet_callback(
                 quoted_price=quoted_price,
                 attempt_key=attempt_key,
                 discount_code=applied_code,
+                customer_input=saved_cust_input,
             )
         except InsufficientCredit as exc:
             shortage = max(Decimal(0), exc.required - exc.balance)
@@ -284,6 +292,7 @@ def handle_wallet_callback(
             return render_zibal_notice(" ".join(exc.messages), cancel_target)
 
         discount_checkout.clear_active_coupon(bot_id, user.id, message_id)
+        customer_input_checkout.clear_saved_customer_input(bot_id, user.id, plan_id)
         order = result.order
         title = "✅ سفارش رایگان با کد تخفیف ثبت شد" if order.amount == 0 and order.discount_amount else "✅ خرید با کیف‌پول انجام شد"
         receipt_parts = [
@@ -291,6 +300,8 @@ def handle_wallet_callback(
             f"محصول · {' '.join(order.product_name.split())}",
             f"پلن · {' '.join(order.plan_name.split())} ({_number(order.duration_days)} روز)",
         ]
+        if order.customer_input:
+            receipt_parts.append(f"مشخصات اکانت شما · {order.customer_input}")
         if order.discount_amount:
             receipt_parts.append(
                 f"تخفیف اعمال‌شده · {_number(order.discount_amount)} {order.unit}"
@@ -299,7 +310,11 @@ def handle_wallet_callback(
         receipt_parts.append(f"مبلغ پرداخت‌شده · {_number(order.amount)} {order.unit}")
         if selectors.get_storefront_config().store_credit_enabled or order.amount > 0:
             receipt_parts.append(f"اعتبار باقی‌مانده · {_number(result.remaining_balance)} {TOMAN_UNIT}")
-        delivery_note = "📦 سفارش شما در صف تحویل قرار گرفت و محتوای آن در همین گفت‌وگو ارسال می‌شود."
+        delivery_note = (
+            "👨‍💻 سفارش شما ثبت شد و توسط اپراتور انجام و نتیجه در همین گفت‌وگو برایتان ارسال خواهد شد."
+            if order.is_manual_fulfillment
+            else "📦 سفارش شما در صف تحویل قرار گرفت و محتوای آن در همین گفت‌وگو ارسال می‌شود."
+        )
         text = _message(title, "\n".join(receipt_parts), delivery_note)
         rows = [
             [_button("🧾 جزئیات این خرید", f"{PURCHASES}:detail:{order.pk}:1")],

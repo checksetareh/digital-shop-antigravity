@@ -17,7 +17,7 @@ from catalog import selectors
 from catalog.models import StockUnit, StorefrontButton
 from catalog.validators import is_valid_https_url, is_valid_telegram_support_url
 from orders.loyalty import get_loyalty_runtime_config
-from orders.models import CreditEntry, Customer, DeliveryJob
+from orders.models import CreditEntry, Customer, DeliveryJob, Order
 from orders.selectors import confirmed_purchases
 from orders.wallet_topups import can_topup_wallet
 
@@ -59,6 +59,13 @@ class PlanSelection:
     quoted_price: int | None
     available_count: int = 0
     stars_price: int | None = None
+    manual_fulfillment: bool = False
+    requires_customer_input: bool = False
+    customer_input_prompt: str = ""
+
+    @property
+    def is_purchasable(self) -> bool:
+        return self.manual_fulfillment or self.available_count > 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,9 +292,14 @@ def _purchase_status(order):
     else:
         payment = "پرداخت تأیید شد"
     job = getattr(order, "delivery_job", None)
-    delivery = job.get_status_display() if job else "سابقهٔ تحویل ثبت نشده است"
-    if job and job.status == DeliveryJob.Status.DELIVERED:
-        delivery += " · دریافت دوباره"
+    if order.is_manual_fulfillment and order.manual_fulfillment_status == Order.ManualFulfillmentStatus.WAITING_OPERATOR:
+        delivery = "منتظر انجام توسط اپراتور"
+    elif order.is_manual_fulfillment and order.manual_fulfillment_status == Order.ManualFulfillmentStatus.REFUNDED:
+        delivery = "لغو و بازگشت وجه به کیف‌پول"
+    else:
+        delivery = job.get_status_display() if job else "سابقهٔ تحویل ثبت نشده است"
+        if job and job.status == DeliveryJob.Status.DELIVERED:
+            delivery += " · دریافت دوباره"
     status = f"{payment} · {delivery}"
     if order.payment_unknown or order.has_review_receipt:
         status += " · نیازمند بررسی مالی"
@@ -340,6 +352,14 @@ def _purchase_detail(order, page_number, notice=""):
     if order.discount_amount:
         code_suffix = f" ({order.discount_code_text})" if order.discount_code_text else ""
         lines.append(f"تخفیف · {_number(order.discount_amount)} {order.unit}{code_suffix}")
+    if order.customer_input:
+        lines.append(f"مشخصات ثبت‌شدهٔ شما · {order.customer_input}")
+    if (
+        order.is_manual_fulfillment
+        and order.manual_fulfillment_status == Order.ManualFulfillmentStatus.REFUNDED
+        and order.manual_delivery_note
+    ):
+        lines.append(f"علت لغو · {order.manual_delivery_note}")
     settlement = getattr(order, "settlement", None)
     if settlement is not None:
         lines.append(f"مبلغ پرداخت‌شده · {_number(settlement.amount)} {order.unit}")
@@ -402,6 +422,15 @@ def _compact_link(kind, *values):
     return f"catalog:{kind}" + ".".join(b62_encode(value) for value in values)
 
 
+def _product_button_availability(product) -> str:
+    has_manual = getattr(product, "has_manual_plan", False)
+    if has_manual:
+        if product.available_count > 0:
+            return f"{_number(product.available_count)} عدد + تحویل دستی"
+        return "تحویل دستی"
+    return _stock_label(product.available_count)
+
+
 def _product_rows(products, origin):
     rows = []
     for product in products:
@@ -409,7 +438,7 @@ def _product_rows(products, origin):
             link = origin.selection(product.pk, plan_id=product.first_plan_id, price=product.plan_price)
         else:
             link = origin.selection(product.pk)
-        rows.append([_button(f"{_shorten(product.name, 48)} · {_stock_label(product.available_count)}", link)])
+        rows.append([_button(f"{_shorten(product.name, 48)} · {_product_button_availability(product)}", link)])
     return rows
 
 
@@ -547,8 +576,11 @@ def expired_search():
 
 
 def _delivery_methods(plans):
+    has_manual = any(getattr(plan, "manual_fulfillment", False) for plan in plans)
     kinds = {kind for plan in plans for kind in plan.delivery_kinds}
     labels = [label for kind, label in StockUnit.Kind.choices if kind in kinds]
+    if has_manual:
+        labels.append("انجام توسط اپراتور")
     return "روش دریافت · " + " یا ".join(labels) + " در گفت‌وگوی خصوصی" if labels else ""
 
 
@@ -568,12 +600,22 @@ def _summary(plan, store_page, plan_page, quoted_price=None):
     title = "🧾 خلاصهٔ انتخاب"
     name_prefix = title + "\n\nمحصول · "
     guide = _guide_preview(plan)
+    is_manual = bool(getattr(plan, "manual_fulfillment", False))
+    req_input = bool(getattr(plan, "requires_customer_input", False))
+    input_prompt = plan.effective_customer_input_prompt if req_input else ""
+    stock_or_mode_line = (
+        "👨‍💻 وضعیت سفارش · فعال (تحویل دستی توسط اپراتور)"
+        if is_manual
+        else _stock_heading(plan.available_count)
+    )
+    input_info_line = f"📝 اطلاعات لازم هنگام خرید · {input_prompt}" if req_input else ""
     text = _message(
         title, "محصول · " + plan.product.name,
         _shorten(" ".join(plan.product.description.split()), 200),
         f"پلن · {plan.name}\nمدت · {_number(plan.duration_days)} روز\n"
-        f"قیمت · {_number(plan.price)} {plan.PRICE_UNIT}\n{_stock_heading(plan.available_count)}",
+        f"قیمت · {_number(plan.price)} {plan.PRICE_UNIT}\n{stock_or_mode_line}",
         "قیمت این پلن تغییر کرده است." if changed else "",
+        input_info_line,
         _delivery_methods([plan]), f"راهنمای فعال‌سازی · {guide}" if guide else "",
     )
     bold = MessageEntity(type="bold", offset=_text_length(name_prefix), length=_text_length(plan.product.name))
@@ -581,7 +623,17 @@ def _summary(plan, store_page, plan_page, quoted_price=None):
         text,
         InlineKeyboardMarkup(inline_keyboard=[_navigation(back)]),
         [bold],
-        PlanSelection(plan.pk, plan.price, back, quoted_price, plan.available_count, plan.stars_price),
+        PlanSelection(
+            plan.pk,
+            plan.price,
+            back,
+            quoted_price,
+            plan.available_count,
+            plan.stars_price,
+            manual_fulfillment=is_manual,
+            requires_customer_input=req_input,
+            customer_input_prompt=input_prompt,
+        ),
     )
 
 
@@ -610,7 +662,8 @@ def _product(product_id, store_page, plan_page=0, *, quoted_plan_id=None, quoted
             # Show the distinguishing suffix when long names share a prefix.
             suffix = name if name == plan.name else "…" + plan.name[-16:]
             name = f"{_number(position)}. {suffix}"
-        terms = f"{_number(plan.duration_days)} روزه · {_number(plan.price)} {plan.PRICE_UNIT} · {_stock_label(plan.available_count)}"
+        plan_avail = "تحویل دستی" if getattr(plan, "manual_fulfillment", False) else _stock_label(plan.available_count)
+        terms = f"{_number(plan.duration_days)} روزه · {_number(plan.price)} {plan.PRICE_UNIT} · {plan_avail}"
         label = f"{name} · {terms}"
         if _text_length(label) > 46 or name != plan.name:
             # Telegram buttons cannot wrap. Also show wide choices as wrapping message text.
@@ -620,7 +673,8 @@ def _product(product_id, store_page, plan_page=0, *, quoted_plan_id=None, quoted
     rows.append(_navigation(store_page.link()))
     product = plans[0].product
     total = sum(plan.available_count for plan in plans)
-    offered = [plan for plan in plans if plan.available_count] or plans
+    any_manual = any(getattr(plan, "manual_fulfillment", False) for plan in plans)
+    offered = [plan for plan in plans if (getattr(plan, "manual_fulfillment", False) or plan.available_count)] or plans
     title = f"📦 {product.name}"
     price = _term_range([plan.price for plan in offered], plans[0].PRICE_UNIT)
     duration = _term_range([plan.duration_days for plan in offered], "روز")
@@ -632,9 +686,15 @@ def _product(product_id, store_page, plan_page=0, *, quoted_plan_id=None, quoted
             guide = f"راهنمای فعال‌سازی · {common}"
     elif any(guides):
         guide = "برای دیدن راهنمای فعال‌سازی، پلن دلخواهت را انتخاب کن."
+    if any_manual and total == 0:
+        avail_heading = "👨‍💻 نحوهٔ سفارش · فعال (تحویل دستی توسط اپراتور)"
+    elif any_manual:
+        avail_heading = f"{_stock_heading(total)} + پلن تحویل دستی"
+    else:
+        avail_heading = _stock_heading(total)
     text = _message(
         title, _shorten(" ".join(product.description.split()), 200),
-        f"قیمت · {price}\nمدت · {duration}\n{_stock_heading(total)}",
+        f"قیمت · {price}\nمدت · {duration}\n{avail_heading}",
         _delivery_methods(plans), guide, "\n\n".join(long_choices), _page_label(page),
     )
     bold = MessageEntity(type="bold", offset=0, length=_text_length(title))

@@ -21,6 +21,7 @@ TOMAN_UNIT = "تومان"
 DEFAULT_STOREFRONT_TAGLINE = "اشتراک‌های هوش مصنوعی و محصولات دیجیتال"
 DEFAULT_STOREFRONT_WELCOME = "برای دیدن قیمت و مدت، محصول دلخواهت را انتخاب کن."
 DEFAULT_EMPTY_CATALOG_MESSAGE = "فعلاً محصولی برای نمایش نداریم"
+DEFAULT_CUSTOMER_INPUT_PROMPT = "لطفاً ایمیل، آیدی یا مشخصات اکانت خود را جهت فعال‌سازی وارد کنید:"
 DEFAULT_FORCED_JOIN_MESSAGE = (
     "برای استفاده از امکانات ربات، ابتدا در کانال‌ها و گروه‌های زیر عضو شوید "
     "و سپس دکمهٔ «✅ عضو شدم / بررسی عضویت» را بزنید."
@@ -152,6 +153,33 @@ class ProductPlan(CatalogRecord):
         help_text="اختیاری؛ در صورت خالی‌بودن و فعال‌بودن نرخ تبدیل استارز در تنظیمات درگاه‌ها، خودکار از قیمت تومانی محاسبه می‌شود.",
     )
     activation_guide = models.TextField("راهنمای مشترک فعال‌سازی", blank=True)
+    manual_fulfillment = models.BooleanField(
+        "تحویل دستی توسط اپراتور (بدون نیاز به انبار کد)",
+        default=False,
+        db_default=False,
+        help_text=(
+            "با فعال‌سازی، این پلن نیازی به ثبت «واحد موجودی» ندارد و پس از پرداخت مشتری، سفارش در صف «انجام توسط اپراتور» "
+            "در پنل وب و ربات قرار می‌گیرد."
+        ),
+    )
+    requires_customer_input = models.BooleanField(
+        "دریافت اطلاعات اکانت از مشتری هنگام خرید",
+        default=False,
+        db_default=False,
+        help_text=(
+            "با فعال‌سازی، ربات پیش از پرداخت از مشتری می‌خواهد مشخصات اکانت خود (مانند ایمیل، نام کاربری یا شماره) را وارد کند."
+        ),
+    )
+    customer_input_prompt = models.CharField(
+        "متن درخواستی از مشتری هنگام خرید",
+        max_length=300,
+        blank=True,
+        default="",
+        db_default="",
+        help_text=(
+            f"اختیاری؛ راهنمایی که هنگام دریافت اطلاعات به مشتری نمایش داده می‌شود (پیش‌فرض: {DEFAULT_CUSTOMER_INPUT_PROMPT})."
+        ),
+    )
 
     objects = ProductPlanQuerySet.as_manager()
 
@@ -170,7 +198,21 @@ class ProductPlan(CatalogRecord):
                 condition=models.Q(stars_price__isnull=True) | models.Q(stars_price__gte=1),
                 name="catalog_plan_stars_positive",
             ),
+            models.CheckConstraint(
+                condition=~models.Q(requires_customer_input=True, manual_fulfillment=False),
+                name="catalog_plan_input_implies_manual",
+            ),
         ]
+
+    @property
+    def effective_customer_input_prompt(self) -> str:
+        return (self.customer_input_prompt or "").strip() or DEFAULT_CUSTOMER_INPUT_PROMPT
+
+    def clean(self):
+        super().clean()
+        self.customer_input_prompt = " ".join((self.customer_input_prompt or "").split())
+        if self.requires_customer_input:
+            self.manual_fulfillment = True
 
     def __str__(self):
         return f"{self.product.name} — {self.name}"

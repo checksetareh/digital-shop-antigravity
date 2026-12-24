@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import F, Q
+from django.db.models import Exists, F, OuterRef, Q
 from django.db.models.functions import Now
 from django.views.decorators.debug import sensitive_variables
 
@@ -78,12 +78,27 @@ def _current_attempt(lease):
 def _verified_sales(jobs):
     # Read the owner recorded by the successful payment as well as the current
     # order owner. Only a Telegram user ID can be a private destination.
-    return jobs.filter(
-        order__status=Order.Status.CONFIRMED, order__customer__telegram_id__gt=0,
-        order__payment_receipts__outcome=PaymentReceipt.Outcome.APPLIED,
-        order__payment_receipts__reported_customer_id=F("order__customer_id"),
+    auto_stock_q = Q(
+        order__is_manual_fulfillment=False,
         order__stock_unit__status=StockUnit.Status.SOLD,
         order__stock_unit__plan_id=F("order__plan_id"),
+    )
+    manual_ready_q = Q(
+        order__is_manual_fulfillment=True,
+        order__manual_fulfillment_status=Order.ManualFulfillmentStatus.DELIVERED,
+    ) & ~Q(order__manual_delivery_note="")
+    has_applied_receipt = Exists(
+        PaymentReceipt.objects.filter(
+            order_id=OuterRef("order_id"),
+            outcome=PaymentReceipt.Outcome.APPLIED,
+            reported_customer_id=OuterRef("order__customer_id"),
+        )
+    )
+    return jobs.filter(
+        auto_stock_q | manual_ready_q,
+        has_applied_receipt,
+        order__status=Order.Status.CONFIRMED,
+        order__customer__telegram_id__gt=0,
     )
 
 
@@ -91,19 +106,31 @@ def _verified_sales(jobs):
 def load_delivery(lease: DeliveryLease) -> DeliveryData | None:
     current = _current_attempt(lease)
     row = _verified_sales(current).values_list(
-        "order__customer__telegram_id", "order__number",
-        "order__stock_unit__ciphertext", "order__stock_unit__plan__activation_guide",
+        "order__customer__telegram_id",
+        "order__number",
+        "order__is_manual_fulfillment",
+        "order__manual_delivery_note",
+        "order__plan__activation_guide",
+        "order__stock_unit__ciphertext",
+        "order__stock_unit__plan__activation_guide",
     ).first()
     if row is None:
         if current.exists():
             raise InvalidDelivery()
         return None
-    chat_id, number, ciphertext, guide = row
+    chat_id, number, is_manual, manual_note, order_plan_guide, ciphertext, stock_plan_guide = row
+    if is_manual:
+        payload = (manual_note or "").strip()
+        if not payload:
+            raise InvalidDelivery()
+        return DeliveryData(chat_id, number, payload, order_plan_guide or "")
+    if not ciphertext:
+        raise InvalidDelivery()
     try:
         payload = open_payload(ciphertext)
     except ValidationError:
         raise InvalidDelivery() from None
-    return DeliveryData(chat_id, number, payload, guide)
+    return DeliveryData(chat_id, number, payload, stock_plan_guide or "")
 
 
 def finish_delivery(lease: DeliveryLease, message_id: int) -> bool:

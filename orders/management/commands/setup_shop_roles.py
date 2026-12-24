@@ -35,7 +35,10 @@ class Command(BaseCommand):
             "orders.add_supportmessage",
         }
         roles = {
-            SUPPORT: sales_read | support_ticket_rw | {"orders.view_customer"},
+            SUPPORT: sales_read | support_ticket_rw | {
+                "orders.view_customer",
+                "orders.fulfill_manual_order",
+            },
             CATALOG: catalog_read | catalog_write | {
                 "catalog.delete_requiredjointarget",
                 "orders.view_adminalertsettings",
@@ -43,6 +46,7 @@ class Command(BaseCommand):
                 "orders.view_broadcastcampaign",
             },
             OPERATIONS: sales_read | catalog_read | support_ticket_rw | join_target_manage | {
+                "orders.fulfill_manual_order",
                 "orders.view_supportnotification",
                 "orders.view_adminalertsettings",
                 "orders.add_adminalertsettings",

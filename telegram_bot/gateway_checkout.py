@@ -29,7 +29,7 @@ from orders.wallet_topups import (
     has_applied_topup_credit,
     validate_stars_topup_pre_checkout,
 )
-from . import discount_checkout
+from . import customer_input_checkout, discount_checkout
 from .catalog import (
     ACCOUNT,
     CatalogMenu,
@@ -105,7 +105,7 @@ def attach_gateway_options(
 ) -> CatalogMenu:
     """Add unified Toman payment button and/or Telegram Stars button to an in-stock paid summary."""
     selection = menu.selection
-    if selection is None or selection.available_count <= 0:
+    if selection is None or not selection.is_purchasable:
         return menu
     if selection.quoted_price is not None and selection.price != selection.quoted_price:
         return menu
@@ -147,6 +147,8 @@ def _render_toman_invoice_menu(order: Order, attempt: PaymentAttempt, url: str, 
         f"محصول · {' '.join(order.product_name.split())}",
         f"پلن · {' '.join(order.plan_name.split())} ({_number(order.duration_days)} روز)",
     ]
+    if order.customer_input:
+        details.append(f"مشخصات اکانت شما · {order.customer_input}")
     if order.discount_amount:
         details.append(
             f"کد تخفیف · {order.discount_code_text} (−{_number(order.discount_amount)} {order.unit})"
@@ -200,13 +202,16 @@ def prepare_toman_checkout_sync(
             telegram_id=user.id, display_name=user.full_name, username=user.username,
         )
         applied_code = quote.code if quote is not None else None
+        saved_cust_input = customer_input_checkout.get_saved_customer_input(bot_id, user.id, plan_id)
         order, attempt, url = start_toman_gateway_checkout(
             customer=customer,
             plan_id=plan_id,
             quoted_price=quoted_price,
             discount_code=applied_code,
+            customer_input=saved_cust_input,
         )
         discount_checkout.clear_active_coupon(bot_id, user.id, message_id)
+        customer_input_checkout.clear_saved_customer_input(bot_id, user.id, plan_id)
         return _render_toman_invoice_menu(order, attempt, url, back_cb)
     except ValidationError as exc:
         return render_zibal_notice(" ".join(exc.messages), HOME)
@@ -241,14 +246,17 @@ def prepare_stars_checkout_sync(
             telegram_id=user.id, display_name=user.full_name, username=user.username,
         )
         applied_code = quote.code if quote is not None else None
+        saved_cust_input = customer_input_checkout.get_saved_customer_input(bot_id, user.id, plan_id)
         order, attempt, payload = start_stars_checkout(
             bot_id=bot_id,
             customer=customer,
             plan_id=plan_id,
             quoted_price=quoted_price,
             discount_code=applied_code,
+            customer_input=saved_cust_input,
         )
         discount_checkout.clear_active_coupon(bot_id, user.id, message_id)
+        customer_input_checkout.clear_saved_customer_input(bot_id, user.id, plan_id)
 
         stars_amount = int(attempt.expected_amount)
         title = "⭐ صورتحساب Telegram Stars ارسال شد"
@@ -427,10 +435,15 @@ def run_stars_successful_payment_sync(
         if attempt is not None:
             attempt.order.refresh_from_db()
             if attempt.order.status == Order.Status.CONFIRMED:
+                follow_up = (
+                    "👨‍💻 سفارش شما ثبت شد و توسط اپراتور انجام و نتیجه در همین گفت‌وگو برایتان ارسال خواهد شد."
+                    if attempt.order.is_manual_fulfillment
+                    else "📦 سفارش شما در صف تحویل ثبت شد و محتوای آن در همین گفت‌وگو ارسال می‌شود."
+                )
                 text = (
                     f"✅ پرداخت استارز با موفقیت تأیید شد!\n"
                     f"شمارهٔ سفارش · {attempt.order.number}\n\n"
-                    f"📦 سفارش شما در صف تحویل ثبت شد و محتوای آن در همین گفت‌وگو ارسال می‌شود."
+                    f"{follow_up}"
                 )
                 return StarsPaymentNotification(text=text)
         return StarsPaymentNotification(text="پرداخت شما دریافت شد و در حال بررسی است.")

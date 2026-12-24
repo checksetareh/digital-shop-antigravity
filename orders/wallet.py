@@ -10,14 +10,20 @@ from django.core.exceptions import ValidationError
 from django.db.models import Sum
 from django.utils import timezone
 
-from catalog.models import ProductPlan, StockUnit, TOMAN_UNIT
+from catalog.models import DEFAULT_CUSTOMER_INPUT_PROMPT, ProductPlan, StockUnit, TOMAN_UNIT
 from catalog.selectors import get_storefront_config
 from config.operations import observe
 from .alerts import enqueue_manual_wallet_topup_alert
 from .discounts import evaluate_discount_code, lock_discount_by_raw_code
 from .models import CreditEntry, Customer, Order, PaymentReceipt
 from .payments import VerifiedPayment, _record_verified
-from .reservations import OutOfStock, ReservationBusy, _plan_snapshot_with_hierarchy, _short_transaction
+from .reservations import (
+    OutOfStock,
+    ReservationBusy,
+    _plan_snapshot_full,
+    _short_transaction,
+    clean_customer_account_input,
+)
 
 
 class WalletDisabled(ValidationError):
@@ -107,6 +113,7 @@ def purchase_with_wallet(
     quoted_price=None,
     attempt_key: str,
     discount_code: str | None = None,
+    customer_input: str = "",
 ) -> WalletPurchaseResult:
     """Atomically debit wallet credit, allocate a stock unit, settle the order, and enqueue delivery."""
     if not isinstance(attempt_key, str) or not 0 < len(attempt_key.strip()) <= 128 or attempt_key != attempt_key.strip():
@@ -133,7 +140,19 @@ def purchase_with_wallet(
     plan = ProductPlan.objects.only("id").filter(pk=plan_id).first()
     if plan is None:
         raise ValidationError("این پلن قابل فروش نیست.")
-    product_name, plan_name, duration_days, base_price, product_id, category_id = _plan_snapshot_with_hierarchy(plan)
+    (
+        product_name,
+        plan_name,
+        duration_days,
+        base_price,
+        product_id,
+        category_id,
+        is_manual,
+        requires_input,
+        input_prompt,
+    ) = _plan_snapshot_full(plan)
+    cleaned_input = clean_customer_account_input(customer_input, required=bool(requires_input))
+    prompt_snap = ((input_prompt or "").strip() or DEFAULT_CUSTOMER_INPUT_PROMPT) if requires_input else ""
     if quoted_price is not None:
         cleaned_quote = Order._meta.get_field("amount").clean(quoted_price, None)
         if cleaned_quote != base_price:
@@ -165,12 +184,14 @@ def purchase_with_wallet(
     if current_balance < final_price:
         raise InsufficientCredit(balance=current_balance, required=final_price)
 
-    free = StockUnit.objects.filter(plan_id=plan_id, status=StockUnit.Status.AVAILABLE)
-    unit = free.select_for_update(skip_locked=True).only("pk").order_by("pk").first()
-    if unit is None:
-        if free.exists():
-            raise ReservationBusy()
-        raise OutOfStock()
+    unit = None
+    if not is_manual:
+        free = StockUnit.objects.filter(plan_id=plan_id, status=StockUnit.Status.AVAILABLE)
+        unit = free.select_for_update(skip_locked=True).only("pk").order_by("pk").first()
+        if unit is None:
+            if free.exists():
+                raise ReservationBusy()
+            raise OutOfStock()
 
     now = timezone.now()
     order = Order.objects.create(
@@ -185,13 +206,17 @@ def purchase_with_wallet(
         discount_amount=discount_amount,
         discount_code=applied_discount,
         discount_code_text=applied_code_text,
+        is_manual_fulfillment=bool(is_manual),
+        customer_input=cleaned_input,
+        customer_input_prompt_snapshot=prompt_snap,
         unit=TOMAN_UNIT,
         placed_at=now,
         reserved_until=now + timedelta(minutes=settings.RESERVATION_TTL_MINUTES),
     )
-    unit.order = order
-    unit.status = StockUnit.Status.RESERVED
-    unit.save(update_fields=["order", "status"])
+    if unit is not None:
+        unit.order = order
+        unit.status = StockUnit.Status.RESERVED
+        unit.save(update_fields=["order", "status"])
 
     ledger_ref = f"wallet-order:{order.number}"
     if final_price > 0:

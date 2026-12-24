@@ -189,7 +189,18 @@ class ProductPlanInline(admin.StackedInline):
     extra = 0
     can_delete = False
     show_change_link = True
-    fields = ("name", "price", "stars_price", "duration_days", "activation_guide", "is_active", "sort_order")
+    fields = (
+        "name",
+        "price",
+        "stars_price",
+        "duration_days",
+        "manual_fulfillment",
+        "requires_customer_input",
+        "customer_input_prompt",
+        "activation_guide",
+        "is_active",
+        "sort_order",
+    )
     ordering = ("sort_order", "pk")
 
 
@@ -250,20 +261,39 @@ class PlanStockChangeList(ChangeList):
 class ProductPlanAdmin(CatalogAdmin):
     form = ProductPlanAdminForm
     list_display = (
-        "name", "product", "price", "duration_days", "status_badge", "sort_order",
+        "name", "product", "price", "duration_days", "fulfillment_mode_label", "status_badge", "sort_order",
         "updated_at",
     )
     search_fields = ("name", "product__name", "product__slug")
-    list_filter = (ArchiveStatusFilter, LowStockFilter, "product", "product__category")
+    list_filter = (ArchiveStatusFilter, LowStockFilter, "manual_fulfillment", "requires_customer_input", "product", "product__category")
     list_per_page = 50
     list_select_related = ("product",)
     ordering = ("sort_order", "pk")
     autocomplete_fields = ("product",)
     fields = (
-        "product", "name", "price", "stars_price", "duration_days", "activation_guide", "is_active", "sort_order",
-        "created_at", "updated_at",
+        "product",
+        "name",
+        "price",
+        "stars_price",
+        "duration_days",
+        "manual_fulfillment",
+        "requires_customer_input",
+        "customer_input_prompt",
+        "activation_guide",
+        "is_active",
+        "sort_order",
+        "created_at",
+        "updated_at",
     )
     actions = ("archive_selected", "restore_selected")
+
+    @admin.display(description="روش تحویل", ordering="manual_fulfillment")
+    def fulfillment_mode_label(self, obj):
+        if obj.requires_customer_input:
+            return "تحویل دستی + دریافت اکانت مشتری"
+        if obj.manual_fulfillment:
+            return "تحویل دستی اپراتور"
+        return "تحویل آنی از انبار"
 
     def get_changelist(self, request, **kwargs):
         return PlanStockChangeList

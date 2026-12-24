@@ -156,6 +156,12 @@ class Order(models.Model):
         CANCELLED = "cancelled", "لغوشده"
         EXPIRED = "expired", "منقضی"
 
+    class ManualFulfillmentStatus(models.TextChoices):
+        NONE = "none", "تحویل خودکار از انبار"
+        WAITING_OPERATOR = "waiting", "منتظر انجام توسط اپراتور"
+        DELIVERED = "delivered", "انجام و ارسال شد"
+        REFUNDED = "refunded", "لغو و بازگشت وجه به کیف‌پول"
+
     customer = models.ForeignKey(Customer, on_delete=models.PROTECT, related_name="orders", verbose_name="مشتری")
     plan = models.ForeignKey("catalog.ProductPlan", on_delete=models.PROTECT, null=True, blank=True)
     attempt_key = models.CharField(max_length=128, null=True, blank=True)
@@ -178,11 +184,54 @@ class Order(models.Model):
         blank=True,
     )
     discount_code_text = models.CharField("کد تخفیف ثبت‌شده", max_length=40, blank=True, default="", db_default="")
+    is_manual_fulfillment = models.BooleanField(
+        "تحویل دستی اپراتور",
+        default=False,
+        db_default=False,
+    )
+    customer_input_prompt_snapshot = models.CharField(
+        "عنوان اطلاعات درخواستی در زمان سفارش",
+        max_length=300,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    customer_input = models.TextField(
+        "اطلاعات اکانت ارسالی مشتری",
+        max_length=1500,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    manual_fulfillment_status = models.CharField(
+        "وضعیت تحویل دستی",
+        max_length=16,
+        choices=ManualFulfillmentStatus,
+        default=ManualFulfillmentStatus.NONE,
+        db_default="none",
+    )
+    manual_delivery_note = models.TextField(
+        "پیام تحویل / علت لغو اپراتور",
+        max_length=3500,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    manual_fulfilled_at = models.DateTimeField("زمان اقدام اپراتور", null=True, blank=True)
+    manual_fulfilled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        verbose_name="اپراتور اقدام‌کننده",
+        on_delete=models.PROTECT,
+        related_name="fulfilled_manual_orders",
+        null=True,
+        blank=True,
+    )
     status = models.CharField("وضعیت سفارش", max_length=16, choices=Status, default=Status.PENDING)
 
     class Meta:
         verbose_name = "سفارش"
         verbose_name_plural = "سفارش‌ها"
+        permissions = [("fulfill_manual_order", "تکمیل یا بازگشت وجه سفارش‌های تحویل دستی")]
         constraints = [
             models.CheckConstraint(
                 condition=models.Q(number__regex=r"\S", unit__regex=r"\S", product_name__regex=r"\S", plan_name__regex=r"\S"),
@@ -194,6 +243,16 @@ class Order(models.Model):
             ),
             models.CheckConstraint(
                 condition=models.Q(status__in=["pending", "confirmed", "cancelled", "expired"]), name="orders_status_valid",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(is_manual_fulfillment=False, manual_fulfillment_status="none")
+                    | models.Q(
+                        is_manual_fulfillment=True,
+                        manual_fulfillment_status__in=["none", "waiting", "delivered", "refunded"],
+                    )
+                ),
+                name="orders_manual_status_consistent",
             ),
             models.UniqueConstraint(fields=["customer", "attempt_key"], name="orders_unique_purchase_attempt"),
             models.CheckConstraint(
@@ -227,6 +286,11 @@ class Order(models.Model):
                 fields=["discount_code", "customer", "status"],
                 condition=models.Q(discount_code__isnull=False),
                 name="orders_discount_usage_idx",
+            ),
+            models.Index(
+                fields=["manual_fulfillment_status", "placed_at"],
+                condition=models.Q(is_manual_fulfillment=True, status="confirmed"),
+                name="orders_manual_queue_idx",
             ),
         ]
 
@@ -1039,6 +1103,8 @@ class CustomerNotification(models.Model):
         REFERRAL_BONUS = "referral_bonus", "پاداش معرفی دوست"
         INVITEE_BONUS = "invitee_bonus", "هدیه خوش‌آمد دعوت"
         CASHBACK = "cashback", "کش‌بک خرید"
+        MANUAL_REFUND = "manual_refund", "لغو و بازگشت وجه سفارش دستی"
+        MANUAL_ORDER_OP = "manual_order_op", "اعلان سفارش تحویل دستی به اپراتور"
 
     Error = DeliveryError
     Status = DeliveryJob.Status
@@ -1046,7 +1112,12 @@ class CustomerNotification(models.Model):
     kind = models.CharField("نوع پیام", max_length=24, choices=Kind)
     dedup_key = models.CharField("کلید یکتای پیام", max_length=160, unique=True)
     customer = models.ForeignKey(
-        Customer, on_delete=models.PROTECT, related_name="reward_notifications", verbose_name="مشتری",
+        Customer,
+        on_delete=models.PROTECT,
+        related_name="reward_notifications",
+        verbose_name="مشتری",
+        null=True,
+        blank=True,
     )
     chat_id = models.BigIntegerField("شناسهٔ تلگرام گیرنده")
     text = models.TextField("متن پیام", max_length=3800)
@@ -1083,7 +1154,13 @@ class CustomerNotification(models.Model):
         constraints = [
             models.CheckConstraint(
                 condition=models.Q(
-                    kind__in=["referral_bonus", "invitee_bonus", "cashback"],
+                    kind__in=[
+                        "referral_bonus",
+                        "invitee_bonus",
+                        "cashback",
+                        "manual_refund",
+                        "manual_order_op",
+                    ],
                     status__in=["pending", "processing", "delivered", "failed"],
                     dedup_key__regex=r"\S",
                     text__regex=r"\S",

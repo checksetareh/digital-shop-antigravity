@@ -26,6 +26,7 @@ from .broadcasts import (
 from .delivery import delayed_deliveries, request_redelivery
 from .gateways import get_gateway_runtime_config, toman_routing_status_label
 from .loyalty import get_global_loyalty_stats, get_loyalty_runtime_config
+from .manual_fulfillment import complete_manual_order_delivery, refund_manual_order_to_wallet
 from .models import (
     AdminAlertEvent,
     AdminAlertSettings,
@@ -121,6 +122,41 @@ class FinancialReviewFilter(admin.SimpleListFilter):
         return queryset
 
 
+class ManualFulfillmentFilter(admin.SimpleListFilter):
+    title = "سفارش‌های تحویل دستی"
+    parameter_name = "manual"
+
+    def lookups(self, request, model_admin):
+        return (
+            ("waiting", "منتظر انجام اپراتور"),
+            ("delivered", "تحویل دستی انجام‌شده"),
+            ("refunded", "لغو و بازگشت وجه به کیف‌پول"),
+            ("all_manual", "همهٔ سفارش‌های تحویل دستی"),
+        )
+
+    def queryset(self, request, queryset):
+        val = self.value()
+        if val == "waiting":
+            return queryset.filter(
+                status=Order.Status.CONFIRMED,
+                is_manual_fulfillment=True,
+                manual_fulfillment_status=Order.ManualFulfillmentStatus.WAITING_OPERATOR,
+            )
+        if val == "delivered":
+            return queryset.filter(
+                is_manual_fulfillment=True,
+                manual_fulfillment_status=Order.ManualFulfillmentStatus.DELIVERED,
+            )
+        if val == "refunded":
+            return queryset.filter(
+                is_manual_fulfillment=True,
+                manual_fulfillment_status=Order.ManualFulfillmentStatus.REFUNDED,
+            )
+        if val == "all_manual":
+            return queryset.filter(is_manual_fulfillment=True)
+        return queryset
+
+
 class OrderChangeList(ChangeList):
     def get_filters_params(self, params=None):
         lookups = super().get_filters_params(params)
@@ -130,20 +166,22 @@ class OrderChangeList(ChangeList):
 
 @admin.register(Order)
 class OrderAdmin(SalesReadOnlyAdmin):
+    change_form_template = "admin/orders/order/change_form.html"
+    fulfill_salt = "orders.admin.manual_fulfill"
     list_display = ("number", "product_name", "order_amount", "status", "delivery_state", "placed_at")
-    list_filter = ("status", OrderPeriodProductFilter, FinancialReviewFilter, DueReservationFilter)
-    search_fields = ("number__exact", "discount_code_text__iexact")
+    list_filter = ("status", ManualFulfillmentFilter, OrderPeriodProductFilter, FinancialReviewFilter, DueReservationFilter)
+    search_fields = ("number__exact", "discount_code_text__iexact", "customer_input__icontains")
     ordering = ("-pk",)
     list_per_page = 50
     show_full_result_count = False
-    search_help_text = "شمارهٔ کامل سفارش یا کد تخفیف ثبت‌شده را وارد کنید."
+    search_help_text = "شمارهٔ کامل سفارش، کد تخفیف یا مشخصات اکانت مشتری را وارد کنید."
     show_facets = admin.ShowFacets.NEVER
     fieldsets = (
         ("سفارش", {"fields": ("number", "placed_at", "status", "product_name", "plan_name", "duration_days",
-                              "order_amount", "discount_display")}),
+                              "order_amount", "discount_display", "fulfillment_kind_display", "customer_input_display")}),
         ("رزرو", {"fields": ("reservation_state", "reserved_until")}),
         ("پرداخت", {"fields": ("payment_state", "settlement_info", "review_info")}),
-        ("تحویل", {"fields": ("delivery_state", "delivery_info")}),
+        ("تحویل", {"fields": ("delivery_state", "manual_operator_note_display", "delivery_info")}),
     )
     readonly_fields = tuple(field for _, section in fieldsets for field in section["fields"])
 
@@ -239,8 +277,116 @@ class OrderAdmin(SalesReadOnlyAdmin):
 
     @admin.display(description="وضعیت تحویل", ordering="delivery_job__status")
     def delivery_state(self, obj):
+        if obj.is_manual_fulfillment and obj.manual_fulfillment_status in (
+            Order.ManualFulfillmentStatus.WAITING_OPERATOR,
+            Order.ManualFulfillmentStatus.REFUNDED,
+        ):
+            return obj.get_manual_fulfillment_status_display()
         job = getattr(obj, "delivery_job", None)
         return job.get_status_display() if job else "کار تحویل ثبت نشده"
+
+    @admin.display(description="نوع تحویل سفارش")
+    def fulfillment_kind_display(self, obj):
+        return "تحویل دستی توسط اپراتور" if obj.is_manual_fulfillment else "تحویل خودکار از انبار کد"
+
+    @admin.display(description="مشخصات ارسالی مشتری")
+    def customer_input_display(self, obj):
+        if not obj.customer_input:
+            return "—"
+        if obj.customer_input_prompt_snapshot:
+            return f"{obj.customer_input_prompt_snapshot}\n{obj.customer_input}"
+        return obj.customer_input
+
+    @admin.display(description="یادداشت/پیام اقدام اپراتور")
+    def manual_operator_note_display(self, obj):
+        if not obj.is_manual_fulfillment or not obj.manual_delivery_note:
+            return "—"
+        stamp = f" ({local_datetime(obj.manual_fulfilled_at)})" if obj.manual_fulfilled_at else ""
+        return f"{obj.manual_delivery_note}{stamp}"
+
+    def _can_fulfill_manual(self, request) -> bool:
+        return bool(
+            request.user
+            and request.user.is_active
+            and request.user.is_staff
+            and request.user.has_perm("orders.fulfill_manual_order")
+        )
+
+    def get_urls(self):
+        custom = [
+            path(
+                "<int:order_id>/fulfill/",
+                self.admin_site.admin_view(self.manual_fulfill_view),
+                name="orders_order_fulfill",
+            ),
+        ]
+        return custom + super().get_urls()
+
+    def change_view(self, request, object_id, form_url="", extra_context=None):
+        ctx = dict(extra_context or {})
+        order = Order.objects.filter(pk=object_id).first()
+        if order is not None and order.is_manual_fulfillment:
+            can_act = self._can_fulfill_manual(request)
+            token = (
+                signing.dumps({"order": order.pk, "user": request.user.pk}, salt=self.fulfill_salt)
+                if can_act
+                else ""
+            )
+            ctx.update(
+                {
+                    "manual_order_obj": order,
+                    "can_fulfill_manual_order": can_act,
+                    "manual_fulfill_url": reverse("admin:orders_order_fulfill", args=[order.pk]),
+                    "manual_fulfill_token": token,
+                }
+            )
+        return super().change_view(request, object_id, form_url, extra_context=ctx)
+
+    def manual_fulfill_view(self, request, order_id: int):
+        if request.method != "POST":
+            return HttpResponseNotAllowed(["POST"])
+        if not self._can_fulfill_manual(request):
+            raise PermissionDenied
+        order = get_object_or_404(Order, pk=order_id)
+        detail_url = reverse("admin:orders_order_change", args=[order.pk])
+
+        raw_token = request.POST.get("fulfill_token", "")
+        try:
+            payload = signing.loads(raw_token, salt=self.fulfill_salt, max_age=3600)
+        except signing.BadSignature:
+            return HttpResponseBadRequest("نشانهٔ فرم منقضی یا نامعتبر است. صفحه را دوباره باز کنید.")
+        if payload.get("order") != order.pk or payload.get("user") != request.user.pk:
+            return HttpResponseBadRequest("نشانهٔ فرم با این سفارش مطابقت ندارد.")
+
+        act = request.POST.get("action", "")
+        try:
+            if act == "deliver":
+                complete_manual_order_delivery(
+                    order_id=order.pk,
+                    delivery_note=request.POST.get("delivery_note", ""),
+                    actor=request.user,
+                )
+                self.message_user(
+                    request,
+                    "تکمیل سفارش ثبت شد و محتوای تحویل برای ارسال به تلگرام مشتری در صف قرار گرفت.",
+                    level=messages.SUCCESS,
+                )
+            elif act == "refund":
+                refund_manual_order_to_wallet(
+                    order_id=order.pk,
+                    reason=request.POST.get("refund_reason", ""),
+                    actor=request.user,
+                )
+                self.message_user(
+                    request,
+                    "سفارش لغو شد، مبلغ به کیف‌پول مشتری بازگردانده شد و پیام اطلاع‌رسانی برای او در صف قرار گرفت.",
+                    level=messages.WARNING,
+                )
+            else:
+                return HttpResponseBadRequest("عملیات درخواستی نامعتبر است.")
+        except ValidationError as exc:
+            self.message_user(request, " ".join(exc.messages), level=messages.ERROR)
+        return redirect(detail_url)
 
     @admin.display(description="پیگیری تحویل")
     def delivery_info(self, obj):
@@ -578,6 +724,8 @@ class CreditEntryAdmin(SalesReadOnlyAdmin):
 
     @admin.display(description="مشتری")
     def customer_link(self, obj):
+        if obj.customer_id is None:
+            return "اپراتور تلگرام"
         url = reverse("admin:orders_customer_change", args=[obj.customer_id])
         return format_html('<a href="{}">{}</a>', url, obj.customer.display_name)
 
@@ -634,6 +782,8 @@ class WalletTopUpAdmin(SalesReadOnlyAdmin):
 
     @admin.display(description="مشتری")
     def customer_link(self, obj):
+        if obj.customer_id is None:
+            return "اپراتور تلگرام"
         url = reverse("admin:orders_customer_change", args=[obj.customer_id])
         return format_html('<a href="{}">{}</a>', url, obj.customer.display_name)
 
@@ -747,6 +897,8 @@ class SupportTicketAdmin(admin.ModelAdmin):
 
     @admin.display(description="مشتری")
     def customer_link(self, obj):
+        if obj.customer_id is None:
+            return "اپراتور تلگرام"
         url = reverse("admin:orders_customer_change", args=[obj.customer_id])
         return format_html('<a href="{}">{}</a>', url, obj.customer.display_name)
 
@@ -1102,6 +1254,8 @@ class CustomerNotificationAdmin(SalesReadOnlyAdmin):
 
     @admin.display(description="مشتری")
     def customer_link(self, obj):
+        if obj.customer_id is None:
+            return "اپراتور تلگرام"
         url = reverse("admin:orders_customer_change", args=[obj.customer_id])
         return format_html('<a href="{}">{}</a>', url, obj.customer.display_name)
 
@@ -1280,6 +1434,8 @@ class BroadcastRecipientAdmin(SalesReadOnlyAdmin):
 
     @admin.display(description="مشتری")
     def customer_link(self, obj):
+        if obj.customer_id is None:
+            return "اپراتور تلگرام"
         url = reverse("admin:orders_customer_change", args=[obj.customer_id])
         return format_html('<a href="{}">{}</a>', url, obj.customer.display_name)
 

@@ -5,9 +5,10 @@ from decimal import Decimal
 import json
 
 from django.conf import settings
-from django.contrib.postgres.aggregates import ArrayAgg
+from django.contrib.postgres.aggregates import ArrayAgg, BoolOr
 from django.db import connection
 from django.db.models import (
+    BooleanField,
     CharField,
     Count,
     Exists,
@@ -79,6 +80,7 @@ class StorefrontProductItem:
     first_plan_id: int
     last_plan_id: int
     plan_price: Decimal
+    has_manual_plan: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,6 +256,7 @@ def get_home_snapshot() -> HomeSnapshot:
             first_plan_id=int(item["first_plan_id"]),
             last_plan_id=int(item["last_plan_id"]),
             plan_price=Decimal(str(item["plan_price"])),
+            has_manual_plan=bool(item.get("has_manual_plan", False)),
         )
         for item in (raw_products or [])
     ]
@@ -296,7 +299,9 @@ def low_stock_plans(threshold: int | None = None):
         )
     else:
         limit_expr = int(threshold)
-    return plans_with_stock_totals(ProductPlan.objects.sellable()).filter(available_total__lte=limit_expr)
+    return plans_with_stock_totals(
+        ProductPlan.objects.sellable().filter(manual_fulfillment=False)
+    ).filter(available_total__lte=limit_expr)
 
 
 def _plans_with_stock():
@@ -344,8 +349,15 @@ def storefront_products(*, search=None):
             "plans__stock_units", condition=Q(plans__stock_units__status=StockUnit.Status.AVAILABLE),
         ))
         .annotate(
-            available_count=Count("free_units"), first_plan_id=Min("plans__pk"),
-            last_plan_id=Max("plans__pk"), plan_price=Min("plans__price"),
+            available_count=Count("free_units"),
+            first_plan_id=Min("plans__pk"),
+            last_plan_id=Max("plans__pk"),
+            plan_price=Min("plans__price"),
+            has_manual_plan=Coalesce(
+                BoolOr("plans__manual_fulfillment", filter=Q(plans__is_active=True)),
+                Value(False),
+                output_field=BooleanField(),
+            ),
         )
         .order_by(*Product._meta.ordering)
     )

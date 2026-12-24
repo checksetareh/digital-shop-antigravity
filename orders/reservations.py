@@ -9,7 +9,7 @@ from django.core.exceptions import ValidationError
 from django.db import OperationalError, connection, transaction
 from django.utils import timezone
 
-from catalog.models import ProductPlan, StockUnit
+from catalog.models import DEFAULT_CUSTOMER_INPUT_PROMPT, ProductPlan, StockUnit
 from config.operations import observe
 from .discounts import evaluate_discount_code, lock_discount_by_raw_code
 from .models import Customer, Order
@@ -26,11 +26,19 @@ class OutOfStock(ValidationError):
         super().__init__("واحد آزاد برای این پلن موجود نیست.")
 
 
-def _plan_snapshot_with_hierarchy(plan):
+def _plan_snapshot_full(plan):
     # FOR SHARE allows other buyers to read the same plan but keeps an admin
     # price change/archive from racing the purchase across any of the three rows.
     snapshot = ProductPlan.objects.sellable().filter(pk=plan.pk).order_by().values_list(
-        "product__name", "name", "duration_days", "price", "product_id", "product__category_id",
+        "product__name",
+        "name",
+        "duration_days",
+        "price",
+        "product_id",
+        "product__category_id",
+        "manual_fulfillment",
+        "requires_customer_input",
+        "customer_input_prompt",
     )
     sql, params = snapshot.query.sql_with_params()
     with connection.cursor() as cursor:
@@ -41,8 +49,21 @@ def _plan_snapshot_with_hierarchy(plan):
     return row
 
 
+def _plan_snapshot_with_hierarchy(plan):
+    return _plan_snapshot_full(plan)[:6]
+
+
 def _plan_snapshot(plan):
-    return _plan_snapshot_with_hierarchy(plan)[:4]
+    return _plan_snapshot_full(plan)[:4]
+
+
+def clean_customer_account_input(raw_input: str | None, *, required: bool) -> str:
+    cleaned = (raw_input or "").strip()
+    if required and not cleaned:
+        raise ValidationError("پیش از پرداخت این پلن، وارد کردن مشخصات اکانت الزامی است.")
+    if len(cleaned) > 1500:
+        raise ValidationError("طول مشخصات واردشده بیش از حد مجاز (۱٬۵۰۰ نویسه) است.")
+    return cleaned
 
 
 @contextmanager
@@ -68,7 +89,14 @@ def _short_transaction():
 
 @observe("checkout.reserve", expected=(ValidationError,))
 @_short_transaction()
-def start_purchase(*, customer, plan, attempt_key, discount_code: str | None = None):
+def start_purchase(
+    *,
+    customer,
+    plan,
+    attempt_key,
+    discount_code: str | None = None,
+    customer_input: str = "",
+):
     if not isinstance(attempt_key, str) or not attempt_key.strip() or len(attempt_key) > 128:
         raise ValidationError("کلید تلاش خرید نامعتبر است.")
     # Serialize first insertion of an attempt, including before an order row exists.
@@ -79,7 +107,19 @@ def start_purchase(*, customer, plan, attempt_key, discount_code: str | None = N
             raise ValidationError("این تلاش خرید برای پلن دیگری ثبت شده است.")
         return _release(order, "expire")
     locked_discount = lock_discount_by_raw_code(discount_code) if discount_code else None
-    product_name, plan_name, days, price, product_id, category_id = _plan_snapshot_with_hierarchy(plan)
+    (
+        product_name,
+        plan_name,
+        days,
+        price,
+        product_id,
+        category_id,
+        is_manual,
+        requires_input,
+        input_prompt,
+    ) = _plan_snapshot_full(plan)
+    cleaned_input = clean_customer_account_input(customer_input, required=bool(requires_input))
+    prompt_snap = ((input_prompt or "").strip() or DEFAULT_CUSTOMER_INPUT_PROMPT) if requires_input else ""
     final_amount = price
     discount_amount = 0
     applied_discount = None
@@ -103,18 +143,22 @@ def start_purchase(*, customer, plan, attempt_key, discount_code: str | None = N
         product_name=product_name, plan_name=plan_name, duration_days=days,
         amount=final_amount, discount_amount=discount_amount,
         discount_code=applied_discount, discount_code_text=applied_code_text,
+        is_manual_fulfillment=bool(is_manual),
+        customer_input=cleaned_input,
+        customer_input_prompt_snapshot=prompt_snap,
         unit=ProductPlan.PRICE_UNIT,
         reserved_until=timezone.now() + timedelta(minutes=settings.RESERVATION_TTL_MINUTES),
     )
-    free = StockUnit.objects.filter(plan=plan, status=StockUnit.Status.AVAILABLE)
-    unit = free.select_for_update(skip_locked=True).only("pk").order_by("pk").first()
-    if unit is None:
-        if free.exists():  # visible under MVCC but locked by another transaction
-            raise ReservationBusy()
-        raise OutOfStock()
-    unit.order = order
-    unit.status = StockUnit.Status.RESERVED
-    unit.save(update_fields=["order", "status"])
+    if not is_manual:
+        free = StockUnit.objects.filter(plan=plan, status=StockUnit.Status.AVAILABLE)
+        unit = free.select_for_update(skip_locked=True).only("pk").order_by("pk").first()
+        if unit is None:
+            if free.exists():  # visible under MVCC but locked by another transaction
+                raise ReservationBusy()
+            raise OutOfStock()
+        unit.order = order
+        unit.status = StockUnit.Status.RESERVED
+        unit.save(update_fields=["order", "status"])
     return order
 
 

@@ -486,7 +486,12 @@ def has_active_toman_gateway(cfg: GatewayRuntimeConfig | None = None) -> bool:
     return bool(available_toman_adapters(cfg))
 
 
-def _reuse_active_web_checkout(customer: Customer, plan_id: int, expected_discount_code: str):
+def _reuse_active_web_checkout(
+    customer: Customer,
+    plan_id: int,
+    expected_discount_code: str,
+    expected_customer_input: str = "",
+):
     now = timezone.now()
     active_order = (
         Order.objects.filter(
@@ -500,6 +505,10 @@ def _reuse_active_web_checkout(customer: Customer, plan_id: int, expected_discou
         .first()
     )
     if active_order is None:
+        return None
+    if active_order.customer_input != expected_customer_input:
+        if not active_order.payment_unknown:
+            cancel_purchase(customer=customer, order_id=active_order.pk)
         return None
     open_attempt = (
         active_order.payment_attempts.select_related("order")
@@ -525,6 +534,7 @@ def start_toman_gateway_checkout(
     plan_id: int,
     quoted_price=None,
     discount_code: str | None = None,
+    customer_input: str = "",
     selector=secret_choice,
 ) -> tuple[Order, PaymentAttempt, str]:
     """Reserve unit and issue a Toman web payment link using random Zibal/Zarinpal switching + failover."""
@@ -534,7 +544,8 @@ def start_toman_gateway_checkout(
         raise ValidationError("درگاه پرداخت آنلاین تومانی در حال حاضر فعال نیست.")
 
     normalized_disc = normalize_discount_code(discount_code) if discount_code else ""
-    reused = _reuse_active_web_checkout(customer, plan_id, normalized_disc)
+    cleaned_input = (customer_input or "").strip()
+    reused = _reuse_active_web_checkout(customer, plan_id, normalized_disc, cleaned_input)
     if reused is not None and reused[1] is not None:
         return reused
 
@@ -551,6 +562,7 @@ def start_toman_gateway_checkout(
             plan=plan,
             attempt_key=f"web-toman:{uuid4().hex}",
             discount_code=discount_code,
+            customer_input=cleaned_input,
         )
 
     if order.amount <= 0:
@@ -670,6 +682,7 @@ def start_stars_checkout(
     plan_id: int,
     quoted_price=None,
     discount_code: str | None = None,
+    customer_input: str = "",
 ) -> tuple[Order, PaymentAttempt, str]:
     """Reserve unit and create a pending Telegram Stars (XTR) invoice attempt."""
     cfg = get_gateway_runtime_config()
@@ -682,8 +695,9 @@ def start_stars_checkout(
     if quoted_price is not None and plan.price != Decimal(quoted_price):
         raise ValidationError("قیمت پلن تغییر کرده است. خلاصهٔ پلن را دوباره باز کنید.")
 
-    # Reuse an active pending Stars order for the same buyer, plan, and discount code if still valid.
+    # Reuse an active pending Stars order for the same buyer, plan, discount code, and account input if still valid.
     normalized_disc = normalize_discount_code(discount_code) if discount_code else ""
+    cleaned_input = (customer_input or "").strip()
     existing_order = (
         Order.objects.filter(
             customer=customer,
@@ -691,6 +705,7 @@ def start_stars_checkout(
             status=Order.Status.PENDING,
             reserved_until__gt=timezone.now(),
             discount_code_text=normalized_disc,
+            customer_input=cleaned_input,
             attempt_key__startswith="tg-stars:",
         )
         .order_by("-pk")
@@ -715,6 +730,7 @@ def start_stars_checkout(
         plan=plan,
         attempt_key=f"tg-stars:{uuid4().hex}",
         discount_code=discount_code,
+        customer_input=cleaned_input,
     )
     stars_amount = compute_plan_stars_price(
         plan_stars_price=plan.stars_price,
@@ -759,9 +775,10 @@ def validate_stars_pre_checkout(
         or order.reserved_until <= timezone.now()
     ):
         return False, "مهلت رزرو این سفارش به پایان رسیده است. لطفاً دوباره از ویترین انتخاب کنید."
-    has_stock = StockUnit.objects.filter(order=order, status=StockUnit.Status.RESERVED).exists()
-    if not has_stock:
-        return False, "واحد رزروشده دیگر فعال نیست. لطفاً دوباره انتخاب کنید."
+    if not order.is_manual_fulfillment:
+        has_stock = StockUnit.objects.filter(order=order, status=StockUnit.Status.RESERVED).exists()
+        if not has_stock:
+            return False, "واحد رزروشده دیگر فعال نیست. لطفاً دوباره انتخاب کنید."
     return True, ""
 
 
