@@ -15,6 +15,7 @@ from .loyalty import apply_order_loyalty_rewards
 from .manual_fulfillment import enqueue_manual_order_operator_notifications
 from .models import DeliveryJob, Order, OrderSettlement, PaymentReceipt, SupplierFulfillmentJob
 from .payment_adapters import quote_amount
+from .vip import notify_customer_if_vip_tier_upgraded
 
 
 @dataclass(frozen=True)
@@ -151,5 +152,6 @@ def _record_verified(order, payment, *, review_reason="", attempt=None, transact
         receipt.save(update_fields=["outcome"])
         DeliveryJob.objects.create(order=order)
     apply_order_loyalty_rewards(order=order)
+    notify_customer_if_vip_tier_upgraded(order=order)
     enqueue_purchase_and_stock_alerts(order=order, receipt=receipt)
     return receipt

@@ -19,6 +19,7 @@ from orders.suppliers import failed_or_fallback_supplier_orders
 from orders.models import BroadcastCampaign, Customer, PaymentGatewaySettings, SupportTicket
 from orders.reporting import build_financial_dashboard_report, resolve_report_window
 from orders.support import toggle_support_tickets_flag
+from orders.vip import active_banned_customers_q, get_vip_runtime_config, get_vip_tier_distribution_stats
 from orders.wallet_topups import toggle_store_credit_flag
 from . import (
     admin_alerts,
@@ -26,6 +27,7 @@ from . import (
     admin_joins,
     admin_manual_orders,
     admin_suppliers,
+    admin_users_vip,
     loyalty_bot,
     support_tickets,
 )
@@ -58,8 +60,12 @@ def is_authorized_bot_admin(telegram_id: int | None, *, customer: Customer | Non
     if telegram_id in settings.BOT_ADMIN_IDS:
         return True
     if customer is not None and customer.telegram_id == telegram_id:
-        return bool(customer.is_bot_admin)
-    return Customer.objects.filter(telegram_id=telegram_id, is_bot_admin=True).exists()
+        return bool(customer.is_bot_admin and not customer.is_currently_banned())
+    return (
+        Customer.objects.filter(telegram_id=telegram_id, is_bot_admin=True)
+        .exclude(active_banned_customers_q())
+        .exists()
+    )
 
 
 def _mode_label(mode: str) -> str:
@@ -109,6 +115,9 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
     waiting_manual_cnt = waiting_manual_orders().count()
     active_suppliers_cnt = SupplierProvider.objects.filter(is_active=True).count()
     supplier_issues_cnt = failed_or_fallback_supplier_orders().count()
+    vip_cfg = get_vip_runtime_config()
+    vip_stats = get_vip_tier_distribution_stats(vip_cfg)
+    vip_state = "🟢 فعال" if vip_cfg.vip_tiers_enabled else "🔴 غیرفعال (فقط دستی/اختصاصی)"
 
     summary = (
         f"وضعیت درگاه تومانی · {toman_routing_status_label(cfg)}\n\n"
@@ -120,6 +129,8 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
         f"• اعلان خودکار گروه · {alert_state}\n"
         f"• عضویت اجباری کانال و گروه · {join_state}\n"
         f"• دعوت از دوستان و کش‌بک · {loyalty_state}\n"
+        f"• سطوح کاربری VIP و همکار · {vip_state}\n"
+        f"• کاربران مسدود فعال (Ban) · {_number(vip_stats['banned'])} نفر\n"
         f"• سفارش‌های تحویل دستی منتظر اپراتور · {_number(waiting_manual_cnt)} مورد\n"
         f"• تأمین‌کنندگان API فروش مجدد · {_number(active_suppliers_cnt)} فعال"
         + (f" (⚠️ {_number(supplier_issues_cnt)} نیازمند تلاش مجدد)" if supplier_issues_cnt else "")
@@ -155,6 +166,20 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
                 ),
                 callback_data=admin_suppliers.OPEN_SUPPLIERS_HUB,
             )
+        ],
+        [
+            InlineKeyboardButton(
+                text="👑 سطوح VIP و همکار",
+                callback_data=admin_users_vip.OPEN_VIP_HUB,
+            ),
+            InlineKeyboardButton(
+                text=(
+                    f"👥 کاربران و Ban ({_number(vip_stats['banned'])} مسدود)"
+                    if vip_stats["banned"]
+                    else "👥 مدیریت کاربران و Ban"
+                ),
+                callback_data=admin_users_vip.OPEN_USERS_HUB,
+            ),
         ],
         [
             InlineKeyboardButton(
@@ -310,6 +335,8 @@ def _clear_admin_subpanel_inputs(bot_id: int, chat_id: int, *, keep: str = "") -
         admin_manual_orders.clear_pending_input(bot_id, chat_id)
     if keep != "suppliers":
         admin_suppliers.clear_pending_input(bot_id, chat_id)
+    if keep != "users_vip":
+        admin_users_vip.clear_pending_input(bot_id, chat_id)
 
 
 def handle_bot_admin_callback(
@@ -361,6 +388,15 @@ def handle_bot_admin_callback(
             chat_id=chat_id,
             message_id=message_id,
         )
+    if data.startswith((admin_users_vip.VIP_ADMIN_PREFIX, admin_users_vip.USER_ADMIN_PREFIX)):
+        _clear_admin_subpanel_inputs(bot_id, chat_id, keep="users_vip")
+        menu, _flush_notif = admin_users_vip.handle_admin_users_vip_callback(
+            data,
+            bot_id=bot_id,
+            chat_id=chat_id,
+            message_id=message_id,
+        )
+        return menu
     if data.startswith(admin_suppliers.SUPPLIER_ADMIN_PREFIX):
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="suppliers")
         menu, _flush_now = admin_suppliers.handle_admin_supplier_callback(

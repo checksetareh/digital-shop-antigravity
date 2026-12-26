@@ -1,0 +1,185 @@
+{% extends "admin/base_site.html" %}
+
+{% block breadcrumbs %}
+  <div class="breadcrumbs">
+    <a href="{% url 'admin:index' %}">خانه</a> ›
+    <a href="{% url 'admin:orders_customer_changelist' %}">مشتریان</a> ›
+    <a href="{{ detail }}"><bdi>{{ customer.display_name }}</bdi></a> ›
+    مدیریت VIP، تخفیف اختصاصی و مسدودسازی
+  </div>
+{% endblock %}
+
+{% block content %}
+  <div id="content-main">
+    <fieldset class="module aligned" style="margin-bottom: 20px;">
+      <h2>خلاصهٔ وضعیت فعلی مشتری</h2>
+      <div class="form-row">
+        <div>
+          <strong>مشتری:</strong> <bdi>{{ customer.display_name }}</bdi>
+          {% if customer.username %}(<bdi>@{{ customer.username }}</bdi>){% endif %}
+          · <strong>شناسهٔ تلگرام:</strong> <bdi>{{ customer.telegram_id }}</bdi>
+        </div>
+      </div>
+      <div class="form-row">
+        <div>
+          <strong>مجموع خرید قطعی خالص:</strong> {{ net_spend_fmt }}
+          · <strong>سطح فعلی:</strong> {{ vip_profile.tier_label }}
+          ({% if vip_profile.is_manual_tier %}تعیین دستی{% else %}محاسبهٔ خودکار بر اساس خرید{% endif %})
+          · <strong>تخفیف خودکار مؤثر روی خریدها:</strong> {{ vip_profile.effective_discount_percent }}٪
+          {% if vip_profile.effective_source_label %}({{ vip_profile.effective_source_label }}){% endif %}
+        </div>
+      </div>
+      <div class="form-row">
+        <div>
+          <strong>وضعیت دسترسی حساب:</strong>
+          {% if is_banned_now %}
+            <span style="color: #ba2121; font-weight: bold;">
+              🚫 مسدود {% if banned_until_str %}(موقت تا {{ banned_until_str }}){% else %}(دائمی){% endif %}
+            </span>
+            {% if customer.ban_reason %} — علت: {{ customer.ban_reason }}{% endif %}
+          {% else %}
+            <span style="color: #1b7e3c; font-weight: bold;">✅ آزاد و فعال</span>
+          {% endif %}
+        </div>
+      </div>
+    </fieldset>
+
+    <!-- 1. VIP / Partner Manual Tier -->
+    <form method="post" novalidate style="margin-bottom: 24px;">
+      {% csrf_token %}
+      <input type="hidden" name="token" value="{{ token }}">
+      <input type="hidden" name="action" value="set_tier">
+      <fieldset class="module aligned">
+        <h2>۱. تعیین سطح کاربری VIP / همکار</h2>
+        <div class="form-row">
+          <div>
+            <label for="id_manual_vip_tier">حالت سطح کاربری:</label>
+            <select name="manual_vip_tier" id="id_manual_vip_tier">
+              {% for val, lbl in tier_choices %}
+                <option value="{{ val }}"{% if customer.manual_vip_tier == val %} selected{% endif %}>{{ lbl }}</option>
+              {% endfor %}
+            </select>
+            <div class="help">
+              در حالت «محاسبهٔ خودکار»، کاربر با رسیدن به سقف‌های خرید تعریف‌شده در تنظیمات سطوح VIP به‌طور خودکار ارتقا می‌یابد.
+              برای همکاران یا مشتریان خاص می‌توانید سطح ثابتی (مانند 🤝 همکار یا 💎 الماسی) اختصاص دهید.
+            </div>
+          </div>
+        </div>
+      </fieldset>
+      <div class="submit-row">
+        <input type="submit" class="default" value="ذخیرهٔ سطح کاربری">
+      </div>
+    </form>
+
+    <!-- 2. Permanent or Temporary Personal Discount -->
+    <form method="post" novalidate style="margin-bottom: 24px;">
+      {% csrf_token %}
+      <input type="hidden" name="token" value="{{ token }}">
+      <input type="hidden" name="action" value="set_personal_discount">
+      <fieldset class="module aligned">
+        <h2>۲. تخفیف اختصاصی دائمی یا موقت برای این کاربر (متفاوت از کد تخفیف)</h2>
+        {% if vip_profile.personal_discount_percent > 0 %}
+          <div class="form-row">
+            <div>
+              <strong>تخفیف اختصاصی فعال فعلی:</strong>
+              {{ vip_profile.personal_discount_percent }}٪
+              ({% if personal_expires_str %}موقت تا {{ personal_expires_str }}{% else %}دائمی{% endif %})
+              {% if vip_profile.personal_discount_note %} · یادداشت: {{ vip_profile.personal_discount_note }}{% endif %}
+            </div>
+          </div>
+        {% endif %}
+        <div class="form-row">
+          <div>
+            <label for="id_personal_percent">درصد تخفیف خودکار (۰ تا ۱۰۰):</label>
+            <input type="number" name="personal_percent" id="id_personal_percent" min="0" max="100"
+                   value="{{ customer.personal_discount_percent }}" class="vIntegerField">
+            <div class="help">این درصد بدون نیاز به وارد کردن کد تخفیف، خودکار روی سبد خرید این کاربر اعمال می‌شود (بیشترین مقدار بین سطح VIP و تخفیف اختصاصی ملاک است).</div>
+          </div>
+        </div>
+        <div class="form-row">
+          <div>
+            <label for="id_personal_duration_mode">مدت اعتبار:</label>
+            <select name="personal_duration_mode" id="id_personal_duration_mode">
+              <option value="permanent"{% if not customer.personal_discount_expires_at %} selected{% endif %}>دائمی (بدون انقضا)</option>
+              <option value="custom_days"{% if customer.personal_discount_expires_at %} selected{% endif %}>موقت (تعداد روز مشخص از اکنون)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row">
+          <div>
+            <label for="id_personal_duration_days">تعداد روز اعتبار (در صورت انتخاب حالت موقت):</label>
+            <input type="number" name="personal_duration_days" id="id_personal_duration_days" min="1" max="3650" value="7" class="vIntegerField">
+          </div>
+        </div>
+        <div class="form-row">
+          <div>
+            <label for="id_personal_note">توضیح / مناسبت تخفیف (اختیاری):</label>
+            <input type="text" name="personal_note" id="id_personal_note" maxlength="200"
+                   value="{{ customer.personal_discount_note }}" class="vTextField">
+          </div>
+        </div>
+      </fieldset>
+      <div class="submit-row">
+        <input type="submit" class="default" value="ثبت تخفیف اختصاصی">
+        {% if customer.personal_discount_percent > 0 %}
+          <button type="submit" name="clear_personal" value="1" class="deletelink" style="border: none; cursor: pointer;">حذف تخفیف اختصاصی</button>
+        {% endif %}
+      </div>
+    </form>
+
+    <!-- 3. Ban / Unban Moderation -->
+    <form method="post" novalidate>
+      {% csrf_token %}
+      <input type="hidden" name="token" value="{{ token }}">
+      {% if is_banned_now %}
+        <input type="hidden" name="action" value="unban">
+        <fieldset class="module aligned">
+          <h2>۳. رفع مسدودیت حساب کاربر (Unban)</h2>
+          <div class="form-row">
+            <div>
+              این کاربر هم‌اکنون مسدود است و امکان خرید، شارژ کیف‌پول یا ثبت تیکت ندارد.
+            </div>
+          </div>
+        </fieldset>
+        <div class="submit-row">
+          <input type="submit" class="default" value="✅ رفع مسدودیت و بازگردانی دسترسی">
+          <a href="{{ detail }}" class="closelink">بازگشت به پروندهٔ مشتری</a>
+        </div>
+      {% else %}
+        <input type="hidden" name="action" value="ban">
+        <fieldset class="module aligned">
+          <h2>۳. مسدودسازی کاربر متخلف (Ban)</h2>
+          <div class="form-row">
+            <div>
+              <label for="id_ban_mode">مدت مسدودسازی:</label>
+              <select name="ban_mode" id="id_ban_mode">
+                <option value="permanent">مسدودسازی دائمی</option>
+                <option value="24h">موقت — ۲۴ ساعت</option>
+                <option value="7d">موقت — ۷ روز</option>
+                <option value="30d">موقت — ۳۰ روز</option>
+                <option value="custom_days">موقت — تعداد روز دلخواه</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row">
+            <div>
+              <label for="id_custom_ban_days">تعداد روز (در صورت انتخاب تعداد روز دلخواه):</label>
+              <input type="number" name="custom_ban_days" id="id_custom_ban_days" min="1" max="3650" value="3" class="vIntegerField">
+            </div>
+          </div>
+          <div class="form-row">
+            <div>
+              <label for="id_ban_reason">علت مسدودسازی (به کاربر نمایش داده می‌شود):</label>
+              <input type="text" name="ban_reason" id="id_ban_reason" maxlength="300" class="vTextField"
+                     placeholder="مثلاً تخلف از قوانین استفاده یا سوءاستفاده از پشتیبانی">
+            </div>
+          </div>
+        </fieldset>
+        <div class="submit-row">
+          <input type="submit" value="🚫 مسدود کردن کاربر" style="background: #ba2121; color: #fff;">
+          <a href="{{ detail }}" class="closelink">بازگشت به پروندهٔ مشتری</a>
+        </div>
+      {% endif %}
+    </form>
+  </div>
+{% endblock %}

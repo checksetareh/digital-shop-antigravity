@@ -24,6 +24,7 @@ from orders.gateways import (
 )
 from orders.models import Order, PaymentAttempt, WalletTopUp
 from orders.services import get_or_update_customer
+from orders.vip import AutomaticVipQuote
 from orders.wallet_topups import (
     confirm_stars_wallet_topup,
     has_applied_topup_credit,
@@ -102,6 +103,7 @@ def attach_gateway_options(
     message_id: int,
     summary_callback: str,
     discount_quote: DiscountQuote | None = None,
+    vip_quote: AutomaticVipQuote | None = None,
 ) -> CatalogMenu:
     """Add unified Toman payment button and/or Telegram Stars button to an in-stock paid summary."""
     selection = menu.selection
@@ -110,7 +112,12 @@ def attach_gateway_options(
     if selection.quoted_price is not None and selection.price != selection.quoted_price:
         return menu
 
-    effective_price = discount_quote.final_price if discount_quote is not None else selection.price
+    resolved_vip = (
+        discount_checkout.get_vip_quote_for_telegram_user(user.id, selection.price)
+        if vip_quote is None
+        else vip_quote
+    )
+    effective_price = discount_quote.final_price if discount_quote is not None else resolved_vip.price_after_vip
     if effective_price <= 0:
         return menu
 
@@ -150,11 +157,20 @@ def _render_toman_invoice_menu(order: Order, attempt: PaymentAttempt, url: str, 
     if order.customer_input:
         details.append(f"مشخصات اکانت شما · {order.customer_input}")
     if order.discount_amount:
-        details.append(
-            f"کد تخفیف · {order.discount_code_text} (−{_number(order.discount_amount)} {order.unit})"
-            if order.discount_code_text
-            else f"تخفیف · {_number(order.discount_amount)} {order.unit}"
-        )
+        if order.vip_discount_amount > 0 and order.discount_code_text:
+            coupon_amt = order.discount_amount - order.vip_discount_amount
+            details.append(
+                f"تخفیف کل · −{_number(order.discount_amount)} {order.unit} "
+                f"(VIP {_number(order.vip_discount_percent_snapshot)}٪ + کد {order.discount_code_text}: −{_number(coupon_amt)})"
+            )
+        elif order.vip_discount_amount > 0:
+            details.append(
+                f"تخفیف خودکار حساب · {_number(order.vip_discount_percent_snapshot)}٪ (−{_number(order.vip_discount_amount)} {order.unit})"
+            )
+        elif order.discount_code_text:
+            details.append(f"کد تخفیف · {order.discount_code_text} (−{_number(order.discount_amount)} {order.unit})")
+        else:
+            details.append(f"تخفیف · {_number(order.discount_amount)} {order.unit}")
     details.append(f"مبلغ قابل پرداخت · {_number(order.amount)} {order.unit}")
 
     check_cb = f"{CHECK_PREFIX}{b62_encode(order.pk)}"

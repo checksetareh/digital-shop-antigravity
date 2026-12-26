@@ -24,6 +24,7 @@ from .reservations import (
     _short_transaction,
     clean_customer_account_input,
 )
+from .vip import assert_customer_not_banned, evaluate_automatic_vip_discount, resolve_customer_vip_profile
 
 
 class WalletDisabled(ValidationError):
@@ -119,22 +120,28 @@ def purchase_with_wallet(
     if not isinstance(attempt_key, str) or not 0 < len(attempt_key.strip()) <= 128 or attempt_key != attempt_key.strip():
         raise ValidationError("کلید تلاش خرید نامعتبر است.")
     wallet_enabled = get_storefront_config().store_credit_enabled
-    if not discount_code and not wallet_enabled:
-        raise WalletDisabled()
 
     # Hold the customer row lock across replay check, discount lock, balance read, stock allocation, and debit.
-    Customer.objects.select_for_update(no_key=True).only("pk").get(pk=customer.pk)
-    existing = Order.objects.select_for_update().filter(customer=customer, attempt_key=attempt_key).first()
+    locked_customer = Customer.objects.select_for_update(no_key=True).get(pk=customer.pk)
+    existing = Order.objects.select_for_update().filter(customer=locked_customer, attempt_key=attempt_key).first()
     if existing is not None:
         if existing.plan_id != plan_id:
             raise ValidationError("این تلاش خرید برای پلن دیگری ثبت شده است.")
         if existing.status == Order.Status.CONFIRMED:
             return WalletPurchaseResult(
                 order=existing,
-                remaining_balance=confirmed_toman_balance(customer.pk),
+                remaining_balance=confirmed_toman_balance(locked_customer.pk),
                 created=False,
             )
         raise ValidationError("این تلاش خرید دیگر معتبر نیست.")
+
+    assert_customer_not_banned(locked_customer)
+    if (
+        not discount_code
+        and not wallet_enabled
+        and resolve_customer_vip_profile(locked_customer).effective_discount_percent < 100
+    ):
+        raise WalletDisabled()
 
     locked_discount = lock_discount_by_raw_code(discount_code) if discount_code else None
     plan = ProductPlan.objects.only("id").filter(pk=plan_id).first()
@@ -165,29 +172,32 @@ def purchase_with_wallet(
         if cleaned_quote != base_price:
             raise PriceChanged()
 
-    final_price = base_price
-    discount_amount = Decimal(0)
+    vip_quote = evaluate_automatic_vip_discount(customer=locked_customer, base_price=base_price)
+    final_price = vip_quote.price_after_vip
+    coupon_discount_amount = Decimal(0)
     applied_discount = None
     applied_code_text = ""
     if discount_code:
         quote = evaluate_discount_code(
             raw_code=discount_code,
-            customer=customer,
+            customer=locked_customer,
             plan_id=plan.pk,
             product_id=product_id,
             category_id=category_id,
             base_price=base_price,
             locked_discount=locked_discount,
+            vip_quote=vip_quote,
         )
         final_price = quote.final_price
-        discount_amount = quote.discount_amount
+        coupon_discount_amount = quote.discount_amount
         applied_discount = quote.discount
         applied_code_text = quote.code
+    discount_amount = vip_quote.discount_amount + coupon_discount_amount
 
     if final_price > 0 and not wallet_enabled:
         raise WalletDisabled()
 
-    current_balance = confirmed_toman_balance(customer.pk)
+    current_balance = confirmed_toman_balance(locked_customer.pk)
     if current_balance < final_price:
         raise InsufficientCredit(balance=current_balance, required=final_price)
 
@@ -202,7 +212,7 @@ def purchase_with_wallet(
 
     now = timezone.now()
     order = Order.objects.create(
-        customer=customer,
+        customer=locked_customer,
         plan_id=plan_id,
         attempt_key=attempt_key,
         number=uuid4().hex,
@@ -213,6 +223,9 @@ def purchase_with_wallet(
         discount_amount=discount_amount,
         discount_code=applied_discount,
         discount_code_text=applied_code_text,
+        vip_tier_snapshot=vip_quote.source_key,
+        vip_discount_percent_snapshot=vip_quote.percent,
+        vip_discount_amount=vip_quote.discount_amount,
         is_manual_fulfillment=bool(is_manual),
         is_supplier_fulfillment=bool(is_supplier),
         supplier_provider_id=supplier_provider_id,

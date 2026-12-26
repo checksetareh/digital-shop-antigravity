@@ -16,6 +16,7 @@ from catalog.models import StorefrontSettings
 from catalog.selectors import get_storefront_config
 from config.operations import observe
 from .models import Customer, Order, SupportMessage, SupportNotification, SupportTicket
+from .vip import active_banned_customers_q, assert_customer_not_banned
 
 
 MAX_OPEN_TICKETS_PER_CUSTOMER = 5
@@ -95,7 +96,9 @@ def derive_ticket_subject(
 def authorized_admin_chat_ids() -> list[int]:
     env_ids = {int(uid) for uid in settings.BOT_ADMIN_IDS if int(uid) > 0}
     db_ids = set(
-        Customer.objects.filter(is_bot_admin=True, telegram_id__gt=0).values_list("telegram_id", flat=True)
+        Customer.objects.filter(is_bot_admin=True, telegram_id__gt=0)
+        .exclude(active_banned_customers_q())
+        .values_list("telegram_id", flat=True)
     )
     return sorted(env_ids | db_ids)
 
@@ -142,9 +145,10 @@ def create_support_ticket(
         category = SupportTicket.Category.OTHER
     cleaned_body = clean_ticket_body(body)
 
-    Customer.objects.select_for_update(no_key=True).only("pk").get(pk=customer.pk)
+    locked_customer = Customer.objects.select_for_update(no_key=True).get(pk=customer.pk)
+    assert_customer_not_banned(locked_customer)
     if order is not None:
-        if order.customer_id != customer.pk:
+        if order.customer_id != locked_customer.pk:
             raise ValidationError("این سفارش متعلق به حساب شما نیست.")
         category = SupportTicket.Category.ORDER
 
@@ -195,6 +199,7 @@ def add_customer_ticket_reply(
     body: str,
     require_enabled: bool = True,
 ) -> tuple[SupportTicket, SupportMessage]:
+    assert_customer_not_banned(Customer.objects.get(pk=customer.pk))
     if require_enabled and not get_storefront_config().support_tickets_enabled:
         raise ValidationError("سیستم تیکت پشتیبانی در حال حاضر غیرفعال است.")
     cleaned_body = clean_ticket_body(body)

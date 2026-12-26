@@ -7,10 +7,14 @@ from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.signing import b62_decode, b62_encode
 
+from decimal import Decimal
+
 from catalog import selectors
 from catalog.models import TOMAN_UNIT
 from orders.discounts import DiscountQuote, preview_discount_for_plan
+from orders.models import Customer
 from orders.services import get_or_update_customer
+from orders.vip import AutomaticVipQuote, evaluate_automatic_vip_discount
 from .catalog import (
     CatalogMenu,
     HOME,
@@ -97,6 +101,11 @@ def get_active_discount_quote(
     return quote, ""
 
 
+def get_vip_quote_for_telegram_user(telegram_id: int, base_price: Decimal) -> AutomaticVipQuote:
+    customer = Customer.objects.filter(telegram_id=telegram_id).first()
+    return evaluate_automatic_vip_discount(customer=customer, base_price=base_price)
+
+
 def decorate_summary_with_discount(
     menu: CatalogMenu,
     *,
@@ -113,6 +122,7 @@ def decorate_summary_with_discount(
         return menu, None
 
     cache.set(summary_back_key(bot_id, user.id, message_id), summary_callback, COUPON_TTL)
+    vip_quote = get_vip_quote_for_telegram_user(user.id, selection.price)
     quote, expiry_notice = get_active_discount_quote(
         bot_id=bot_id, user=user, message_id=message_id, plan_id=selection.plan_id,
     )
@@ -124,10 +134,17 @@ def decorate_summary_with_discount(
             if quote.final_price == 0
             else f"{_number(quote.final_price)} {TOMAN_UNIT}"
         )
-        discount_block = (
-            f"🏷️ کد تخفیف فعال · {quote.code} (−{_number(quote.discount_amount)} {TOMAN_UNIT})\n"
-            f"💳 مبلغ قابل پرداخت · {payable_text}"
-        )
+        if vip_quote.discount_amount > 0:
+            discount_block = (
+                f"👑 تخفیف خودکار حساب · {vip_quote.source_label} (−{_number(vip_quote.discount_amount)} {TOMAN_UNIT})\n"
+                f"🏷️ کد تخفیف فعال · {quote.code} (−{_number(quote.discount_amount)} {TOMAN_UNIT})\n"
+                f"💳 مبلغ قابل پرداخت · {payable_text}"
+            )
+        else:
+            discount_block = (
+                f"🏷️ کد تخفیف فعال · {quote.code} (−{_number(quote.discount_amount)} {TOMAN_UNIT})\n"
+                f"💳 مبلغ قابل پرداخت · {payable_text}"
+            )
         extra_sections.append(discount_block)
         clear_btn = InlineKeyboardButton(
             text=f"❌ حذف کد تخفیف ({quote.code})",
@@ -143,8 +160,24 @@ def decorate_summary_with_discount(
             quote,
         )
 
+    if vip_quote.discount_amount > 0:
+        payable_text = (
+            "رایگان (۰ تومان)"
+            if vip_quote.price_after_vip == 0
+            else f"{_number(vip_quote.price_after_vip)} {TOMAN_UNIT}"
+        )
+        extra_sections.append(
+            f"👑 تخفیف خودکار حساب · {vip_quote.source_label} (−{_number(vip_quote.discount_amount)} {TOMAN_UNIT})\n"
+            f"💳 مبلغ قابل پرداخت · {payable_text}"
+        )
+
     rows = list(menu.markup.inline_keyboard)
-    if selectors.has_usable_discount_codes():
+    can_enter_coupon = (
+        selectors.has_usable_discount_codes()
+        and vip_quote.price_after_vip > 0
+        and (vip_quote.discount_amount == 0 or vip_quote.allow_stacking_with_coupon)
+    )
+    if can_enter_coupon:
         ask_btn = InlineKeyboardButton(
             text="🏷️ ثبت کد تخفیف",
             callback_data=f"{ASK_PREFIX}{b62_encode(selection.plan_id)}",

@@ -13,6 +13,7 @@ from django.utils import timezone
 
 from catalog.models import Product, TOMAN_UNIT
 from .models import BroadcastCampaign, BroadcastRecipient, CreditEntry, Customer, Order
+from .vip import active_banned_customers_q
 
 
 BROADCAST_LEASE_SECONDS = 120
@@ -40,7 +41,7 @@ class BroadcastRecipientPayload:
 
 
 def resolve_broadcast_audience_queryset(*, audience: str, target_product_id: int | None = None):
-    base = Customer.objects.filter(telegram_id__gt=0)
+    base = Customer.objects.filter(telegram_id__gt=0).exclude(active_banned_customers_q())
     confirmed_for_customer = Order.objects.filter(
         customer_id=OuterRef("pk"),
         status=Order.Status.CONFIRMED,

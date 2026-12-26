@@ -491,6 +491,7 @@ def _reuse_active_web_checkout(
     plan_id: int,
     expected_discount_code: str,
     expected_customer_input: str = "",
+    expected_vip_discount_amount: Decimal | None = None,
 ):
     now = timezone.now()
     active_order = (
@@ -510,6 +511,11 @@ def _reuse_active_web_checkout(
         if not active_order.payment_unknown:
             cancel_purchase(customer=customer, order_id=active_order.pk)
         return None
+    vip_matches = (
+        expected_vip_discount_amount is None
+        or active_order.vip_discount_amount == expected_vip_discount_amount
+    )
+    code_matches = active_order.discount_code_text == expected_discount_code
     open_attempt = (
         active_order.payment_attempts.select_related("order")
         .filter(channel=PaymentAttempt.Channel.WEB, provider__in=("zibal", "zarinpal"))
@@ -518,10 +524,12 @@ def _reuse_active_web_checkout(
         .first()
     )
     if open_attempt is not None:
+        if not vip_matches or not code_matches:
+            return None
         adapter = adapter_for_web_attempt(open_attempt)
         url = adapter.checkout_url(open_attempt)
         return active_order, open_attempt, url or ""
-    if active_order.discount_code_text == expected_discount_code and not active_order.payment_unknown:
+    if code_matches and vip_matches and not active_order.payment_unknown:
         return active_order, None, ""
     if not active_order.payment_unknown:
         cancel_purchase(customer=customer, order_id=active_order.pk)
@@ -538,27 +546,44 @@ def start_toman_gateway_checkout(
     selector=secret_choice,
 ) -> tuple[Order, PaymentAttempt, str]:
     """Reserve unit and issue a Toman web payment link using random Zibal/Zarinpal switching + failover."""
+    from .vip import assert_customer_not_banned, evaluate_automatic_vip_discount
+
+    fresh_customer = Customer.objects.get(pk=customer.pk)
+    assert_customer_not_banned(fresh_customer)
+
     cfg = get_gateway_runtime_config()
     ordered_adapters = choose_toman_adapter_order(cfg, selector=selector)
     if not ordered_adapters:
         raise ValidationError("درگاه پرداخت آنلاین تومانی در حال حاضر فعال نیست.")
 
+    plan = ProductPlan.objects.sellable().filter(pk=plan_id).first()
+    expected_vip_disc = (
+        evaluate_automatic_vip_discount(customer=fresh_customer, base_price=plan.price).discount_amount
+        if plan is not None
+        else None
+    )
+
     normalized_disc = normalize_discount_code(discount_code) if discount_code else ""
     cleaned_input = (customer_input or "").strip()
-    reused = _reuse_active_web_checkout(customer, plan_id, normalized_disc, cleaned_input)
+    reused = _reuse_active_web_checkout(
+        fresh_customer,
+        plan_id,
+        normalized_disc,
+        cleaned_input,
+        expected_vip_discount_amount=expected_vip_disc,
+    )
     if reused is not None and reused[1] is not None:
         return reused
 
     if reused is not None and reused[1] is None:
         order = reused[0]
     else:
-        plan = ProductPlan.objects.sellable().filter(pk=plan_id).first()
         if plan is None:
             raise ValidationError("این پلن در حال حاضر قابل خرید نیست.")
         if quoted_price is not None and plan.price != Decimal(quoted_price):
             raise ValidationError("قیمت پلن تغییر کرده است. خلاصهٔ پلن را دوباره باز کنید.")
         order = start_purchase(
-            customer=customer,
+            customer=fresh_customer,
             plan=plan,
             attempt_key=f"web-toman:{uuid4().hex}",
             discount_code=discount_code,
@@ -685,6 +710,11 @@ def start_stars_checkout(
     customer_input: str = "",
 ) -> tuple[Order, PaymentAttempt, str]:
     """Reserve unit and create a pending Telegram Stars (XTR) invoice attempt."""
+    from .vip import assert_customer_not_banned, evaluate_automatic_vip_discount
+
+    fresh_customer = Customer.objects.get(pk=customer.pk)
+    assert_customer_not_banned(fresh_customer)
+
     cfg = get_gateway_runtime_config()
     if not cfg.stars_enabled:
         raise ValidationError("پرداخت با Telegram Stars در حال حاضر فعال نیست.")
@@ -695,16 +725,19 @@ def start_stars_checkout(
     if quoted_price is not None and plan.price != Decimal(quoted_price):
         raise ValidationError("قیمت پلن تغییر کرده است. خلاصهٔ پلن را دوباره باز کنید.")
 
-    # Reuse an active pending Stars order for the same buyer, plan, discount code, and account input if still valid.
+    expected_vip = evaluate_automatic_vip_discount(customer=fresh_customer, base_price=plan.price)
+
+    # Reuse an active pending Stars order for the same buyer, plan, VIP quote, discount code, and account input if still valid.
     normalized_disc = normalize_discount_code(discount_code) if discount_code else ""
     cleaned_input = (customer_input or "").strip()
     existing_order = (
         Order.objects.filter(
-            customer=customer,
+            customer=fresh_customer,
             plan_id=plan_id,
             status=Order.Status.PENDING,
             reserved_until__gt=timezone.now(),
             discount_code_text=normalized_disc,
+            vip_discount_amount=expected_vip.discount_amount,
             customer_input=cleaned_input,
             attempt_key__startswith="tg-stars:",
         )
@@ -726,7 +759,7 @@ def start_stars_checkout(
             return existing_order, existing_attempt, stars_invoice_payload(bot_id, existing_attempt)
 
     order = start_purchase(
-        customer=customer,
+        customer=fresh_customer,
         plan=plan,
         attempt_key=f"tg-stars:{uuid4().hex}",
         discount_code=discount_code,
@@ -765,6 +798,10 @@ def validate_stars_pre_checkout(
     order = attempt.order
     if order.customer.telegram_id != telegram_user_id:
         return False, "این صورتحساب به حساب تلگرام دیگری تعلق دارد."
+    if order.customer.is_currently_banned():
+        from .vip import format_customer_ban_message
+
+        return False, format_customer_ban_message(order.customer)
     if currency != "XTR" or total_amount != int(attempt.expected_amount):
         return False, "مبلغ صورتحساب تغییر کرده است. دوباره تلاش کنید."
     if order.status == Order.Status.CONFIRMED:

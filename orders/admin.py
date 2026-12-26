@@ -6,6 +6,7 @@ from django.contrib.admin.views.main import ChangeList
 from django.core import signing
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
+from django.db.models import Q
 from django.http import HttpResponseBadRequest, HttpResponseNotAllowed
 from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
@@ -46,6 +47,7 @@ from .models import (
     SupportMessage,
     SupportNotification,
     SupportTicket,
+    VipProgramSettings,
     WalletTopUp,
 )
 from .selectors import (
@@ -55,6 +57,17 @@ from .selectors import (
     with_payment_state,
 )
 from .support import close_support_ticket, reopen_support_ticket, reply_to_support_ticket
+from .vip import (
+    TIER_METADATA,
+    active_banned_customers_q,
+    ban_customer,
+    get_vip_runtime_config,
+    get_vip_tier_distribution_stats,
+    resolve_customer_vip_profile,
+    set_customer_manual_vip_tier,
+    set_customer_personal_discount,
+    unban_customer,
+)
 from .wallet import adjust_customer_credit, confirmed_toman_balance
 
 
@@ -277,6 +290,20 @@ class OrderAdmin(SalesReadOnlyAdmin):
     def discount_display(self, obj):
         if not obj.discount_amount:
             return "—"
+        if obj.vip_discount_amount > 0:
+            coupon_part = max(0, obj.discount_amount - obj.vip_discount_amount)
+            tier_lbl = TIER_METADATA.get(obj.vip_tier_snapshot, ("VIP", "VIP"))[1]
+            if coupon_part > 0 and obj.discount_code_text:
+                return (
+                    f"{display_amount(obj.discount_amount)} {obj.unit} "
+                    f"(VIP {tier_lbl} {display_amount(obj.vip_discount_percent_snapshot)}٪: "
+                    f"{display_amount(obj.vip_discount_amount)} + کد {obj.discount_code_text}: "
+                    f"{display_amount(coupon_part)})"
+                )
+            return (
+                f"{display_amount(obj.vip_discount_amount)} {obj.unit} "
+                f"(تخفیف خودکار {tier_lbl} · {display_amount(obj.vip_discount_percent_snapshot)}٪)"
+            )
         base = f"{display_amount(obj.discount_amount)} {obj.unit}"
         if obj.discount_code_text:
             return f"{base} (کد {obj.discount_code_text})"
@@ -658,14 +685,76 @@ class WalletAdjustmentForm(forms.Form):
     token = forms.CharField(widget=forms.HiddenInput)
 
 
+class BannedCustomerFilter(admin.SimpleListFilter):
+    title = "وضعیت مسدودسازی (Ban)"
+    parameter_name = "ban_state"
+
+    def lookups(self, request, model_admin):
+        return (
+            ("active", "🚫 مسدودهای فعال"),
+            ("unbanned", "✅ کاربران آزاد (غیرمسدود)"),
+        )
+
+    def queryset(self, request, queryset):
+        val = self.value()
+        if val == "active":
+            return queryset.filter(active_banned_customers_q())
+        if val == "unbanned":
+            return queryset.exclude(active_banned_customers_q())
+        return queryset
+
+
+class ManualVipTierFilter(admin.SimpleListFilter):
+    title = "سطح دستی VIP / همکار"
+    parameter_name = "vip_tier"
+
+    def lookups(self, request, model_admin):
+        return (
+            ("manual_any", "👑 همهٔ سطوح ویژهٔ دستی"),
+            ("partner", "🤝 همکار / نماینده"),
+            ("diamond", "💎 الماسی (دستی)"),
+            ("gold", "🥇 طلایی (دستی)"),
+            ("silver", "🥈 نقره‌ای (دستی)"),
+            ("bronze", "🥉 برنزی (دستی)"),
+        )
+
+    def queryset(self, request, queryset):
+        val = self.value()
+        if val == "manual_any":
+            return queryset.exclude(manual_vip_tier__in=(Customer.ManualVipTier.AUTO, Customer.ManualVipTier.NONE))
+        if val in {"partner", "diamond", "gold", "silver", "bronze"}:
+            return queryset.filter(manual_vip_tier=val)
+        return queryset
+
+
+class PersonalDiscountFilter(admin.SimpleListFilter):
+    title = "تخفیف اختصاصی مدیریت"
+    parameter_name = "pdisc"
+
+    def lookups(self, request, model_admin):
+        return (
+            ("active", "🎁 دارای تخفیف اختصاصی فعال"),
+        )
+
+    def queryset(self, request, queryset):
+        if self.value() == "active":
+            now = timezone.now()
+            return queryset.filter(personal_discount_percent__gt=0).filter(
+                Q(personal_discount_expires_at__isnull=True) | Q(personal_discount_expires_at__gt=now)
+            )
+        return queryset
+
+
 @admin.register(Customer)
 class CustomerAdmin(SalesReadOnlyAdmin):
     list_display = ("display_name", "telegram_username", "telegram_id", "confirmed_orders", "joined_at")
-    search_fields = ("display_name", "username", "telegram_id__exact")
+    list_filter = (BannedCustomerFilter, ManualVipTierFilter, PersonalDiscountFilter, "is_bot_admin")
+    search_fields = ("display_name", "username", "telegram_id__exact", "ban_reason", "personal_discount_note")
     ordering = ("-joined_at", "-pk")
     list_per_page = 50
     show_full_result_count = False
     wallet_salt = "orders.admin.wallet-credit"
+    moderate_salt = "orders.admin.customer-moderate"
     actions = ("grant_bot_admin", "revoke_bot_admin")
 
     def get_queryset(self, request):
@@ -677,6 +766,11 @@ class CustomerAdmin(SalesReadOnlyAdmin):
                 "<int:object_id>/credit/",
                 self.admin_site.admin_view(self.adjust_credit_view),
                 name="orders_customer_credit",
+            ),
+            path(
+                "<int:object_id>/moderate/",
+                self.admin_site.admin_view(self.moderate_customer_view),
+                name="orders_customer_moderate",
             ),
         ] + super().get_urls()
 
@@ -705,19 +799,29 @@ class CustomerAdmin(SalesReadOnlyAdmin):
         self.message_user(request, f"دسترسی مدیریت داخل ربات برای {display_amount(updated)} کاربر لغو شد.", messages.SUCCESS)
 
     def get_list_display(self, request):
-        columns = ["display_name", "telegram_username", "telegram_id"]
+        self._cached_vip_cfg = get_vip_runtime_config()
+        columns = [
+            "display_name",
+            "telegram_username",
+            "telegram_id",
+            "moderation_status_badge",
+            "vip_status_display",
+        ]
         if self._can_view_wallet(request.user):
             columns.append("wallet_balance")
-        columns.extend(["confirmed_orders", "is_bot_admin", "joined_at"])
+        columns.extend(["confirmed_orders", "net_spent_display", "is_bot_admin", "joined_at"])
         if request.user.has_perm("orders.add_creditentry"):
             columns.append("adjust_credit_action")
+        if request.user.has_perm("orders.moderate_customer"):
+            columns.append("moderate_customer_action")
         return tuple(columns)
 
     def get_fields(self, request, obj=None):
         fields = [
             "display_name", "telegram_username", "telegram_id", "is_bot_admin",
+            "moderation_status_detail", "vip_status_detail",
             "referral_code_display", "referred_by_link",
-            "joined_at", "confirmed_orders",
+            "joined_at", "confirmed_orders", "net_spent_display",
         ]
         if self._can_view_wallet(request.user):
             fields.append("wallet_balance")
@@ -725,6 +829,8 @@ class CustomerAdmin(SalesReadOnlyAdmin):
             fields.append("ledger_link")
         if request.user.has_perm("orders.add_creditentry"):
             fields.append("adjust_credit_action")
+        if request.user.has_perm("orders.moderate_customer"):
+            fields.append("moderate_customer_action")
         return tuple(fields)
 
     def get_readonly_fields(self, request, obj=None):
@@ -756,6 +862,192 @@ class CustomerAdmin(SalesReadOnlyAdmin):
     def confirmed_orders(self, obj):
         total = getattr(obj, "confirmed_orders_total", 0)
         return display_amount(total)
+
+    @admin.display(description="مجموع خرید خالص", ordering="net_spent_toman")
+    def net_spent_display(self, obj):
+        val = getattr(obj, "net_spent_toman", 0) or 0
+        return f"{display_amount(val)} {TOMAN_UNIT}"
+
+    @admin.display(description="وضعیت دسترسی")
+    def moderation_status_badge(self, obj):
+        if obj.is_currently_banned():
+            if obj.banned_until is not None:
+                return f"🚫 مسدود تا {local_datetime(obj.banned_until)}"
+            return "🚫 مسدود دائمی"
+        return "✅ آزاد"
+
+    @admin.display(description="وضعیت مسدودیت حساب")
+    def moderation_status_detail(self, obj):
+        if not obj.is_currently_banned():
+            return "✅ حساب آزاد و فعال است"
+        kind = f"موقت تا {local_datetime(obj.banned_until)}" if obj.banned_until else "دائمی"
+        reason = f" · علت: {obj.ban_reason}" if obj.ban_reason else ""
+        return f"🚫 مسدود ({kind}){reason}"
+
+    @admin.display(description="سطح VIP / تخفیف خودکار")
+    def vip_status_display(self, obj):
+        cfg = getattr(self, "_cached_vip_cfg", None) or get_vip_runtime_config()
+        prof = resolve_customer_vip_profile(obj, cfg=cfg)
+        if prof.effective_discount_percent <= 0 and prof.tier_key == "none":
+            return "⚪ عادی"
+        return prof.effective_source_label or prof.tier_label
+
+    @admin.display(description="جزئیات سطح VIP و تخفیف اختصاصی")
+    def vip_status_detail(self, obj):
+        prof = resolve_customer_vip_profile(obj)
+        parts = [f"سطح فعلی: {prof.tier_label} ({'دستی' if prof.is_manual_tier else 'خودکار'})"]
+        if prof.personal_discount_percent > 0:
+            exp = (
+                f"موقت تا {local_datetime(prof.personal_discount_expires_at)}"
+                if prof.personal_discount_expires_at
+                else "دائمی"
+            )
+            note = f" — {prof.personal_discount_note}" if prof.personal_discount_note else ""
+            parts.append(f"تخفیف اختصاصی: {display_amount(prof.personal_discount_percent)}٪ ({exp}){note}")
+        parts.append(f"تخفیف خودکار مؤثر روی خریدها: {display_amount(prof.effective_discount_percent)}٪")
+        if prof.remaining_to_next_tier_toman is not None:
+            parts.append(
+                f"مانده تا {prof.next_tier_label}: {display_amount(prof.remaining_to_next_tier_toman)} {TOMAN_UNIT}"
+            )
+        return " | ".join(parts)
+
+    @admin.display(description="مدیریت VIP / مسدودسازی")
+    def moderate_customer_action(self, obj):
+        if not obj or not obj.pk:
+            return "—"
+        url = reverse("admin:orders_customer_moderate", args=[obj.pk], current_app=self.admin_site.name)
+        return format_html('<a href="{}">مدیریت VIP / Ban</a>', url)
+
+    def moderate_customer_view(self, request, object_id: int):
+        if not (self.has_view_permission(request) and request.user.has_perm("orders.moderate_customer")):
+            raise PermissionDenied
+        if request.method not in ("GET", "POST"):
+            return HttpResponseNotAllowed(["GET", "POST"])
+        customer = get_object_or_404(self.get_queryset(request), pk=object_id)
+        detail = reverse("admin:orders_customer_change", args=[customer.pk], current_app=self.admin_site.name)
+        moderate_url = reverse("admin:orders_customer_moderate", args=[customer.pk], current_app=self.admin_site.name)
+
+        if request.method == "POST":
+            raw_token = request.POST.get("token", "")
+            try:
+                actor_id, target_id = signing.loads(raw_token, salt=self.moderate_salt, max_age=3600)
+            except signing.BadSignature:
+                return HttpResponseBadRequest("نشست فرم منقضی یا نامعتبر است. دوباره فرم را باز کنید.")
+            if (actor_id, target_id) != (request.user.pk, customer.pk):
+                raise PermissionDenied
+
+            act = request.POST.get("action", "")
+            try:
+                if act == "ban":
+                    ban_mode = request.POST.get("ban_mode", "permanent")
+                    reason = request.POST.get("ban_reason", "")
+                    dur_days = None
+                    dur_hours = None
+                    if ban_mode == "24h":
+                        dur_hours = 24
+                    elif ban_mode == "7d":
+                        dur_days = 7
+                    elif ban_mode == "30d":
+                        dur_days = 30
+                    elif ban_mode == "custom_days":
+                        try:
+                            dur_days = int(request.POST.get("custom_ban_days", "0").strip())
+                        except ValueError:
+                            raise ValidationError("تعداد روز مسدودسازی موقت باید عدد صحیح مثبت باشد.")
+                        if not 1 <= dur_days <= 3650:
+                            raise ValidationError("تعداد روز مسدودسازی موقت باید بین ۱ تا ۳۶۵۰ روز باشد.")
+                    updated = ban_customer(
+                        customer_id=customer.pk,
+                        reason=reason,
+                        duration_days=dur_days,
+                        duration_hours=dur_hours,
+                    )
+                    self.log_change(request, updated, f"مسدودسازی کاربر توسط {request.user.get_username()} · علت: {updated.ban_reason or '—'}")
+                    self.message_user(request, "کاربر با موفقیت مسدود شد.", messages.WARNING)
+                    return redirect(moderate_url)
+
+                if act == "unban":
+                    updated = unban_customer(customer_id=customer.pk)
+                    self.log_change(request, updated, f"رفع مسدودیت کاربر توسط {request.user.get_username()}")
+                    self.message_user(request, "مسدودیت کاربر برطرف شد.", messages.SUCCESS)
+                    return redirect(moderate_url)
+
+                if act == "set_tier":
+                    tier = request.POST.get("manual_vip_tier", Customer.ManualVipTier.AUTO)
+                    updated = set_customer_manual_vip_tier(customer_id=customer.pk, tier=tier)
+                    self.log_change(
+                        request,
+                        updated,
+                        f"تغییر سطح کاربری به {updated.get_manual_vip_tier_display()} توسط {request.user.get_username()}",
+                    )
+                    self.message_user(request, "سطح کاربری VIP / همکار ذخیره شد.", messages.SUCCESS)
+                    return redirect(moderate_url)
+
+                if act == "set_personal_discount":
+                    if request.POST.get("clear_personal") == "1":
+                        updated = set_customer_personal_discount(customer_id=customer.pk, percent=0)
+                        self.log_change(request, updated, f"حذف تخفیف اختصاصی توسط {request.user.get_username()}")
+                        self.message_user(request, "تخفیف اختصاصی کاربر حذف شد.", messages.SUCCESS)
+                        return redirect(moderate_url)
+                    try:
+                        pct = int(request.POST.get("personal_percent", "0").strip())
+                    except ValueError:
+                        raise ValidationError("درصد تخفیف اختصاصی باید عدد صحیح بین ۰ تا ۱۰۰ باشد.")
+                    dur_mode = request.POST.get("personal_duration_mode", "permanent")
+                    dur_days = None
+                    if dur_mode == "custom_days" and pct > 0:
+                        try:
+                            dur_days = int(request.POST.get("personal_duration_days", "0").strip())
+                        except ValueError:
+                            raise ValidationError("مدت اعتبار تخفیف موقت باید عدد صحیح مثبت (بر حسب روز) باشد.")
+                        if not 1 <= dur_days <= 3650:
+                            raise ValidationError("مدت اعتبار تخفیف موقت باید بین ۱ تا ۳۶۵۰ روز باشد.")
+                    note = request.POST.get("personal_note", "")
+                    updated = set_customer_personal_discount(
+                        customer_id=customer.pk,
+                        percent=pct,
+                        duration_days=dur_days,
+                        note=note,
+                    )
+                    self.log_change(
+                        request,
+                        updated,
+                        f"ثبت تخفیف اختصاصی {display_amount(pct)}٪ توسط {request.user.get_username()}",
+                    )
+                    self.message_user(request, "تخفیف اختصاصی کاربر ذخیره شد.", messages.SUCCESS)
+                    return redirect(moderate_url)
+
+                return HttpResponseBadRequest("عملیات درخواستی معتبر نیست.")
+            except ValidationError as exc:
+                self.message_user(request, " ".join(exc.messages), messages.ERROR)
+
+        customer = get_object_or_404(self.get_queryset(request), pk=object_id)
+        vip_cfg = get_vip_runtime_config()
+        vip_profile = resolve_customer_vip_profile(customer, cfg=vip_cfg)
+        token = signing.dumps([request.user.pk, customer.pk], salt=self.moderate_salt)
+        return TemplateResponse(
+            request,
+            "admin/orders/customer/moderate.html",
+            {
+                **self.admin_site.each_context(request),
+                "title": f"مدیریت VIP، تخفیف اختصاصی و مسدودسازی · {customer.display_name}",
+                "opts": self.opts,
+                "customer": customer,
+                "is_banned_now": customer.is_currently_banned(),
+                "banned_until_str": local_datetime(customer.banned_until) if customer.banned_until else "",
+                "vip_cfg": vip_cfg,
+                "vip_profile": vip_profile,
+                "net_spend_fmt": f"{display_amount(vip_profile.net_spend_toman)} {TOMAN_UNIT}",
+                "personal_expires_str": (
+                    local_datetime(vip_profile.personal_discount_expires_at)
+                    if vip_profile.personal_discount_expires_at
+                    else ""
+                ),
+                "tier_choices": Customer.ManualVipTier.choices,
+                "token": token,
+                "detail": detail,
+            },
+        )
 
     @admin.display(description="دفتر کل اعتبار")
     def ledger_link(self, obj):
@@ -1634,4 +1926,77 @@ class SupplierFulfillmentJobAdmin(SalesReadOnlyAdmin):
     @admin.display(description="شناسهٔ سفارش راه دور")
     def remote_order_id(self, obj):
         return obj.order.supplier_remote_order_id or "—"
+
+
+class VipProgramSettingsAdminForm(forms.ModelForm):
+    class Meta:
+        model = VipProgramSettings
+        fields = "__all__"
+        widgets = {
+            "bronze_min_spend_toman": PriceInput,
+            "silver_min_spend_toman": PriceInput,
+            "gold_min_spend_toman": PriceInput,
+            "diamond_min_spend_toman": PriceInput,
+        }
+
+
+@admin.register(VipProgramSettings)
+class VipProgramSettingsAdmin(admin.ModelAdmin):
+    form = VipProgramSettingsAdminForm
+    readonly_fields = ("vip_overview", "updated_at")
+    fieldsets = (
+        ("وضعیت کلی و آمار لحظه‌ای سطوح کاربری", {
+            "fields": ("vip_overview", "vip_tiers_enabled", "allow_stacking_with_coupon"),
+            "description": (
+                "در صورت فعال بودن این سیستم، مشتریان بر اساس مجموع خرید قطعی خالص خود (پس از کسر مرجوعی‌ها) "
+                "به‌طور خودکار وارد یکی از ۴ سطح برنزی، نقره‌ای، طلایی یا الماسی می‌شوند و درصد تخفیف آن سطح "
+                "بدون نیاز به کد تخفیف روی خریدهای بعدی آن‌ها لحاظ می‌گردد. همچنین برای هر کاربر خاص می‌توانید از صفحهٔ "
+                "مشتریان سطح دستی (مثلاً همکار) یا تخفیف اختصاصی دائمی/موقت تعریف کنید."
+            ),
+        }),
+        ("🥉 سطح ۱ — برنزی (Bronze)", {
+            "fields": ("bronze_min_spend_toman", "bronze_discount_percent"),
+        }),
+        ("🥈 سطح ۲ — نقره‌ای (Silver)", {
+            "fields": ("silver_min_spend_toman", "silver_discount_percent"),
+        }),
+        ("🥇 سطح ۳ — طلایی (Gold)", {
+            "fields": ("gold_min_spend_toman", "gold_discount_percent"),
+        }),
+        ("💎 سطح ۴ — الماسی (Diamond)", {
+            "fields": ("diamond_min_spend_toman", "diamond_discount_percent"),
+        }),
+        ("🤝 سطح همکار / نماینده فروش (اعطای دستی)", {
+            "fields": ("partner_discount_percent", "updated_at"),
+        }),
+    )
+
+    @admin.display(description="آمار مشتریان در سطوح مختلف")
+    def vip_overview(self, obj=None):
+        cfg = get_vip_runtime_config()
+        stats = get_vip_tier_distribution_stats(cfg)
+        state = "🟢 فعال" if cfg.vip_tiers_enabled else "🔴 غیرفعال (فقط سطوح دستی و تخفیف اختصاصی اعمال می‌شوند)"
+        return (
+            f"پلکان خودکار خرید: {state} | "
+            f"🥉 برنزی: {display_amount(stats['bronze'])} نفر · "
+            f"🥈 نقره‌ای: {display_amount(stats['silver'])} نفر · "
+            f"🥇 طلایی: {display_amount(stats['gold'])} نفر · "
+            f"💎 الماسی: {display_amount(stats['diamond'])} نفر | "
+            f"🤝 همکار: {display_amount(stats['partner'])} نفر · "
+            f"🎁 تخفیف اختصاصی فعال: {display_amount(stats['personal'])} نفر · "
+            f"🚫 مسدود فعال: {display_amount(stats['banned'])} نفر"
+        )
+
+    def has_add_permission(self, request):
+        return super().has_add_permission(request) and not VipProgramSettings.objects.filter(pk=1).exists()
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def changelist_view(self, request, extra_context=None):
+        if VipProgramSettings.objects.filter(pk=1).exists() and self.has_view_or_change_permission(request):
+            return redirect(reverse("admin:orders_vipprogramsettings_change", args=[1]))
+        if self.has_add_permission(request):
+            return redirect(reverse("admin:orders_vipprogramsettings_add"))
+        return super().changelist_view(request, extra_context)
 

@@ -8,6 +8,7 @@ from django.utils import timezone
 
 from catalog.models import TOMAN_UNIT
 from .models import CreditEntry, Customer, Order, OrderSettlement, PaymentAttempt, PaymentReceipt
+from .vip import customer_net_confirmed_spend_subquery
 
 
 def due_reservations():
@@ -73,4 +74,5 @@ def customers_with_wallet_summary(customers=None):
     return customers.annotate(
         confirmed_balance=Coalesce(Subquery(balance_sq), Decimal(0)),
         confirmed_orders_total=Coalesce(Subquery(orders_sq), 0),
+        net_spent_toman=Coalesce(Subquery(customer_net_confirmed_spend_subquery()), Decimal(0)),
     )

@@ -263,6 +263,11 @@ def start_toman_wallet_topup(
     selector=secret_choice,
 ) -> tuple[WalletTopUp, str]:
     """Create or reuse an online Toman wallet top-up with random Zibal/Zarinpal routing + failover."""
+    from .vip import assert_customer_not_banned
+
+    fresh_customer = Customer.objects.get(pk=customer.pk)
+    assert_customer_not_banned(fresh_customer)
+
     if not get_storefront_config().store_credit_enabled:
         raise WalletDisabled()
     credit_amount = clean_topup_toman_amount(amount)
@@ -661,6 +666,11 @@ def start_stars_wallet_topup(
     customer: Customer,
     amount,
 ) -> tuple[WalletTopUp, str]:
+    from .vip import assert_customer_not_banned
+
+    fresh_customer = Customer.objects.get(pk=customer.pk)
+    assert_customer_not_banned(fresh_customer)
+
     if not get_storefront_config().store_credit_enabled:
         raise WalletDisabled()
     credit_amount = clean_topup_toman_amount(amount)
@@ -724,6 +734,10 @@ def validate_stars_topup_pre_checkout(
         return False, "صورتحساب شارژ کیف‌پول معتبر نیست."
     if topup.customer.telegram_id != telegram_user_id:
         return False, "این صورتحساب به حساب تلگرام دیگری تعلق دارد."
+    if topup.customer.is_currently_banned():
+        from .vip import format_customer_ban_message
+
+        return False, format_customer_ban_message(topup.customer)
     if not get_storefront_config().store_credit_enabled:
         return False, "کیف‌پول فروشگاه در حال حاضر غیرفعال است."
     if currency != "XTR" or total_amount != int(topup.expected_amount):

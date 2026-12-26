@@ -14,6 +14,15 @@ from catalog.validators import is_valid_https_url
 
 
 class Customer(models.Model):
+    class ManualVipTier(models.TextChoices):
+        AUTO = "auto", "محاسبهٔ خودکار بر اساس مجموع خرید"
+        NONE = "none", "عادی (بدون تخفیف سطح)"
+        BRONZE = "bronze", "🥉 سطح برنزی (تنظیم دستی)"
+        SILVER = "silver", "🥈 سطح نقره‌ای (تنظیم دستی)"
+        GOLD = "gold", "🥇 سطح طلایی (تنظیم دستی)"
+        DIAMOND = "diamond", "💎 سطح الماسی (تنظیم دستی)"
+        PARTNER = "partner", "🤝 همکار / نماینده ویژه"
+
     telegram_id = models.BigIntegerField("شناسهٔ تلگرام", unique=True)
     display_name = models.CharField("نام نمایشی", max_length=256)
     username = models.CharField("نام کاربری تلگرام", max_length=64, blank=True)
@@ -22,6 +31,50 @@ class Customer(models.Model):
         default=False,
         db_default=False,
         help_text="با فعال‌سازی، این کاربر می‌تواند با فرمان /admin در تلگرام درگاه‌های پرداخت را روشن یا خاموش کند.",
+    )
+    is_banned = models.BooleanField(
+        "مسدودشده (Ban)",
+        default=False,
+        db_default=False,
+        help_text="در صورت فعال‌بودن (و نرسیدن زمان پایان مسدودیت)، دسترسی کاربر به خرید و بخش‌های ربات مسدود می‌شود.",
+    )
+    ban_reason = models.CharField(
+        "علت مسدودسازی",
+        max_length=300,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    banned_until = models.DateTimeField(
+        "مسدود تا زمان (خالی = مسدودیت دائمی)",
+        null=True,
+        blank=True,
+    )
+    banned_at = models.DateTimeField("زمان ثبت مسدودسازی", null=True, blank=True)
+    manual_vip_tier = models.CharField(
+        "سطح کاربری VIP / همکار",
+        max_length=16,
+        choices=ManualVipTier,
+        default=ManualVipTier.AUTO,
+        db_default="auto",
+    )
+    personal_discount_percent = models.PositiveSmallIntegerField(
+        "درصد تخفیف اختصاصی کاربر (۰ = غیرفعال)",
+        default=0,
+        db_default=0,
+        validators=[MaxValueValidator(100)],
+    )
+    personal_discount_expires_at = models.DateTimeField(
+        "انقضای تخفیف اختصاصی (خالی = دائمی)",
+        null=True,
+        blank=True,
+    )
+    personal_discount_note = models.CharField(
+        "توضیح تخفیف اختصاصی",
+        max_length=200,
+        blank=True,
+        default="",
+        db_default="",
     )
     referral_code = models.CharField(
         "کد دعوت اختصاصی",
@@ -52,12 +105,31 @@ class Customer(models.Model):
     class Meta:
         verbose_name = "مشتری"
         verbose_name_plural = "مشتریان"
+        permissions = [
+            ("moderate_customer", "مدیریت مسدودسازی (Ban)، سطح VIP و تخفیف اختصاصی مشتریان"),
+        ]
         constraints = [
             models.CheckConstraint(
                 condition=models.Q(referred_by__isnull=True) | ~models.Q(referred_by=models.F("pk")),
                 name="orders_customer_no_self_referral",
             ),
+            models.CheckConstraint(
+                condition=models.Q(personal_discount_percent__lte=100),
+                name="orders_customer_personal_disc_range",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    manual_vip_tier__in=["auto", "none", "bronze", "silver", "gold", "diamond", "partner"]
+                ),
+                name="orders_customer_vip_tier_valid",
+            ),
         ]
+
+    def is_currently_banned(self, *, now=None) -> bool:
+        if not self.is_banned or self.telegram_id in settings.BOT_ADMIN_IDS:
+            return False
+        current = timezone.now() if now is None else now
+        return self.banned_until is None or self.banned_until > current
 
 
 class WholeAmountField(models.DecimalField):
@@ -192,6 +264,26 @@ class Order(models.Model):
         blank=True,
     )
     discount_code_text = models.CharField("کد تخفیف ثبت‌شده", max_length=40, blank=True, default="", db_default="")
+    vip_tier_snapshot = models.CharField(
+        "سطح VIP / تخفیف خودکار در زمان سفارش",
+        max_length=32,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    vip_discount_percent_snapshot = models.PositiveSmallIntegerField(
+        "درصد تخفیف خودکار VIP در زمان سفارش",
+        default=0,
+        db_default=0,
+        validators=[MaxValueValidator(100)],
+    )
+    vip_discount_amount = WholeAmountField(
+        "مبلغ تخفیف خودکار VIP / اختصاصی",
+        max_digits=18,
+        decimal_places=0,
+        default=0,
+        db_default=0,
+    )
     is_manual_fulfillment = models.BooleanField(
         "تحویل دستی اپراتور",
         default=False,
@@ -363,6 +455,14 @@ class Order(models.Model):
                     | models.Q(discount_code__isnull=True, discount_code_text="", discount_amount__gt=0)
                 ),
                 name="orders_discount_fields_consistent",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    vip_discount_amount__gte=0,
+                    vip_discount_amount__lte=models.F("discount_amount"),
+                    vip_discount_percent_snapshot__lte=100,
+                ),
+                name="orders_vip_discount_within_total",
             ),
         ]
         indexes = [
@@ -1196,6 +1296,9 @@ class CustomerNotification(models.Model):
         MANUAL_REFUND = "manual_refund", "لغو و بازگشت وجه سفارش دستی"
         MANUAL_ORDER_OP = "manual_order_op", "اعلان سفارش تحویل دستی به اپراتور"
         SUPPLIER_FALLBACK_OP = "supplier_fallback_op", "هشدار خطای API تأمین‌کننده و انتقال به اپراتور"
+        VIP_TIER_UPGRADE = "vip_tier_upgrade", "ارتقای خودکار سطح کاربری VIP"
+        VIP_PERSONAL_GRANT = "vip_personal_grant", "اعطای تخفیف اختصاصی یا سطح VIP"
+        ACCOUNT_MODERATION = "account_moderation", "اطلاع‌رسانی وضعیت مسدودسازی / رفع مسدودیت"
 
     Error = DeliveryError
     Status = DeliveryJob.Status
@@ -1252,6 +1355,9 @@ class CustomerNotification(models.Model):
                         "manual_refund",
                         "manual_order_op",
                         "supplier_fallback_op",
+                        "vip_tier_upgrade",
+                        "vip_personal_grant",
+                        "account_moderation",
                     ],
                     status__in=["pending", "processing", "delivered", "failed"],
                     dedup_key__regex=r"\S",
@@ -1535,3 +1641,142 @@ class SupplierFulfillmentJob(models.Model):
 
     def __str__(self):
         return f"تأمین API سفارش {self.order.number} ({self.get_status_display()})"
+
+
+class VipProgramSettings(models.Model):
+    """Singleton database configuration for 4-tier spend-based VIP automatic discounts and Partner tier."""
+
+    vip_tiers_enabled = models.BooleanField(
+        "فعال‌بودن ارتقای خودکار ۴ سطح کاربری بر اساس مجموع خرید",
+        default=False,
+        db_default=False,
+        help_text=(
+            "با فعال‌سازی، هر مشتری بر اساس مجموع خریدهای قطعی خود در فروشگاه به‌طور خودکار در یکی از سطوح "
+            "برنزی، نقره‌ای، طلایی یا الماسی قرار می‌گیرد و درصد تخفیف آن سطح روی خریدهای بعدی اعمال می‌شود."
+        ),
+    )
+    bronze_min_spend_toman = WholeAmountField(
+        f"حداقل مجموع خرید برای سطح 🥉 برنزی ({TOMAN_UNIT})",
+        max_digits=14,
+        decimal_places=0,
+        default=1_000_000,
+        validators=[MinValueValidator(Decimal("1"))],
+    )
+    bronze_discount_percent = models.PositiveSmallIntegerField(
+        "درصد تخفیف خودکار سطح 🥉 برنزی",
+        default=3,
+        db_default=3,
+        validators=[MaxValueValidator(100)],
+    )
+    silver_min_spend_toman = WholeAmountField(
+        f"حداقل مجموع خرید برای سطح 🥈 نقره‌ای ({TOMAN_UNIT})",
+        max_digits=14,
+        decimal_places=0,
+        default=3_000_000,
+        validators=[MinValueValidator(Decimal("1"))],
+    )
+    silver_discount_percent = models.PositiveSmallIntegerField(
+        "درصد تخفیف خودکار سطح 🥈 نقره‌ای",
+        default=6,
+        db_default=6,
+        validators=[MaxValueValidator(100)],
+    )
+    gold_min_spend_toman = WholeAmountField(
+        f"حداقل مجموع خرید برای سطح 🥇 طلایی ({TOMAN_UNIT})",
+        max_digits=14,
+        decimal_places=0,
+        default=10_000_000,
+        validators=[MinValueValidator(Decimal("1"))],
+    )
+    gold_discount_percent = models.PositiveSmallIntegerField(
+        "درصد تخفیف خودکار سطح 🥇 طلایی",
+        default=10,
+        db_default=10,
+        validators=[MaxValueValidator(100)],
+    )
+    diamond_min_spend_toman = WholeAmountField(
+        f"حداقل مجموع خرید برای سطح 💎 الماسی ({TOMAN_UNIT})",
+        max_digits=14,
+        decimal_places=0,
+        default=25_000_000,
+        validators=[MinValueValidator(Decimal("1"))],
+    )
+    diamond_discount_percent = models.PositiveSmallIntegerField(
+        "درصد تخفیف خودکار سطح 💎 الماسی",
+        default=15,
+        db_default=15,
+        validators=[MaxValueValidator(100)],
+    )
+    partner_discount_percent = models.PositiveSmallIntegerField(
+        "درصد تخفیف پیش‌فرض سطح 🤝 همکار / نماینده",
+        default=20,
+        db_default=20,
+        validators=[MaxValueValidator(100)],
+        help_text="درصد تخفیف خودکار برای کاربرانی که مدیر سطح کاربری آن‌ها را روی «همکار / نماینده ویژه» تنظیم کند.",
+    )
+    allow_stacking_with_coupon = models.BooleanField(
+        "امکان استفادهٔ هم‌زمان کد تخفیف روی قیمتِ تخفیف‌خوردهٔ VIP",
+        default=True,
+        db_default=True,
+        help_text="در صورت غیرفعال‌بودن، کاربرانی که تخفیف VIP فعال دارند نمی‌توانند هم‌زمان کد تخفیف نیز وارد کنند.",
+    )
+    updated_at = models.DateTimeField("آخرین ویرایش", auto_now=True)
+
+    class Meta:
+        verbose_name = "تنظیمات سطوح کاربری VIP و همکار"
+        verbose_name_plural = "تنظیمات سطوح کاربری VIP و همکار"
+        constraints = [
+            models.CheckConstraint(condition=models.Q(pk=1), name="orders_vip_settings_singleton"),
+            models.CheckConstraint(
+                condition=models.Q(
+                    bronze_min_spend_toman__gte=1,
+                    silver_min_spend_toman__gt=models.F("bronze_min_spend_toman"),
+                    gold_min_spend_toman__gt=models.F("silver_min_spend_toman"),
+                    diamond_min_spend_toman__gt=models.F("gold_min_spend_toman"),
+                ),
+                name="orders_vip_thresholds_ascending",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    bronze_discount_percent__lte=100,
+                    silver_discount_percent__lte=100,
+                    gold_discount_percent__lte=100,
+                    diamond_discount_percent__lte=100,
+                    partner_discount_percent__lte=100,
+                    silver_discount_percent__gte=models.F("bronze_discount_percent"),
+                    gold_discount_percent__gte=models.F("silver_discount_percent"),
+                    diamond_discount_percent__gte=models.F("gold_discount_percent"),
+                ),
+                name="orders_vip_percents_ascending",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        self.pk = 1
+        errors = {}
+        b_min = self.bronze_min_spend_toman or Decimal(0)
+        s_min = self.silver_min_spend_toman or Decimal(0)
+        g_min = self.gold_min_spend_toman or Decimal(0)
+        d_min = self.diamond_min_spend_toman or Decimal(0)
+        if not (b_min >= 1 and b_min < s_min < g_min < d_min):
+            errors["silver_min_spend_toman"] = (
+                "حد نصاب مبالغ خرید باید اکیداً صعودی باشد (برنزی < نقره‌ای < طلایی < الماسی)."
+            )
+        b_pct = int(self.bronze_discount_percent or 0)
+        s_pct = int(self.silver_discount_percent or 0)
+        g_pct = int(self.gold_discount_percent or 0)
+        d_pct = int(self.diamond_discount_percent or 0)
+        if not (0 <= b_pct <= s_pct <= g_pct <= d_pct <= 100):
+            errors["silver_discount_percent"] = (
+                "درصد تخفیف سطوح باید صعودی و بین ۰ تا ۱۰۰ باشد (برنزی ≤ نقره‌ای ≤ طلایی ≤ الماسی)."
+            )
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return "تنظیمات سطوح کاربری VIP و همکار"

@@ -14,6 +14,7 @@ from config.operations import observe
 from .discounts import evaluate_discount_code, lock_discount_by_raw_code
 from .models import Customer, Order
 from .selectors import due_reservations
+from .vip import assert_customer_not_banned, evaluate_automatic_vip_discount
 
 
 class ReservationBusy(ValidationError):
@@ -141,12 +142,13 @@ def start_purchase(
     if not isinstance(attempt_key, str) or not attempt_key.strip() or len(attempt_key) > 128:
         raise ValidationError("کلید تلاش خرید نامعتبر است.")
     # Serialize first insertion of an attempt, including before an order row exists.
-    Customer.objects.select_for_update(no_key=True).only("pk").get(pk=customer.pk)
-    order = Order.objects.select_for_update().filter(customer=customer, attempt_key=attempt_key).first()
+    locked_customer = Customer.objects.select_for_update(no_key=True).get(pk=customer.pk)
+    order = Order.objects.select_for_update().filter(customer=locked_customer, attempt_key=attempt_key).first()
     if order is not None:
         if order.plan_id != plan.pk:
             raise ValidationError("این تلاش خرید برای پلن دیگری ثبت شده است.")
         return _release(order, "expire")
+    assert_customer_not_banned(locked_customer)
     locked_discount = lock_discount_by_raw_code(discount_code) if discount_code else None
     (
         product_name,
@@ -168,29 +170,35 @@ def start_purchase(
         is_manual = False
     cleaned_input = clean_customer_account_input(customer_input, required=bool(requires_input))
     prompt_snap = ((input_prompt or "").strip() or DEFAULT_CUSTOMER_INPUT_PROMPT) if requires_input else ""
-    final_amount = price
-    discount_amount = 0
+    vip_quote = evaluate_automatic_vip_discount(customer=locked_customer, base_price=price)
+    final_amount = vip_quote.price_after_vip
+    coupon_discount_amount = 0
     applied_discount = None
     applied_code_text = ""
     if discount_code:
         quote = evaluate_discount_code(
             raw_code=discount_code,
-            customer=customer,
+            customer=locked_customer,
             plan_id=plan.pk,
             product_id=product_id,
             category_id=category_id,
             base_price=price,
             locked_discount=locked_discount,
+            vip_quote=vip_quote,
         )
         final_amount = quote.final_price
-        discount_amount = quote.discount_amount
+        coupon_discount_amount = quote.discount_amount
         applied_discount = quote.discount
         applied_code_text = quote.code
+    discount_amount = vip_quote.discount_amount + coupon_discount_amount
     order = Order.objects.create(
-        customer=customer, plan=plan, attempt_key=attempt_key, number=uuid4().hex,
+        customer=locked_customer, plan=plan, attempt_key=attempt_key, number=uuid4().hex,
         product_name=product_name, plan_name=plan_name, duration_days=days,
         amount=final_amount, discount_amount=discount_amount,
         discount_code=applied_discount, discount_code_text=applied_code_text,
+        vip_tier_snapshot=vip_quote.source_key,
+        vip_discount_percent_snapshot=vip_quote.percent,
+        vip_discount_amount=vip_quote.discount_amount,
         is_manual_fulfillment=bool(is_manual),
         is_supplier_fulfillment=bool(is_supplier),
         supplier_provider_id=supplier_provider_id,

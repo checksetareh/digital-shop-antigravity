@@ -23,9 +23,10 @@ from catalog.selectors import normalize_product_search
 from orders.delivery import request_redelivery
 from orders.loyalty import bind_customer_referrer_from_start, parse_start_referral_code
 from orders.services import get_credit_balance, get_or_update_customer
+from orders.vip import get_customer_ban_notice_by_telegram_id
 
 from .catalog import (
-    ACCOUNT, CATEGORY_SELECTION_PREFIX, HOME, MAX_OBJECT_ID, PURCHASES, RESEND_PREFIX,
+    ACCOUNT, CATEGORY_SELECTION_PREFIX, CatalogMenu, HOME, MAX_OBJECT_ID, PURCHASES, RESEND_PREFIX,
     RESULTS, SEARCH, SEARCH_FROM, SEARCH_SELECTION_PREFIX, expired_search, parse_redelivery,
     render_account, render_menu, render_purchases, search_back, search_prompt, search_results,
 )
@@ -37,6 +38,7 @@ from . import (
     admin_manual_orders,
     admin_panel,
     admin_suppliers,
+    admin_users_vip,
     alert_worker,
     broadcast_worker,
     customer_input_checkout,
@@ -84,6 +86,7 @@ async def read_menu(
     admin_broadcast_input_args=None,
     admin_manual_input_args=None,
     admin_supplier_input_args=None,
+    admin_users_vip_input_args=None,
 ):
     return await threads.run(
         chat_id,
@@ -102,10 +105,16 @@ async def read_menu(
         admin_broadcast_input_args=admin_broadcast_input_args,
         admin_manual_input_args=admin_manual_input_args,
         admin_supplier_input_args=admin_supplier_input_args,
+        admin_users_vip_input_args=admin_users_vip_input_args,
     )
 
 
 def _decorate_private_summary(menu, *, user, bot_id, message_id, summary_callback, flash_notice=""):
+    vip_quote = (
+        discount_checkout.get_vip_quote_for_telegram_user(user.id, menu.selection.price)
+        if menu.selection is not None and menu.selection.is_purchasable and menu.selection.price > 0
+        else None
+    )
     menu, discount_quote = discount_checkout.decorate_summary_with_discount(
         menu,
         user=user,
@@ -130,6 +139,7 @@ def _decorate_private_summary(menu, *, user, bot_id, message_id, summary_callbac
         message_id=message_id,
         summary_callback=summary_callback,
         discount_quote=discount_quote,
+        vip_quote=vip_quote,
     )
     return gateway_checkout.attach_gateway_options(
         menu,
@@ -138,6 +148,7 @@ def _decorate_private_summary(menu, *, user, bot_id, message_id, summary_callbac
         message_id=message_id,
         summary_callback=summary_callback,
         discount_quote=discount_quote,
+        vip_quote=vip_quote,
     )
 
 
@@ -157,12 +168,32 @@ def _read_menu(
     admin_broadcast_input_args=None,
     admin_manual_input_args=None,
     admin_supplier_input_args=None,
+    admin_users_vip_input_args=None,
 ):
     # The polling worker doesn't pass through Django's HTTP connection lifecycle.
     close_old_connections()
     try:
         if search is not None:
             return search_results(*search)
+        if data == "__bot_vip_command__" and owner is not None:
+            if not admin_panel.is_authorized_bot_admin(owner.id):
+                return None
+            return admin_users_vip.render_vip_settings_hub()
+        if data == "__bot_users_command__" and owner is not None:
+            if not admin_panel.is_authorized_bot_admin(owner.id):
+                return None
+            return admin_users_vip.render_users_admin_hub()
+        if admin_users_vip_input_args is not None:
+            raw_text, pending_state, user, bot_id, chat_id = admin_users_vip_input_args
+            if not admin_panel.is_authorized_bot_admin(user.id):
+                admin_users_vip.clear_pending_input(bot_id, chat_id)
+                return None
+            return admin_users_vip.apply_typed_admin_users_vip_input(
+                raw_text,
+                pending_state=pending_state,
+                bot_id=bot_id,
+                chat_id=chat_id,
+            )
         if data == "__bot_admin_command__" and owner is not None:
             if not admin_panel.is_authorized_bot_admin(owner.id):
                 return None
@@ -496,12 +527,17 @@ async def _observe_handler(handler, event, data):
         loyalty_admin_command,
         broadcast_admin_command,
         manual_admin_command,
+        suppliers_admin_command,
+        vip_admin_command,
+        users_admin_command,
         bind_alerts_command,
         admin_alert_text_input,
         admin_join_text_input,
         admin_loyalty_text_input,
         admin_broadcast_text_input,
         admin_manual_text_input,
+        admin_supplier_text_input,
+        admin_users_vip_text_input,
     ):
         operation = "bot.admin"
     elif data["handler"].callback is handle_successful_payment:
@@ -556,6 +592,7 @@ def _clear_all_pending_inputs_for_chat(bot_id: int, chat_id: int) -> None:
     admin_broadcast.clear_pending_input(bot_id, chat_id)
     admin_manual_orders.clear_pending_input(bot_id, chat_id)
     admin_suppliers.clear_pending_input(bot_id, chat_id)
+    admin_users_vip.clear_pending_input(bot_id, chat_id)
 
 
 def _clear_all_pending_inputs(message: Message) -> None:
@@ -575,9 +612,35 @@ async def _is_bot_admin_async(telegram_id: int) -> bool:
     return await asyncio.to_thread(_check_is_bot_admin_sync, telegram_id)
 
 
+def _check_ban_notice_sync(telegram_id: int) -> str:
+    try:
+        return get_customer_ban_notice_by_telegram_id(telegram_id)
+    finally:
+        connections.close_all()
+
+
+async def _get_ban_notice_async(telegram_id: int) -> str:
+    if telegram_id in settings.BOT_ADMIN_IDS:
+        return ""
+    return await asyncio.to_thread(_check_ban_notice_sync, telegram_id)
+
+
+async def _enforce_not_banned_for_message(message: Message) -> bool:
+    if not _own_private_chat(message, message.from_user):
+        return True
+    ban_text = await _get_ban_notice_async(message.from_user.id)
+    if not ban_text:
+        return True
+    _clear_all_pending_inputs(message)
+    await message.answer(ban_text, parse_mode=None)
+    return False
+
+
 async def _enforce_private_join_gate_for_message(message: Message, *, resume_key: str = "home") -> bool:
     if not _own_private_chat(message, message.from_user):
         return True
+    if not await _enforce_not_banned_for_message(message):
+        return False
     evaluation = await forced_join.evaluate_user_forced_join(message.bot, message.from_user.id)
     if evaluation.passed:
         return True
@@ -622,6 +685,8 @@ async def _resolve_bot_username(bot) -> str:
 async def start(message: Message, menu_reader):
     owner = message.from_user if _own_private_chat(message, message.from_user) else None
     if owner:
+        if not await _enforce_not_banned_for_message(message):
+            return
         ref_code = parse_start_referral_code(message.text)
         if ref_code:
             await asyncio.to_thread(_bind_referrer_sync, owner, ref_code)
@@ -762,6 +827,28 @@ async def suppliers_admin_command(message: Message, menu_reader):
         return
     _clear_all_pending_inputs(message)
     menu = await menu_reader("__bot_suppliers_command__", owner=message.from_user)
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
+async def vip_admin_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    _clear_all_pending_inputs(message)
+    menu = await menu_reader("__bot_vip_command__", owner=message.from_user)
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
+async def users_admin_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    _clear_all_pending_inputs(message)
+    menu = await menu_reader("__bot_users_command__", owner=message.from_user)
     if menu is None:
         await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
         return
@@ -1130,6 +1217,34 @@ async def admin_supplier_text_input(message: Message, supplier_input_target, men
     await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
 
 
+async def pending_admin_users_vip_input(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    pending = cache.get(admin_users_vip.pending_input_key(message.bot.id, message.chat.id))
+    return {"usrvip_input_target": pending} if pending else False
+
+
+async def admin_users_vip_text_input(message: Message, usrvip_input_target, menu_reader):
+    target_message_id = usrvip_input_target[1]
+    result = await menu_reader(
+        admin_users_vip.USER_ADMIN_PREFIX,
+        admin_users_vip_input_args=(
+            message.text,
+            usrvip_input_target,
+            message.from_user,
+            message.bot.id,
+            message.chat.id,
+        ),
+    )
+    if result is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    menu, flush_notifs = result
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+    if flush_notifs:
+        await broadcast_worker.flush_customer_notifications(message.bot)
+
+
 def _button_in_message(message, data):
     return bool(message.reply_markup and any(
         button.callback_data == data for row in message.reply_markup.inline_keyboard for button in row
@@ -1190,6 +1305,26 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         notice = PRIVATE_SEARCH_NOTICE
 
     if notice is None and isinstance(message, Message) and _own_private_chat(message, query.from_user):
+        payment_status_inquiry = data.startswith(
+            (gateway_checkout.CHECK_PREFIX, wallet_topup.CHECK_PREFIX, zibal_checkout.PREFIX)
+        )
+        if not admin_page and not payment_status_inquiry:
+            ban_text = await _get_ban_notice_async(query.from_user.id)
+            if ban_text:
+                _clear_all_pending_inputs_for_chat(query.bot.id, message.chat.id)
+                await _safe_answer_callback(
+                    query,
+                    text="🚫 دسترسی حساب کاربری شما به فروشگاه مسدود شده است.",
+                    show_alert=True,
+                )
+                await _edit_menu(
+                    query.bot,
+                    message.chat.id,
+                    message.message_id,
+                    CatalogMenu(ban_text, InlineKeyboardMarkup(inline_keyboard=[])),
+                )
+                return
+
         if join_page:
             resume_key = forced_join.parse_resume_key(data)
             evaluation = await forced_join.evaluate_user_forced_join(query.bot, query.from_user.id)
@@ -1221,9 +1356,6 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
             await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
             return
 
-        payment_status_inquiry = data.startswith(
-            (gateway_checkout.CHECK_PREFIX, wallet_topup.CHECK_PREFIX, zibal_checkout.PREFIX)
-        )
         if not admin_page and not payment_status_inquiry:
             evaluation = await forced_join.evaluate_user_forced_join(query.bot, query.from_user.id)
             if not evaluation.passed:
@@ -1449,6 +1581,12 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         admin_suppliers.RP_MODE_NO_INPUT,
         admin_suppliers.RP_MODE_WITH_INPUT,
     )
+    usrvip_prompt_prefixes = (
+        admin_users_vip.VIP_EDIT_TIER_PREFIX,
+        admin_users_vip.USER_SEARCH_ASK,
+        admin_users_vip.USER_PDISC_ASK_PREFIX,
+        admin_users_vip.USER_BAN_ASK_PREFIX,
+    )
     all_prompt_starters = (
         discount_checkout.ASK_PREFIX,
         customer_input_checkout.ASK_PREFIX,
@@ -1460,6 +1598,7 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         *broadcast_prompt_prefixes,
         *manual_prompt_prefixes,
         *supplier_prompt_prefixes,
+        *usrvip_prompt_prefixes,
     )
     if _own_private_chat(message, query.from_user):
         pending = cache.get(_pending_key(message))
@@ -1515,6 +1654,11 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
             (pending_sp and pending_sp[1] == message.message_id) or data.startswith(all_prompt_starters)
         ):
             admin_suppliers.clear_pending_input(query.bot.id, message.chat.id)
+        pending_uv = cache.get(admin_users_vip.pending_input_key(query.bot.id, message.chat.id))
+        if not data.startswith(usrvip_prompt_prefixes) and (
+            (pending_uv and pending_uv[1] == message.message_id) or data.startswith(all_prompt_starters)
+        ):
+            admin_users_vip.clear_pending_input(query.bot.id, message.chat.id)
     if data == SEARCH or data.startswith(SEARCH_FROM):
         _clear_all_pending_inputs_for_chat(query.bot.id, message.chat.id)
         back = search_back(data)
@@ -1562,8 +1706,13 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
     await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
     if data.startswith(wallet_checkout.PAY_PREFIX) or data == admin_alerts.SEND_TEST:
         await alert_worker.flush_admin_alerts(query.bot)
-    if data.startswith(wallet_checkout.PAY_PREFIX):
+    if data.startswith((
+        wallet_checkout.PAY_PREFIX,
+        admin_users_vip.USER_SET_TIER_PREFIX,
+        admin_users_vip.USER_UNBAN_PREFIX,
+    )):
         await broadcast_worker.flush_customer_notifications(query.bot)
+    if data.startswith(wallet_checkout.PAY_PREFIX):
         await supplier_worker.flush_supplier_jobs(query.bot)
     if data.startswith(admin_suppliers.RETRY_ORDER_PREFIX):
         await supplier_worker.flush_supplier_jobs(query.bot)
@@ -1639,6 +1788,8 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(broadcast_admin_command, Command("broadcast"))
     dispatcher.message.register(manual_admin_command, Command("manual"))
     dispatcher.message.register(suppliers_admin_command, Command("suppliers", "resell"))
+    dispatcher.message.register(vip_admin_command, Command("vip"))
+    dispatcher.message.register(users_admin_command, Command("users"))
     dispatcher.message.register(bind_alerts_command, Command("bind_alerts", "set_alert_group"))
     dispatcher.message.register(search_input, F.text, pending_search)
     dispatcher.message.register(coupon_input, F.text, pending_coupon)
@@ -1651,5 +1802,6 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(admin_broadcast_text_input, F.text, pending_admin_broadcast_input)
     dispatcher.message.register(admin_manual_text_input, F.text, pending_admin_manual_input)
     dispatcher.message.register(admin_supplier_text_input, F.text, pending_admin_supplier_input)
+    dispatcher.message.register(admin_users_vip_text_input, F.text, pending_admin_users_vip_input)
     dispatcher.callback_query.register(navigate, F.data.startswith(("catalog:", CATEGORY_SELECTION_PREFIX, SEARCH_SELECTION_PREFIX)))
     return dispatcher

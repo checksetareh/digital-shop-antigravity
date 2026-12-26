@@ -14,6 +14,7 @@ from catalog import selectors
 from catalog.models import TOMAN_UNIT
 from orders.discounts import DiscountQuote
 from orders.services import get_or_update_customer
+from orders.vip import AutomaticVipQuote, evaluate_automatic_vip_discount
 from orders.wallet import InsufficientCredit, confirmed_toman_balance, purchase_with_wallet
 from orders.wallet_topups import can_topup_wallet
 from . import customer_input_checkout, discount_checkout, wallet_topup
@@ -91,18 +92,25 @@ def attach_wallet_option(
     message_id: int,
     summary_callback: str,
     discount_quote: DiscountQuote | None = None,
+    vip_quote: AutomaticVipQuote | None = None,
 ) -> CatalogMenu:
-    """Decorate an in-stock private plan summary with live wallet balance or free coupon CTA."""
+    """Decorate an in-stock private plan summary with live wallet balance or free coupon/VIP CTA."""
     selection = menu.selection
     if selection is None or not selection.is_purchasable:
         return menu
     if selection.quoted_price is not None and selection.price != selection.quoted_price:
         return menu
 
-    effective_price = discount_quote.final_price if discount_quote is not None else selection.price
+    resolved_vip = (
+        discount_checkout.get_vip_quote_for_telegram_user(user.id, selection.price)
+        if vip_quote is None
+        else vip_quote
+    )
+    effective_price = discount_quote.final_price if discount_quote is not None else resolved_vip.price_after_vip
     wallet_enabled = selectors.get_storefront_config().store_credit_enabled
     free_coupon = effective_price == 0 and discount_quote is not None
-    if not wallet_enabled and not free_coupon:
+    free_vip = effective_price == 0 and discount_quote is None and resolved_vip.discount_amount > 0
+    if not wallet_enabled and not free_coupon and not free_vip:
         return menu
 
     customer = get_or_update_customer(
@@ -111,8 +119,9 @@ def attach_wallet_option(
     cache.set(_back_key(bot_id, user.id, message_id), summary_callback, BACK_TTL)
     callback = f"{ASK_PREFIX}{b62_encode(selection.plan_id)}.{b62_encode(int(selection.price))}"
 
-    if free_coupon and not wallet_enabled:
-        pay_row = [InlineKeyboardButton(text="🎁 دریافت رایگان با کد تخفیف", callback_data=callback)]
+    if (free_coupon or free_vip) and not wallet_enabled:
+        free_lbl = "🎁 دریافت رایگان با کد تخفیف" if free_coupon else "🎁 دریافت رایگان با تخفیف ۱۰۰٪ حساب کاربری"
+        pay_row = [InlineKeyboardButton(text=free_lbl, callback_data=callback)]
         rows = [pay_row, *menu.markup.inline_keyboard]
         return replace(menu, markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
@@ -121,6 +130,8 @@ def attach_wallet_option(
         wallet_line = f"👛 اعتبار کیف‌پول شما · {_number(balance)} {TOMAN_UNIT}"
         if free_coupon:
             label = "🎁 دریافت رایگان با کد تخفیف"
+        elif free_vip:
+            label = "🎁 دریافت رایگان با تخفیف ۱۰۰٪ حساب کاربری"
         elif effective_price > 0:
             label = f"👛 پرداخت با کیف‌پول ({_number(effective_price)} {TOMAN_UNIT})"
         else:
@@ -182,21 +193,23 @@ def handle_wallet_callback(
         if plan.requires_customer_input and not saved_cust_input:
             return render_zibal_notice("ابتدا مشخصات اکانت خود را در خلاصهٔ پلن ثبت کنید.", cancel_target)
 
+        customer = get_or_update_customer(
+            telegram_id=user.id, display_name=user.full_name, username=user.username,
+        )
+        vip_quote = evaluate_automatic_vip_discount(customer=customer, base_price=plan.price)
+
         quote, expiry_notice = discount_checkout.get_active_discount_quote(
             bot_id=bot_id, user=user, message_id=message_id, plan_id=plan_id,
         )
         if expiry_notice:
             return render_zibal_notice(expiry_notice, cancel_target)
 
-        effective_price = quote.final_price if quote is not None else plan.price
+        effective_price = quote.final_price if quote is not None else vip_quote.price_after_vip
         applied_code = quote.code if quote is not None else None
         wallet_enabled = selectors.get_storefront_config().store_credit_enabled
         if effective_price > 0 and not wallet_enabled:
             return render_zibal_notice("پرداخت با اعتبار کیف‌پول در حال حاضر فعال نیست.", cancel_target)
 
-        customer = get_or_update_customer(
-            telegram_id=user.id, display_name=user.full_name, username=user.username,
-        )
         balance = confirmed_toman_balance(customer.pk)
         if effective_price > 0 and balance < effective_price:
             shortage = effective_price - balance
@@ -211,14 +224,32 @@ def handle_wallet_callback(
         cache.set(_nonce_key(bot_id, user.id, nonce), (plan.pk, int(plan.price), applied_code), NONCE_TTL)
         pay_cb = f"{PAY_PREFIX}{b62_encode(plan.pk)}.{b62_encode(int(plan.price))}.{nonce}"
         remaining = balance - effective_price
-        title = "🎁 تأیید دریافت رایگان با کد تخفیف" if effective_price == 0 and quote else "👛 تأیید خرید با کیف‌پول"
+        if effective_price == 0 and quote:
+            title = "🎁 تأیید دریافت رایگان با کد تخفیف"
+        elif effective_price == 0 and vip_quote.discount_amount > 0:
+            title = "🎁 تأیید دریافت رایگان با تخفیف ۱۰۰٪ حساب کاربری"
+        else:
+            title = "👛 تأیید خرید با کیف‌پول"
         detail_lines = [
             f"محصول · {' '.join(plan.product.name.split())}",
             f"پلن · {' '.join(plan.name.split())} ({_number(plan.duration_days)} روز)",
         ]
         if saved_cust_input:
             detail_lines.append(f"مشخصات اکانت شما · {saved_cust_input}")
-        if quote is not None:
+        if vip_quote.discount_amount > 0 and quote is not None:
+            detail_lines.extend([
+                f"قیمت پایه · {_number(plan.price)} {TOMAN_UNIT}",
+                f"تخفیف خودکار حساب · {vip_quote.source_label} (−{_number(vip_quote.discount_amount)} {TOMAN_UNIT})",
+                f"کد تخفیف · {quote.code} (−{_number(quote.discount_amount)} {TOMAN_UNIT})",
+                f"مبلغ قابل پرداخت · {_number(effective_price)} {TOMAN_UNIT}",
+            ])
+        elif vip_quote.discount_amount > 0:
+            detail_lines.extend([
+                f"قیمت پایه · {_number(plan.price)} {TOMAN_UNIT}",
+                f"تخفیف خودکار حساب · {vip_quote.source_label} (−{_number(vip_quote.discount_amount)} {TOMAN_UNIT})",
+                f"مبلغ قابل پرداخت · {_number(effective_price)} {TOMAN_UNIT}",
+            ])
+        elif quote is not None:
             detail_lines.extend([
                 f"قیمت پایه · {_number(plan.price)} {TOMAN_UNIT}",
                 f"کد تخفیف · {quote.code} (−{_number(quote.discount_amount)} {TOMAN_UNIT})",
@@ -294,7 +325,12 @@ def handle_wallet_callback(
         discount_checkout.clear_active_coupon(bot_id, user.id, message_id)
         customer_input_checkout.clear_saved_customer_input(bot_id, user.id, plan_id)
         order = result.order
-        title = "✅ سفارش رایگان با کد تخفیف ثبت شد" if order.amount == 0 and order.discount_amount else "✅ خرید با کیف‌پول انجام شد"
+        if order.amount == 0 and order.vip_discount_amount > 0 and not order.discount_code_text:
+            title = "✅ سفارش رایگان با تخفیف ویژه ثبت شد"
+        elif order.amount == 0 and order.discount_amount:
+            title = "✅ سفارش رایگان با کد تخفیف ثبت شد"
+        else:
+            title = "✅ خرید با کیف‌پول انجام شد"
         receipt_parts = [
             f"شمارهٔ سفارش · {order.number}",
             f"محصول · {' '.join(order.product_name.split())}",

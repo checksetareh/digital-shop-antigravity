@@ -43,6 +43,8 @@ class Command(BaseCommand):
         roles = {
             SUPPORT: sales_read | support_ticket_rw | {
                 "orders.view_customer",
+                "orders.moderate_customer",
+                "orders.view_vipprogramsettings",
                 "orders.fulfill_manual_order",
                 "orders.view_supplierfulfillmentjob",
                 "orders.retry_supplier_order",
@@ -52,12 +54,17 @@ class Command(BaseCommand):
                 "catalog.delete_supplierprovider",
                 "orders.view_adminalertsettings",
                 "orders.view_loyaltyrewardsettings",
+                "orders.view_vipprogramsettings",
                 "orders.view_broadcastcampaign",
             },
             OPERATIONS: sales_read | catalog_read | support_ticket_rw | join_target_manage | supplier_manage | {
                 "orders.fulfill_manual_order",
                 "orders.retry_supplier_order",
                 "orders.view_supplierfulfillmentjob",
+                "orders.moderate_customer",
+                "orders.view_vipprogramsettings",
+                "orders.add_vipprogramsettings",
+                "orders.change_vipprogramsettings",
                 "orders.view_supportnotification",
                 "orders.view_adminalertsettings",
                 "orders.add_adminalertsettings",

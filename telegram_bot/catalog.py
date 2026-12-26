@@ -19,6 +19,7 @@ from catalog.validators import is_valid_https_url, is_valid_telegram_support_url
 from orders.loyalty import get_loyalty_runtime_config
 from orders.models import CreditEntry, Customer, DeliveryJob, Order
 from orders.selectors import confirmed_purchases
+from orders.vip import TIER_METADATA, get_vip_runtime_config, resolve_customer_vip_profile
 from orders.wallet_topups import can_topup_wallet
 
 
@@ -204,6 +205,34 @@ def render_account(customer: Customer, balance: Decimal | None) -> CatalogMenu:
         else f"اعتبار فروشگاه · {_number(balance)} {CreditEntry.TOMAN}"
     )
     text = f"{ACCOUNT_LABEL}\n\nنام · {name}\nعضو از · {joined}\n{credit}"
+    vip_cfg = get_vip_runtime_config()
+    if (
+        vip_cfg.vip_tiers_enabled
+        or customer.manual_vip_tier != Customer.ManualVipTier.AUTO
+        or customer.personal_discount_percent > 0
+    ):
+        prof = resolve_customer_vip_profile(customer, cfg=vip_cfg)
+        if vip_cfg.vip_tiers_enabled or prof.is_manual_tier or prof.personal_discount_percent > 0:
+            vip_lines = [f"سطح کاربری · {prof.tier_label}"]
+            if prof.personal_discount_percent > 0:
+                exp_str = (
+                    f"موقت تا {_date(prof.personal_discount_expires_at)}"
+                    if prof.personal_discount_expires_at
+                    else "دائمی"
+                )
+                vip_lines.append(
+                    f"تخفیف اختصاصی شما · {_number(prof.personal_discount_percent)}٪ ({exp_str})"
+                )
+            if prof.effective_discount_percent > 0:
+                vip_lines.append(f"تخفیف خودکار روی خریدها · {_number(prof.effective_discount_percent)}٪")
+            if vip_cfg.vip_tiers_enabled and not prof.is_manual_tier:
+                vip_lines.append(f"مجموع خرید قطعی · {_number(prof.net_spend_toman)} {CreditEntry.TOMAN}")
+                if prof.remaining_to_next_tier_toman is not None:
+                    vip_lines.append(
+                        f"مانده تا {prof.next_tier_label} ({_number(prof.next_tier_percent)}٪ تخفیف) · "
+                        f"{_number(prof.remaining_to_next_tier_toman)} {CreditEntry.TOMAN}"
+                    )
+            text = f"{text}\n\n" + "\n".join(vip_lines)
     rows: list[list[InlineKeyboardButton]] = []
     if balance is not None and can_topup_wallet():
         rows.append([InlineKeyboardButton(text="➕ شارژ کیف‌پول", callback_data="catalog:wt:open")])
@@ -356,8 +385,22 @@ def _purchase_detail(order, page_number, notice=""):
         f"مبلغ سفارش · {_number(order.amount)} {order.unit}",
     ]
     if order.discount_amount:
-        code_suffix = f" ({order.discount_code_text})" if order.discount_code_text else ""
-        lines.append(f"تخفیف · {_number(order.discount_amount)} {order.unit}{code_suffix}")
+        if order.vip_discount_amount > 0:
+            coupon_part = max(Decimal(0), order.discount_amount - order.vip_discount_amount)
+            tier_lbl = TIER_METADATA.get(order.vip_tier_snapshot, ("VIP", "VIP"))[1]
+            if coupon_part > 0 and order.discount_code_text:
+                lines.append(
+                    f"تخفیف · {_number(order.discount_amount)} {order.unit} "
+                    f"(VIP {tier_lbl} {_number(order.vip_discount_percent_snapshot)}٪ + کد {order.discount_code_text})"
+                )
+            else:
+                lines.append(
+                    f"تخفیف · {_number(order.vip_discount_amount)} {order.unit} "
+                    f"(تخفیف خودکار {tier_lbl} {_number(order.vip_discount_percent_snapshot)}٪)"
+                )
+        else:
+            code_suffix = f" ({order.discount_code_text})" if order.discount_code_text else ""
+            lines.append(f"تخفیف · {_number(order.discount_amount)} {order.unit}{code_suffix}")
     if order.customer_input:
         lines.append(f"مشخصات ثبت‌شدهٔ شما · {order.customer_input}")
     if (

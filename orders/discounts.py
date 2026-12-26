@@ -10,6 +10,7 @@ from django.utils import timezone
 
 from catalog.models import DISCOUNT_CODE_REGEX, DiscountCode, ProductPlan, TOMAN_UNIT, normalize_discount_code
 from .models import Customer, Order
+from .vip import AutomaticVipQuote, evaluate_automatic_vip_discount
 
 
 _CODE_PATTERN = re.compile(DISCOUNT_CODE_REGEX)
@@ -68,6 +69,7 @@ def evaluate_discount_code(
     category_id: int,
     base_price: Decimal,
     locked_discount: DiscountCode | None = None,
+    vip_quote: AutomaticVipQuote | None = None,
     lock: bool = False,
     now=None,
 ) -> DiscountQuote:
@@ -76,6 +78,20 @@ def evaluate_discount_code(
         raise ValidationError("فرمت کد تخفیف واردشده معتبر نیست.")
     if base_price <= 0:
         raise ValidationError("این پلن رایگان است و نیازی به کد تخفیف ندارد.")
+
+    current = timezone.now() if now is None else now
+    effective_vip = (
+        evaluate_automatic_vip_discount(customer=customer, base_price=base_price, now=current)
+        if vip_quote is None
+        else vip_quote
+    )
+    if effective_vip.discount_amount > 0 and not effective_vip.allow_stacking_with_coupon:
+        raise ValidationError(
+            "روی حساب شما تخفیف خودکار VIP فعال است و طبق تنظیمات فروشگاه با کد تخفیف تجمیع نمی‌شود."
+        )
+    price_after_vip = effective_vip.price_after_vip
+    if price_after_vip <= 0:
+        raise ValidationError("این سفارش با تخفیف ۱۰۰٪ حساب کاربری شما رایگان شده و نیازی به کد تخفیف ندارد.")
 
     if locked_discount is not None:
         discount = locked_discount if locked_discount.code == code else None
@@ -88,7 +104,6 @@ def evaluate_discount_code(
     if discount is None or not discount.is_active:
         raise ValidationError("کد تخفیف واردشده معتبر یا فعال نیست.")
 
-    current = timezone.now() if now is None else now
     if discount.starts_at and current < discount.starts_at:
         raise ValidationError("زمان استفاده از این کد تخفیف هنوز شروع نشده است.")
     if discount.expires_at and current >= discount.expires_at:
@@ -123,7 +138,7 @@ def evaluate_discount_code(
         if code_uses.filter(customer=customer).count() >= discount.max_uses_per_customer:
             raise ValidationError("شما قبلاً به سقف مجاز از این کد تخفیف استفاده کرده‌اید.")
 
-    discount_amount = compute_discount_amount(discount, base_price)
+    discount_amount = compute_discount_amount(discount, price_after_vip)
     if discount_amount <= 0:
         raise ValidationError("مقدار تخفیف روی این پلن صفر است.")
 
@@ -132,7 +147,7 @@ def evaluate_discount_code(
         code=discount.code,
         base_price=base_price,
         discount_amount=discount_amount,
-        final_price=base_price - discount_amount,
+        final_price=price_after_vip - discount_amount,
     )
 
 

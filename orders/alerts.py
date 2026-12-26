@@ -163,6 +163,8 @@ def _payment_method_label(order: Order, receipt: PaymentReceipt) -> str:
         return base
     if (receipt.reference or "").startswith("wallet-order:"):
         if order.amount == 0:
+            if order.vip_discount_amount > 0 and not order.discount_code_text:
+                return "رایگان با تخفیف ۱۰۰٪ VIP / اختصاصی"
             return "رایگان با کد تخفیف ۱۰۰٪"
         return "کیف‌پول فروشگاه"
     if order.amount == 0:
@@ -206,8 +208,22 @@ def enqueue_purchase_and_stock_alerts(*, order: Order, receipt: PaymentReceipt) 
             f"مبلغ نهایی · {format_persian_amount(order.amount)} {order.unit}",
         ]
         if order.discount_amount > 0:
-            code_part = f" (کد {order.discount_code_text})" if order.discount_code_text else ""
-            lines.append(f"تخفیف اعمال‌شده · {format_persian_amount(order.discount_amount)} {order.unit}{code_part}")
+            coupon_part_amt = max(Decimal(0), order.discount_amount - order.vip_discount_amount)
+            if order.vip_discount_amount > 0 and coupon_part_amt > 0:
+                lines.append(
+                    f"تخفیف اعمال‌شده · کل {format_persian_amount(order.discount_amount)} {order.unit} "
+                    f"(VIP {format_persian_amount(order.vip_discount_percent_snapshot)}٪: "
+                    f"{format_persian_amount(order.vip_discount_amount)} + کد {order.discount_code_text}: "
+                    f"{format_persian_amount(coupon_part_amt)})"
+                )
+            elif order.vip_discount_amount > 0:
+                lines.append(
+                    f"تخفیف اعمال‌شده · {format_persian_amount(order.vip_discount_amount)} {order.unit} "
+                    f"(تخفیف خودکار VIP / اختصاصی {format_persian_amount(order.vip_discount_percent_snapshot)}٪)"
+                )
+            else:
+                code_part = f" (کد {order.discount_code_text})" if order.discount_code_text else ""
+                lines.append(f"تخفیف اعمال‌شده · {format_persian_amount(order.discount_amount)} {order.unit}{code_part}")
         lines.append(f"روش پرداخت · {_payment_method_label(order, receipt)}")
         if order.is_supplier_fulfillment:
             sup_lbl = order.supplier_provider_name_snapshot or "API خارجی"
