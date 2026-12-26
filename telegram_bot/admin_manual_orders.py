@@ -91,10 +91,11 @@ def render_manual_admin_hub(*, page_num: int = 1, notice: str = "") -> CatalogMe
         list_lines = ["📋 سفارش‌های پرداخت‌شدهٔ منتظر اقدام شما:"]
         for idx, ord_obj in enumerate(orders, start=offset + 1):
             cust_name = _shorten(" ".join(ord_obj.customer.display_name.split()), 22)
-            prod_lbl = _shorten(f"{ord_obj.product_name} ({ord_obj.plan_name})", 32)
+            prod_lbl = _shorten(f"{ord_obj.product_name} ({ord_obj.plan_name})", 30)
+            qty_lbl = f" × {_number(ord_obj.quantity)}" if ord_obj.quantity > 1 else ""
             input_hint = f"\n   📝 {_shorten(ord_obj.customer_input, 45)}" if ord_obj.customer_input else ""
             list_lines.append(
-                f"{_number(idx)}. #{ord_obj.number[:10]}… · {prod_lbl} · {_number(ord_obj.amount)} {ord_obj.unit}\n"
+                f"{_number(idx)}. #{ord_obj.number[:10]}… · {prod_lbl}{qty_lbl} · {_number(ord_obj.amount)} {ord_obj.unit}\n"
                 f"   👤 {cust_name}{input_hint}"
             )
             rows.append(
@@ -140,6 +141,7 @@ def render_manual_order_detail(order_id: int, *, notice: str = "") -> CatalogMen
         f"مشتری · {buyer_txt} [{buyer.telegram_id}]",
         f"محصول · {' '.join(order.product_name.split())}",
         f"پلن · {' '.join(order.plan_name.split())} ({_number(order.duration_days)} روز)",
+        *( [f"تعداد درخواستی · {_number(order.quantity)} عدد"] if order.quantity > 1 else [] ),
         f"مبلغ پرداخت‌شده · {_number(order.amount)} {order.unit}",
         f"وضعیت فعلی · {order.get_manual_fulfillment_status_display()}",
     ]

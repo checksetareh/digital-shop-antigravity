@@ -29,6 +29,8 @@ from config.operations import logger
 
 from .models import (
     Category,
+    DEFAULT_BULK_MAX_QUANTITY,
+    DEFAULT_BULK_PRESET_QUANTITIES,
     DiscountCode,
     Product,
     ProductPlan,
@@ -571,7 +573,7 @@ class StockUnitAdmin(admin.ModelAdmin):
         return False
 
     def lookup_allowed(self, lookup, value, request=None):
-        return lookup in {"plan__product__id__exact", "plan__id__exact", "status__exact"}
+        return lookup in {"plan__product__id__exact", "plan__id__exact", "status__exact", "order__id__exact"}
 
     def save_model(self, request, obj, form, change):
         persist_stock_unit(obj)
@@ -617,8 +619,30 @@ class StockUnitAdmin(admin.ModelAdmin):
         return response
 
 
+class StorefrontSettingsAdminForm(forms.ModelForm):
+    class Meta:
+        model = StorefrontSettings
+        fields = "__all__"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if "bulk_preset_quantities" in self.fields:
+            self.fields["bulk_preset_quantities"].required = False
+        if "bulk_max_quantity" in self.fields:
+            self.fields["bulk_max_quantity"].required = False
+
+    def clean_bulk_max_quantity(self):
+        val = self.cleaned_data.get("bulk_max_quantity")
+        return DEFAULT_BULK_MAX_QUANTITY if val in (None, "") else val
+
+    def clean_bulk_preset_quantities(self):
+        val = (self.cleaned_data.get("bulk_preset_quantities") or "").strip()
+        return val or DEFAULT_BULK_PRESET_QUANTITIES
+
+
 @admin.register(StorefrontSettings)
 class StorefrontSettingsAdmin(admin.ModelAdmin):
+    form = StorefrontSettingsAdminForm
     readonly_fields = ("updated_at",)
     fieldsets = (
         ("هویت و پیام‌های ویترین", {
@@ -626,6 +650,18 @@ class StorefrontSettingsAdmin(admin.ModelAdmin):
         }),
         ("چیدمان و امکانات حساب مشتری", {
             "fields": ("featured_products_limit", "store_credit_enabled", "support_tickets_enabled"),
+        }),
+        ("خرید تعدادی در یک سفارش واحد (Bulk Quantity)", {
+            "fields": (
+                "bulk_purchase_enabled",
+                "bulk_preset_quantities",
+                "bulk_custom_quantity_enabled",
+                "bulk_max_quantity",
+            ),
+            "description": (
+                "تنظیم دکمه‌های آمادهٔ انتخاب تعداد (مانند 1, 3, 5, 10) و امکان تایپ عدد دلخواه توسط خریدار در ربات. "
+                "برای سفارش‌های بیش از ۱ عدد، خروجی به‌طور خودکار در قالب فایل txt تحویل داده می‌شود."
+            ),
         }),
         ("عضویت اجباری کانال و گروه", {
             "fields": ("forced_join_enabled", "forced_join_message"),

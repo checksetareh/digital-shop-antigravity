@@ -23,6 +23,7 @@ from .reservations import (
     _plan_snapshot_full,
     _short_transaction,
     clean_customer_account_input,
+    clean_order_quantity,
 )
 from .vip import assert_customer_not_banned, evaluate_automatic_vip_discount, resolve_customer_vip_profile
 
@@ -113,13 +114,16 @@ def purchase_with_wallet(
     plan_id: int,
     quoted_price=None,
     attempt_key: str,
+    quantity: int = 1,
     discount_code: str | None = None,
     customer_input: str = "",
 ) -> WalletPurchaseResult:
-    """Atomically debit wallet credit, allocate a stock unit, settle the order, and enqueue delivery."""
+    """Atomically debit wallet credit, allocate 1..N stock units, settle the order, and enqueue delivery."""
     if not isinstance(attempt_key, str) or not 0 < len(attempt_key.strip()) <= 128 or attempt_key != attempt_key.strip():
         raise ValidationError("کلید تلاش خرید نامعتبر است.")
-    wallet_enabled = get_storefront_config().store_credit_enabled
+    storefront_cfg = get_storefront_config()
+    wallet_enabled = storefront_cfg.store_credit_enabled
+    qty = clean_order_quantity(quantity, storefront_cfg=storefront_cfg)
 
     # Hold the customer row lock across replay check, discount lock, balance read, stock allocation, and debit.
     locked_customer = Customer.objects.select_for_update(no_key=True).get(pk=customer.pk)
@@ -172,7 +176,8 @@ def purchase_with_wallet(
         if cleaned_quote != base_price:
             raise PriceChanged()
 
-    vip_quote = evaluate_automatic_vip_discount(customer=locked_customer, base_price=base_price)
+    gross_price = base_price * qty
+    vip_quote = evaluate_automatic_vip_discount(customer=locked_customer, base_price=gross_price)
     final_price = vip_quote.price_after_vip
     coupon_discount_amount = Decimal(0)
     applied_discount = None
@@ -184,7 +189,7 @@ def purchase_with_wallet(
             plan_id=plan.pk,
             product_id=product_id,
             category_id=category_id,
-            base_price=base_price,
+            base_price=gross_price,
             locked_discount=locked_discount,
             vip_quote=vip_quote,
         )
@@ -201,16 +206,17 @@ def purchase_with_wallet(
     if current_balance < final_price:
         raise InsufficientCredit(balance=current_balance, required=final_price)
 
-    unit = None
+    units: list[StockUnit] = []
     if not is_manual and not is_supplier:
         free = StockUnit.objects.filter(plan_id=plan_id, status=StockUnit.Status.AVAILABLE)
-        unit = free.select_for_update(skip_locked=True).only("pk").order_by("pk").first()
-        if unit is None:
-            if free.exists():
+        units = list(free.select_for_update(skip_locked=True).only("pk").order_by("pk")[:qty])
+        if len(units) < qty:
+            if free.count() >= qty:
                 raise ReservationBusy()
-            raise OutOfStock()
+            raise OutOfStock(requested=qty, available=len(units))
 
     now = timezone.now()
+    total_supplier_cost = (supplier_cost_price * qty) if (is_supplier and supplier_cost_price is not None) else None
     order = Order.objects.create(
         customer=locked_customer,
         plan_id=plan_id,
@@ -219,6 +225,8 @@ def purchase_with_wallet(
         product_name=product_name,
         plan_name=plan_name,
         duration_days=duration_days,
+        quantity=qty,
+        unit_price_snapshot=base_price,
         amount=final_price,
         discount_amount=discount_amount,
         discount_code=applied_discount,
@@ -231,17 +239,18 @@ def purchase_with_wallet(
         supplier_provider_id=supplier_provider_id,
         supplier_provider_name_snapshot=(supplier_provider_name or "") if is_supplier else "",
         supplier_service_id_snapshot=(supplier_service_id or "") if is_supplier else "",
-        supplier_cost_amount_snapshot=supplier_cost_price if is_supplier else None,
+        supplier_cost_amount_snapshot=total_supplier_cost,
         customer_input=cleaned_input,
         customer_input_prompt_snapshot=prompt_snap,
         unit=TOMAN_UNIT,
         placed_at=now,
         reserved_until=now + timedelta(minutes=settings.RESERVATION_TTL_MINUTES),
     )
-    if unit is not None:
-        unit.order = order
-        unit.status = StockUnit.Status.RESERVED
-        unit.save(update_fields=["order", "status"])
+    if units:
+        StockUnit.objects.filter(pk__in=[u.pk for u in units]).update(
+            order=order,
+            status=StockUnit.Status.RESERVED,
+        )
 
     ledger_ref = f"wallet-order:{order.number}"
     if final_price > 0:

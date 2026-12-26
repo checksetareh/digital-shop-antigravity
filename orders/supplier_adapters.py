@@ -780,7 +780,14 @@ class SandboxSimulatorAdapter(BaseSupplierAdapter):
             return SupplierOrderResult(outcome="processing", remote_order_id=remote_id, poll_after_seconds=5)
 
         target_line = f"\nاکانت فعال‌شده: {req.customer_input}" if req.customer_input else ""
-        code_text = f"کد/اطلاعات تحویلی تأمین‌کننده: VIP-{req.service_id}-{req.order_number[:8].upper()}{target_line}"
+        if req.quantity > 1:
+            codes = "\n".join(
+                f"VIP-{req.service_id}-{req.order_number[:8].upper()}-{idx:02d}"
+                for idx in range(1, req.quantity + 1)
+            )
+            code_text = f"{codes}{target_line}"
+        else:
+            code_text = f"کد/اطلاعات تحویلی تأمین‌کننده: VIP-{req.service_id}-{req.order_number[:8].upper()}{target_line}"
         return SupplierOrderResult(
             outcome="completed",
             remote_order_id=remote_id,

@@ -24,6 +24,7 @@ from orders.wallet_topups import toggle_store_credit_flag
 from . import (
     admin_alerts,
     admin_broadcast,
+    admin_bulk,
     admin_joins,
     admin_manual_orders,
     admin_suppliers,
@@ -118,6 +119,13 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
     vip_cfg = get_vip_runtime_config()
     vip_stats = get_vip_tier_distribution_stats(vip_cfg)
     vip_state = "🟢 فعال" if vip_cfg.vip_tiers_enabled else "🔴 غیرفعال (فقط دستی/اختصاصی)"
+    bulk_presets_str = "، ".join(_number(p) for p in storefront_cfg.bulk_preset_quantities)
+    bulk_state = (
+        f"🟢 فعال ({bulk_presets_str} عدد"
+        + (" + دلخواه)" if storefront_cfg.bulk_custom_quantity_enabled else ")")
+        if storefront_cfg.bulk_purchase_enabled
+        else "🔴 غیرفعال"
+    )
 
     summary = (
         f"وضعیت درگاه تومانی · {toman_routing_status_label(cfg)}\n\n"
@@ -125,6 +133,7 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
         f"• زرین‌پال ({_mode_label(cfg.zarinpal_mode)}) · {zarinpal_state}{zarinpal_ready}\n"
         f"• تلگرام استارز · {stars_state}{stars_rate}\n"
         f"• کیف‌پول فروشگاه · {wallet_state}\n"
+        f"• خرید تعدادی در یک سفارش · {bulk_state}\n"
         f"• تیکت پشتیبانی دوطرفه · {tickets_state}\n"
         f"• اعلان خودکار گروه · {alert_state}\n"
         f"• عضویت اجباری کانال و گروه · {join_state}\n"
@@ -165,6 +174,12 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
                     else f"🌐 تأمین‌کنندگان API و فروش مجدد ({_number(active_suppliers_cnt)} فعال)"
                 ),
                 callback_data=admin_suppliers.OPEN_SUPPLIERS_HUB,
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"📦 تنظیمات خرید تعدادی ({bulk_presets_str})",
+                callback_data=admin_bulk.OPEN_BULK_ADMIN,
             )
         ],
         [
@@ -337,6 +352,8 @@ def _clear_admin_subpanel_inputs(bot_id: int, chat_id: int, *, keep: str = "") -
         admin_suppliers.clear_pending_input(bot_id, chat_id)
     if keep != "users_vip":
         admin_users_vip.clear_pending_input(bot_id, chat_id)
+    if keep != "bulk":
+        admin_bulk.clear_pending_input(bot_id, chat_id)
 
 
 def handle_bot_admin_callback(
@@ -383,6 +400,14 @@ def handle_bot_admin_callback(
     if data.startswith(admin_manual_orders.MANUAL_ADMIN_PREFIX):
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="manual")
         return admin_manual_orders.handle_admin_manual_callback(
+            data,
+            bot_id=bot_id,
+            chat_id=chat_id,
+            message_id=message_id,
+        )
+    if data.startswith(admin_bulk.BULK_ADMIN_PREFIX):
+        _clear_admin_subpanel_inputs(bot_id, chat_id, keep="bulk")
+        return admin_bulk.handle_admin_bulk_callback(
             data,
             bot_id=bot_id,
             chat_id=chat_id,

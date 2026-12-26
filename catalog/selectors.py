@@ -26,6 +26,7 @@ from django.db.models.functions import Coalesce
 
 from .models import (
     Category,
+    DEFAULT_BULK_MAX_QUANTITY,
     DEFAULT_EMPTY_CATALOG_MESSAGE,
     DEFAULT_FORCED_JOIN_MESSAGE,
     DEFAULT_STOREFRONT_TAGLINE,
@@ -37,6 +38,7 @@ from .models import (
     StockUnit,
     StorefrontButton,
     StorefrontSettings,
+    parse_bulk_preset_quantities,
 )
 
 
@@ -53,6 +55,10 @@ _STOREFRONT_SETTINGS_FIELDS = (
     "support_tickets_enabled",
     "forced_join_enabled",
     "forced_join_message",
+    "bulk_purchase_enabled",
+    "bulk_preset_quantities",
+    "bulk_custom_quantity_enabled",
+    "bulk_max_quantity",
 )
 
 
@@ -69,6 +75,10 @@ class StorefrontConfig:
     support_tickets_enabled: bool = False
     forced_join_enabled: bool = True
     forced_join_message: str = DEFAULT_FORCED_JOIN_MESSAGE
+    bulk_purchase_enabled: bool = True
+    bulk_preset_quantities: tuple[int, ...] = (1, 3, 5, 10)
+    bulk_custom_quantity_enabled: bool = True
+    bulk_max_quantity: int = DEFAULT_BULK_MAX_QUANTITY
     from_database: bool = False
 
 
@@ -115,8 +125,13 @@ def _build_storefront_config(data: dict | None) -> StorefrontConfig:
             support_tickets_enabled=settings.SUPPORT_TICKETS_ENABLED,
             forced_join_enabled=settings.FORCED_JOIN_ENABLED,
             forced_join_message=DEFAULT_FORCED_JOIN_MESSAGE,
+            bulk_purchase_enabled=True,
+            bulk_preset_quantities=(1, 3, 5, 10),
+            bulk_custom_quantity_enabled=True,
+            bulk_max_quantity=DEFAULT_BULK_MAX_QUANTITY,
             from_database=False,
         )
+    max_qty = int(data.get("bulk_max_quantity") or DEFAULT_BULK_MAX_QUANTITY)
     return StorefrontConfig(
         store_name=(data["store_name"] or "").strip() or settings.BOT_STORE_NAME,
         tagline=(data["tagline"] or "").strip() or DEFAULT_STOREFRONT_TAGLINE,
@@ -129,6 +144,14 @@ def _build_storefront_config(data: dict | None) -> StorefrontConfig:
         support_tickets_enabled=bool(data.get("support_tickets_enabled", False)),
         forced_join_enabled=bool(data.get("forced_join_enabled", True)),
         forced_join_message=(data.get("forced_join_message") or "").strip() or DEFAULT_FORCED_JOIN_MESSAGE,
+        bulk_purchase_enabled=bool(data.get("bulk_purchase_enabled", True)),
+        bulk_preset_quantities=parse_bulk_preset_quantities(
+            data.get("bulk_preset_quantities"),
+            max_quantity=max_qty,
+            strict=False,
+        ),
+        bulk_custom_quantity_enabled=bool(data.get("bulk_custom_quantity_enabled", True)),
+        bulk_max_quantity=max_qty,
         from_database=True,
     )
 

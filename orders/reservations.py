@@ -9,7 +9,14 @@ from django.core.exceptions import ValidationError
 from django.db import OperationalError, connection, transaction
 from django.utils import timezone
 
-from catalog.models import DEFAULT_CUSTOMER_INPUT_PROMPT, ProductPlan, StockUnit, SupplierProvider
+from catalog.models import (
+    DEFAULT_CUSTOMER_INPUT_PROMPT,
+    MAX_BULK_ORDER_LIMIT,
+    ProductPlan,
+    StockUnit,
+    SupplierProvider,
+)
+from catalog.selectors import StorefrontConfig, get_storefront_config
 from config.operations import observe
 from .discounts import evaluate_discount_code, lock_discount_by_raw_code
 from .models import Customer, Order
@@ -23,8 +30,34 @@ class ReservationBusy(ValidationError):
 
 
 class OutOfStock(ValidationError):
-    def __init__(self):
-        super().__init__("واحد آزاد برای این پلن موجود نیست.")
+    def __init__(self, *, requested: int = 1, available: int = 0):
+        self.requested = requested
+        self.available = available
+        if requested > 1:
+            super().__init__(
+                f"موجودی کافی برای تعداد انتخابی وجود ندارد (درخواستی: {requested} عدد · موجودی آزاد فعلی: {available} عدد)."
+            )
+        else:
+            super().__init__("واحد آزاد برای این پلن موجود نیست.")
+
+
+def clean_order_quantity(
+    quantity: int = 1,
+    *,
+    enforce_storefront_limit: bool = True,
+    storefront_cfg: StorefrontConfig | None = None,
+) -> int:
+    if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1:
+        raise ValidationError("تعداد سفارش باید عدد صحیح مثبت (حداقل ۱) باشد.")
+    if quantity > MAX_BULK_ORDER_LIMIT:
+        raise ValidationError(f"حداکثر تعداد مجاز در هر سفارش {MAX_BULK_ORDER_LIMIT} عدد است.")
+    if quantity > 1 and enforce_storefront_limit:
+        cfg = get_storefront_config() if storefront_cfg is None else storefront_cfg
+        if not cfg.bulk_purchase_enabled:
+            raise ValidationError("خرید تعدادی در حال حاضر غیرفعال است.")
+        if quantity > cfg.bulk_max_quantity:
+            raise ValidationError(f"حداکثر تعداد مجاز در یک سفارش واحد {cfg.bulk_max_quantity} عدد است.")
+    return quantity
 
 
 def _plan_snapshot_full(plan):
@@ -136,11 +169,13 @@ def start_purchase(
     customer,
     plan,
     attempt_key,
+    quantity: int = 1,
     discount_code: str | None = None,
     customer_input: str = "",
 ):
     if not isinstance(attempt_key, str) or not attempt_key.strip() or len(attempt_key) > 128:
         raise ValidationError("کلید تلاش خرید نامعتبر است.")
+    qty = clean_order_quantity(quantity)
     # Serialize first insertion of an attempt, including before an order row exists.
     locked_customer = Customer.objects.select_for_update(no_key=True).get(pk=customer.pk)
     order = Order.objects.select_for_update().filter(customer=locked_customer, attempt_key=attempt_key).first()
@@ -170,7 +205,8 @@ def start_purchase(
         is_manual = False
     cleaned_input = clean_customer_account_input(customer_input, required=bool(requires_input))
     prompt_snap = ((input_prompt or "").strip() or DEFAULT_CUSTOMER_INPUT_PROMPT) if requires_input else ""
-    vip_quote = evaluate_automatic_vip_discount(customer=locked_customer, base_price=price)
+    gross_price = price * qty
+    vip_quote = evaluate_automatic_vip_discount(customer=locked_customer, base_price=gross_price)
     final_amount = vip_quote.price_after_vip
     coupon_discount_amount = 0
     applied_discount = None
@@ -182,7 +218,7 @@ def start_purchase(
             plan_id=plan.pk,
             product_id=product_id,
             category_id=category_id,
-            base_price=price,
+            base_price=gross_price,
             locked_discount=locked_discount,
             vip_quote=vip_quote,
         )
@@ -191,9 +227,11 @@ def start_purchase(
         applied_discount = quote.discount
         applied_code_text = quote.code
     discount_amount = vip_quote.discount_amount + coupon_discount_amount
+    total_supplier_cost = (supplier_cost_price * qty) if (is_supplier and supplier_cost_price is not None) else None
     order = Order.objects.create(
         customer=locked_customer, plan=plan, attempt_key=attempt_key, number=uuid4().hex,
         product_name=product_name, plan_name=plan_name, duration_days=days,
+        quantity=qty, unit_price_snapshot=price,
         amount=final_amount, discount_amount=discount_amount,
         discount_code=applied_discount, discount_code_text=applied_code_text,
         vip_tier_snapshot=vip_quote.source_key,
@@ -204,7 +242,7 @@ def start_purchase(
         supplier_provider_id=supplier_provider_id,
         supplier_provider_name_snapshot=(supplier_provider_name or "") if is_supplier else "",
         supplier_service_id_snapshot=(supplier_service_id or "") if is_supplier else "",
-        supplier_cost_amount_snapshot=supplier_cost_price if is_supplier else None,
+        supplier_cost_amount_snapshot=total_supplier_cost,
         customer_input=cleaned_input,
         customer_input_prompt_snapshot=prompt_snap,
         unit=ProductPlan.PRICE_UNIT,
@@ -212,14 +250,15 @@ def start_purchase(
     )
     if not is_manual and not is_supplier:
         free = StockUnit.objects.filter(plan=plan, status=StockUnit.Status.AVAILABLE)
-        unit = free.select_for_update(skip_locked=True).only("pk").order_by("pk").first()
-        if unit is None:
-            if free.exists():  # visible under MVCC but locked by another transaction
+        units = list(free.select_for_update(skip_locked=True).only("pk").order_by("pk")[:qty])
+        if len(units) < qty:
+            if free.count() >= qty:  # visible under MVCC but locked by another transaction
                 raise ReservationBusy()
-            raise OutOfStock()
-        unit.order = order
-        unit.status = StockUnit.Status.RESERVED
-        unit.save(update_fields=["order", "status"])
+            raise OutOfStock(requested=qty, available=len(units))
+        StockUnit.objects.filter(pk__in=[u.pk for u in units]).update(
+            order=order,
+            status=StockUnit.Status.RESERVED,
+        )
     return order
 
 
@@ -237,13 +276,17 @@ def _release(order, action):
         return order
     if action == "expire" and order.reserved_until > timezone.now():
         return order
-    unit = StockUnit.objects.select_for_update().only("pk").filter(
-        order=order, status=StockUnit.Status.RESERVED,
-    ).first()
-    if unit is not None:
-        unit.order = None
-        unit.status = StockUnit.Status.AVAILABLE
-        unit.save(update_fields=["order", "status"])
+    unit_ids = list(
+        StockUnit.objects.select_for_update()
+        .filter(order=order, status=StockUnit.Status.RESERVED)
+        .order_by("pk")
+        .values_list("pk", flat=True)
+    )
+    if unit_ids:
+        StockUnit.objects.filter(pk__in=unit_ids).update(
+            order=None,
+            status=StockUnit.Status.AVAILABLE,
+        )
     order.status = Order.Status.EXPIRED if order.reserved_until <= timezone.now() else Order.Status.CANCELLED
     order.payment_unknown = False
     order.save(update_fields=["status", "payment_unknown"])

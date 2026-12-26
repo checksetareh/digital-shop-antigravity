@@ -15,6 +15,7 @@ from orders.discounts import DiscountQuote, preview_discount_for_plan
 from orders.models import Customer
 from orders.services import get_or_update_customer
 from orders.vip import AutomaticVipQuote, evaluate_automatic_vip_discount
+from . import quantity_checkout
 from .catalog import (
     CatalogMenu,
     HOME,
@@ -86,6 +87,7 @@ def get_active_discount_quote(
     user: User,
     message_id: int,
     plan_id: int,
+    quantity: int = 1,
 ) -> tuple[DiscountQuote | None, str]:
     saved = cache.get(active_coupon_key(bot_id, user.id, message_id))
     if not saved or saved[0] != plan_id:
@@ -94,7 +96,12 @@ def get_active_discount_quote(
         telegram_id=user.id, display_name=user.full_name, username=user.username,
     )
     try:
-        quote = preview_discount_for_plan(raw_code=saved[1], customer=customer, plan_id=plan_id)
+        quote = preview_discount_for_plan(
+            raw_code=saved[1],
+            customer=customer,
+            plan_id=plan_id,
+            quantity=max(1, int(quantity)),
+        )
     except ValidationError as exc:
         clear_active_coupon(bot_id, user.id, message_id)
         return None, f"کد تخفیف قبلی دیگر معتبر نیست: {' '.join(exc.messages)}"
@@ -113,6 +120,7 @@ def decorate_summary_with_discount(
     bot_id: int,
     message_id: int,
     summary_callback: str,
+    quantity: int = 1,
     flash_notice: str = "",
 ) -> tuple[CatalogMenu, DiscountQuote | None]:
     selection = menu.selection
@@ -121,10 +129,16 @@ def decorate_summary_with_discount(
     if selection.quoted_price is not None and selection.price != selection.quoted_price:
         return menu, None
 
+    qty = max(1, int(quantity))
+    gross_price = selection.price * qty
     cache.set(summary_back_key(bot_id, user.id, message_id), summary_callback, COUPON_TTL)
-    vip_quote = get_vip_quote_for_telegram_user(user.id, selection.price)
+    vip_quote = get_vip_quote_for_telegram_user(user.id, gross_price)
     quote, expiry_notice = get_active_discount_quote(
-        bot_id=bot_id, user=user, message_id=message_id, plan_id=selection.plan_id,
+        bot_id=bot_id,
+        user=user,
+        message_id=message_id,
+        plan_id=selection.plan_id,
+        quantity=qty,
     )
     extra_sections = [item for item in (flash_notice, expiry_notice) if item]
 
@@ -238,8 +252,9 @@ def apply_typed_coupon(
     customer = get_or_update_customer(
         telegram_id=user.id, display_name=user.full_name, username=user.username,
     )
+    qty = quantity_checkout.peek_selected_quantity(bot_id, user.id, target_message_id, plan_id)
     try:
-        quote = preview_discount_for_plan(raw_code=candidate, customer=customer, plan_id=plan_id)
+        quote = preview_discount_for_plan(raw_code=candidate, customer=customer, plan_id=plan_id, quantity=qty)
     except ValidationError as exc:
         return coupon_prompt(summary_callback, error_message=" ".join(exc.messages)), None, ""
 

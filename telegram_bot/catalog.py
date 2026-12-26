@@ -353,8 +353,9 @@ def _purchase_list(orders, number):
     show_support = False
     for index, order in enumerate(page.object_list, start=page.start_index()):
         name = " ".join(order.product_name.split())
+        qty_tag = f" × {_number(order.quantity)} عدد" if order.quantity > 1 else ""
         sections.append(
-            f"{_number(index)}. {_shorten(name, 90)}\n{_date(order.placed_at)}\n"
+            f"{_number(index)}. {_shorten(name, 84)}{qty_tag}\n{_date(order.placed_at)}\n"
             f"مبلغ سفارش · {_number(order.amount)} {order.unit}\n{_purchase_status(order)}"
         )
         if _needs_support(order):
@@ -379,6 +380,7 @@ def _purchase_detail(order, page_number, notice=""):
         f"شمارهٔ سفارش · {order.number}",
         f"محصول · {' '.join(order.product_name.split())}",
         f"پلن · {' '.join(order.plan_name.split())}",
+        *( [f"تعداد · {_number(order.quantity)} عدد"] if order.quantity > 1 else [] ),
         f"مدت · {_number(order.duration_days)} روز",
         f"تاریخ · {_date(order.placed_at)}",
         f"وضعیت · {_purchase_status(order)}",

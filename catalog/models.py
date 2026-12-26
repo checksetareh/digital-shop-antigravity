@@ -26,10 +26,52 @@ DEFAULT_FORCED_JOIN_MESSAGE = (
     "برای استفاده از امکانات ربات، ابتدا در کانال‌ها و گروه‌های زیر عضو شوید "
     "و سپس دکمهٔ «✅ عضو شدم / بررسی عضویت» را بزنید."
 )
+DEFAULT_BULK_PRESET_QUANTITIES = "1, 3, 5, 10"
+DEFAULT_BULK_MAX_QUANTITY = 100
+MAX_BULK_ORDER_LIMIT = 500
 _DISCOUNT_CODE_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 _DISCOUNT_CODE_STRIP = " \t\r\n\v\f\u00a0\u200c"
 DISCOUNT_CODE_REGEX = r"^[A-Z0-9_-]{3,40}$"
 _DISCOUNT_CODE_PATTERN = re.compile(DISCOUNT_CODE_REGEX)
+
+
+def parse_bulk_preset_quantities(
+    raw: str | None,
+    *,
+    max_quantity: int = DEFAULT_BULK_MAX_QUANTITY,
+    strict: bool = False,
+) -> tuple[int, ...]:
+    cap = max(1, min(int(max_quantity or DEFAULT_BULK_MAX_QUANTITY), MAX_BULK_ORDER_LIMIT))
+    normalized = (raw or "").translate(_DISCOUNT_CODE_DIGITS).strip()
+    if not normalized:
+        if strict:
+            raise ValidationError("حداقل یک عدد پیشنهادی برای انتخاب تعداد وارد کنید (مثلاً: 1, 3, 5, 10).")
+        return tuple(n for n in (1, 3, 5, 10) if n <= cap) or (1,)
+
+    tokens = [tok for tok in re.split(r"[,،\s]+", normalized) if tok]
+    parsed: set[int] = {1}
+    for tok in tokens:
+        if not tok.isascii() or not tok.isdecimal():
+            if strict:
+                raise ValidationError(f"مقدار «{tok}» عدد صحیح مثبت معتبری نیست.")
+            continue
+        val = int(tok)
+        if not 1 <= val <= cap:
+            if strict:
+                raise ValidationError(
+                    f"عدد پیشنهادی {val} باید بین ۱ تا سقف مجاز سفارش ({cap}) باشد."
+                )
+            continue
+        parsed.add(val)
+
+    ordered = tuple(sorted(parsed))
+    if strict and len(ordered) > 8:
+        raise ValidationError("حداکثر ۸ دکمهٔ آماده برای تعداد قابل تعریف است.")
+    return ordered[:8]
+
+
+def format_bulk_preset_quantities(nums: tuple[int, ...] | list[int]) -> str:
+    return ", ".join(str(int(n)) for n in nums)
 
 
 def normalize_discount_code(raw: str) -> str:
@@ -542,15 +584,18 @@ class StockUnit(models.Model):
     status = models.CharField("وضعیت", max_length=10, choices=Status, default=Status.AVAILABLE, editable=False)
     ciphertext = models.TextField(editable=False)
     fingerprint = models.CharField(max_length=64, editable=False)
-    order = models.OneToOneField(
-        "orders.Order", on_delete=models.PROTECT, related_name="stock_unit",
+    order = models.ForeignKey(
+        "orders.Order", on_delete=models.PROTECT, related_name="stock_units",
         null=True, blank=True, editable=False, verbose_name="سفارش",
     )
 
     class Meta:
         verbose_name = "واحد موجودی"
         verbose_name_plural = "واحدهای موجودی"
-        indexes = [models.Index(fields=["plan", "status"], name="catalog_stock_plan_status")]
+        indexes = [
+            models.Index(fields=["plan", "status"], name="catalog_stock_plan_status"),
+            models.Index(fields=["order", "status"], name="catalog_stock_order_status"),
+        ]
         constraints = [
             models.UniqueConstraint(fields=["fingerprint"], name="catalog_stock_fingerprint_unique"),
             models.CheckConstraint(
@@ -633,6 +678,32 @@ class StorefrontSettings(models.Model):
         default="",
         help_text=f"اختیاری؛ پیش‌فرض: {DEFAULT_FORCED_JOIN_MESSAGE}",
     )
+    bulk_purchase_enabled = models.BooleanField(
+        "فعال‌بودن خرید تعدادی در یک سفارش واحد (Bulk Quantity)",
+        default=True,
+        db_default=True,
+        help_text="با فعال‌سازی، مشتری می‌تواند چند عدد از یک محصول/پلن را یک‌جا انتخاب و در یک تراکنش پرداخت کند (تحویل فایل txt برای بیش از ۱ عدد).",
+    )
+    bulk_preset_quantities = models.CharField(
+        "اعداد ثابت انتخاب سریع تعداد",
+        max_length=120,
+        default=DEFAULT_BULK_PRESET_QUANTITIES,
+        db_default="1, 3, 5, 10",
+        help_text="اعداد صحیح مثبت با جداکنندهٔ کاما (مثلاً: 1, 3, 5, 10). عدد ۱ همیشه خودکار در فهرست قرار دارد.",
+    )
+    bulk_custom_quantity_enabled = models.BooleanField(
+        "امکان ثبت عدد دلخواه به صورت تایپ توسط کاربر",
+        default=True,
+        db_default=True,
+        help_text="در صورت فعال‌بودن، مشتری علاوه بر دکمه‌های ثابت می‌تواند تعداد دلخواه خود را تایپ کند.",
+    )
+    bulk_max_quantity = models.PositiveSmallIntegerField(
+        "حداکثر تعداد مجاز در یک سفارش",
+        default=DEFAULT_BULK_MAX_QUANTITY,
+        db_default=100,
+        validators=[MinValueValidator(1), MaxValueValidator(MAX_BULK_ORDER_LIMIT)],
+        help_text="سقف تعداد مجاز برای خرید یک‌جا در یک سفارش واحد (بین ۱ تا ۵۰۰ عدد).",
+    )
     updated_at = models.DateTimeField("زمان ویرایش", auto_now=True)
 
     class Meta:
@@ -643,6 +714,10 @@ class StorefrontSettings(models.Model):
             models.CheckConstraint(
                 condition=models.Q(featured_products_limit__gte=1, featured_products_limit__lte=8),
                 name="catalog_storefront_featured_limit_range",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(bulk_max_quantity__gte=1, bulk_max_quantity__lte=MAX_BULK_ORDER_LIMIT),
+                name="catalog_storefront_bulk_max_range",
             ),
         ]
 
@@ -661,6 +736,19 @@ class StorefrontSettings(models.Model):
             errors["website_url"] = "نشانی سایت باید یک لینک معتبر با پیشوند https:// باشد."
         if self.support_url and not is_valid_telegram_support_url(self.support_url):
             errors["support_url"] = "نشانی پشتیبانی باید لینک مستقیم گفت‌وگوی تلگرام به شکل https://t.me/Username باشد."
+        max_qty = int(self.bulk_max_quantity or DEFAULT_BULK_MAX_QUANTITY)
+        if not 1 <= max_qty <= MAX_BULK_ORDER_LIMIT:
+            errors["bulk_max_quantity"] = f"سقف تعداد سفارش باید بین ۱ تا {MAX_BULK_ORDER_LIMIT} عدد باشد."
+        else:
+            try:
+                parsed_presets = parse_bulk_preset_quantities(
+                    self.bulk_preset_quantities,
+                    max_quantity=max_qty,
+                    strict=True,
+                )
+                self.bulk_preset_quantities = format_bulk_preset_quantities(parsed_presets)
+            except ValidationError as exc:
+                errors["bulk_preset_quantities"] = " ".join(exc.messages)
         if errors:
             raise ValidationError(errors)
 

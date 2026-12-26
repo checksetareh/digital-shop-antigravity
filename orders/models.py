@@ -251,6 +251,19 @@ class Order(models.Model):
     product_name = models.CharField("نام محصول در زمان سفارش", max_length=200)
     plan_name = models.CharField("نام پلن در زمان سفارش", max_length=150)
     duration_days = models.PositiveIntegerField("مدت سفارش (روز)", validators=[MinValueValidator(1)])
+    quantity = models.PositiveIntegerField(
+        "تعداد واحد در سفارش",
+        default=1,
+        db_default=1,
+        validators=[MinValueValidator(1), MaxValueValidator(500)],
+    )
+    unit_price_snapshot = WholeAmountField(
+        "قیمت واحد کاتالوگ در زمان سفارش",
+        max_digits=18,
+        decimal_places=0,
+        null=True,
+        blank=True,
+    )
     placed_at = models.DateTimeField("زمان سفارش", default=timezone.now)
     unit = models.CharField("واحد مبلغ سفارش", max_length=32)
     amount = WholeAmountField("مبلغ سفارش پس از تخفیف", max_digits=18, decimal_places=0)
@@ -403,6 +416,14 @@ class Order(models.Model):
                 name="orders_snapshot_text_present",
             ),
             models.CheckConstraint(condition=models.Q(duration_days__gte=1), name="orders_duration_positive"),
+            models.CheckConstraint(
+                condition=models.Q(quantity__gte=1, quantity__lte=500),
+                name="orders_quantity_range",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(unit_price_snapshot__isnull=True) | models.Q(unit_price_snapshot__gte=0),
+                name="orders_unit_price_nonnegative",
+            ),
             models.CheckConstraint(
                 condition=models.Q(amount__gte=0, discount_amount__gte=0), name="orders_amounts_nonnegative",
             ),

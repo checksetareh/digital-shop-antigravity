@@ -34,7 +34,7 @@ class ReceiptConflict(ValidationError):
     pass
 
 
-def _review_reason(order, stock, event):
+def _review_reason(order, stocks, event):
     if event["reported_customer_id"] != order.customer_id:
         return "customer_mismatch"
     if event["unit"] != TOMAN_UNIT or order.unit != TOMAN_UNIT or event["amount"] != order.amount:
@@ -46,9 +46,12 @@ def _review_reason(order, stock, event):
     if order.reserved_until <= timezone.now():
         return "reservation_expired"
     if order.is_manual_fulfillment or order.is_supplier_fulfillment:
-        if stock is not None:
+        if stocks:
             return "reservation_mismatch"
-    elif stock is None or stock.status != StockUnit.Status.RESERVED or stock.plan_id != order.plan_id:
+    elif (
+        len(stocks) != order.quantity
+        or any(s.status != StockUnit.Status.RESERVED or s.plan_id != order.plan_id for s in stocks)
+    ):
         return "reservation_mismatch"
     return ""
 
@@ -95,7 +98,12 @@ def _record_verified(order, payment, *, review_reason="", attempt=None, transact
         event.update(attempt_id=attempt.pk, provider=attempt.provider, environment=attempt.environment,
                      merchant_account=attempt.merchant_account, transaction_reference=transaction_reference,
                      bank_reference=bank_reference)
-    stock = StockUnit.objects.select_for_update().only("pk", "status", "plan_id").filter(order=order).first()
+    stocks = list(
+        StockUnit.objects.select_for_update()
+        .only("pk", "status", "plan_id")
+        .filter(order=order)
+        .order_by("pk")
+    )
     receipt, created = PaymentReceipt.objects.get_or_create(
         reference=reference, defaults={**event, "outcome": PaymentReceipt.Outcome.REVIEW},
     )
@@ -104,7 +112,7 @@ def _record_verified(order, payment, *, review_reason="", attempt=None, transact
             raise ReceiptConflict("مرجع تراکنش قبلاً با مشخصات دیگری ثبت شده است.")
         return receipt
 
-    reason = review_reason or _review_reason(order, stock, event)
+    reason = review_reason or _review_reason(order, stocks, event)
     if not reason:
         if OrderSettlement.objects.filter(order=order).exists():
             reason = "existing_settlement"
@@ -143,8 +151,7 @@ def _record_verified(order, payment, *, review_reason="", attempt=None, transact
         receipt.save(update_fields=["outcome"])
         enqueue_manual_order_operator_notifications(order=order)
     else:
-        stock.status = StockUnit.Status.SOLD
-        stock.save(update_fields=["status"])
+        StockUnit.objects.filter(pk__in=[s.pk for s in stocks]).update(status=StockUnit.Status.SOLD)
         order.status = Order.Status.CONFIRMED
         order.payment_unknown = False
         order.save(update_fields=["status", "payment_unknown"])

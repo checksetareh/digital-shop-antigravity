@@ -151,7 +151,15 @@ def evaluate_discount_code(
     )
 
 
-def preview_discount_for_plan(*, raw_code: str, customer: Customer | None, plan_id: int) -> DiscountQuote:
+def preview_discount_for_plan(
+    *,
+    raw_code: str,
+    customer: Customer | None,
+    plan_id: int,
+    quantity: int = 1,
+) -> DiscountQuote:
+    if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1:
+        raise ValidationError("تعداد انتخابی معتبر نیست.")
     plan = (
         ProductPlan.objects.sellable()
         .select_related("product")
@@ -167,6 +175,6 @@ def preview_discount_for_plan(*, raw_code: str, customer: Customer | None, plan_
         plan_id=plan.pk,
         product_id=plan.product_id,
         category_id=plan.product.category_id,
-        base_price=plan.price,
+        base_price=plan.price * quantity,
         lock=False,
     )

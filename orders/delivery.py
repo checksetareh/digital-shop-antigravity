@@ -6,8 +6,8 @@ from uuid import UUID, uuid4
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Exists, F, OuterRef, Q
-from django.db.models.functions import Now
+from django.db.models import Count, Exists, F, IntegerField, OuterRef, Q, Subquery
+from django.db.models.functions import Coalesce, Now
 from django.views.decorators.debug import sensitive_variables
 
 from catalog.models import StockUnit
@@ -42,6 +42,10 @@ class DeliveryData:
     number: str
     payload: str = field(repr=False)
     guide: str = field(repr=False)
+    quantity: int = 1
+    product_name: str = ""
+    plan_name: str = ""
+    items: tuple[str, ...] = field(default=(), repr=False)
 
 
 class InvalidDelivery(Exception):
@@ -78,11 +82,30 @@ def _current_attempt(lease):
 def _verified_sales(jobs):
     # Read the owner recorded by the successful payment as well as the current
     # order owner. Only a Telegram user ID can be a private destination.
-    auto_stock_q = Q(
-        order__is_manual_fulfillment=False,
-        order__is_supplier_fulfillment=False,
-        order__stock_unit__status=StockUnit.Status.SOLD,
-        order__stock_unit__plan_id=F("order__plan_id"),
+    sold_units_count_sq = (
+        StockUnit.objects.filter(
+            order_id=OuterRef("order_id"),
+            status=StockUnit.Status.SOLD,
+            plan_id=OuterRef("order__plan_id"),
+        )
+        .order_by()
+        .values("order_id")
+        .annotate(c=Count("pk"))
+        .values("c")
+    )
+    has_any_mismatched_unit = Exists(
+        StockUnit.objects.filter(order_id=OuterRef("order_id")).exclude(
+            status=StockUnit.Status.SOLD,
+            plan_id=OuterRef("order__plan_id"),
+        )
+    )
+    auto_stock_q = (
+        Q(
+            order__is_manual_fulfillment=False,
+            order__is_supplier_fulfillment=False,
+            order__quantity=Coalesce(Subquery(sold_units_count_sq, output_field=IntegerField()), 0),
+        )
+        & ~has_any_mismatched_unit
     )
     supplier_ready_q = Q(
         order__is_supplier_fulfillment=True,
@@ -113,6 +136,9 @@ def load_delivery(lease: DeliveryLease) -> DeliveryData | None:
     row = _verified_sales(current).values_list(
         "order__customer__telegram_id",
         "order__number",
+        "order__quantity",
+        "order__product_name",
+        "order__plan_name",
         "order__is_manual_fulfillment",
         "order__manual_fulfillment_status",
         "order__manual_delivery_note",
@@ -120,8 +146,6 @@ def load_delivery(lease: DeliveryLease) -> DeliveryData | None:
         "order__supplier_fulfillment_status",
         "order__supplier_delivery_ciphertext",
         "order__plan__activation_guide",
-        "order__stock_unit__ciphertext",
-        "order__stock_unit__plan__activation_guide",
     ).first()
     if row is None:
         if current.exists():
@@ -130,6 +154,9 @@ def load_delivery(lease: DeliveryLease) -> DeliveryData | None:
     (
         chat_id,
         number,
+        quantity,
+        product_name,
+        plan_name,
         is_manual,
         manual_status,
         manual_note,
@@ -137,9 +164,8 @@ def load_delivery(lease: DeliveryLease) -> DeliveryData | None:
         supplier_status,
         supplier_ciphertext,
         order_plan_guide,
-        ciphertext,
-        stock_plan_guide,
     ) = row
+    qty = max(1, int(quantity or 1))
     if is_supplier and supplier_status == Order.SupplierFulfillmentStatus.DELIVERED and supplier_ciphertext:
         try:
             payload = open_supplier_secret(supplier_ciphertext).strip()
@@ -147,19 +173,60 @@ def load_delivery(lease: DeliveryLease) -> DeliveryData | None:
             raise InvalidDelivery() from None
         if not payload:
             raise InvalidDelivery()
-        return DeliveryData(chat_id, number, payload, order_plan_guide or "")
+        return DeliveryData(
+            chat_id,
+            number,
+            payload,
+            order_plan_guide or "",
+            quantity=qty,
+            product_name=product_name or "",
+            plan_name=plan_name or "",
+        )
     if is_manual and manual_status == Order.ManualFulfillmentStatus.DELIVERED:
         payload = (manual_note or "").strip()
         if not payload:
             raise InvalidDelivery()
-        return DeliveryData(chat_id, number, payload, order_plan_guide or "")
-    if not ciphertext:
+        return DeliveryData(
+            chat_id,
+            number,
+            payload,
+            order_plan_guide or "",
+            quantity=qty,
+            product_name=product_name or "",
+            plan_name=plan_name or "",
+        )
+
+    unit_rows = list(
+        StockUnit.objects.filter(order_id=lease.order_id, status=StockUnit.Status.SOLD)
+        .select_related("plan")
+        .order_by("pk")
+    )
+    if len(unit_rows) != qty:
         raise InvalidDelivery()
-    try:
-        payload = open_payload(ciphertext)
-    except ValidationError:
-        raise InvalidDelivery() from None
-    return DeliveryData(chat_id, number, payload, stock_plan_guide or "")
+    decrypted_items: list[str] = []
+    stock_plan_guide = ""
+    for unit_obj in unit_rows:
+        if not unit_obj.ciphertext:
+            raise InvalidDelivery()
+        try:
+            decrypted_items.append(open_payload(unit_obj.ciphertext))
+        except ValidationError:
+            raise InvalidDelivery() from None
+        if not stock_plan_guide and unit_obj.plan and unit_obj.plan.activation_guide:
+            stock_plan_guide = unit_obj.plan.activation_guide
+
+    items_tuple = tuple(decrypted_items)
+    combined_payload = items_tuple[0] if len(items_tuple) == 1 else "\n".join(items_tuple)
+    return DeliveryData(
+        chat_id,
+        number,
+        combined_payload,
+        stock_plan_guide or order_plan_guide or "",
+        quantity=qty,
+        product_name=product_name or "",
+        plan_name=plan_name or "",
+        items=items_tuple,
+    )
 
 
 def finish_delivery(lease: DeliveryLease, message_id: int) -> bool:

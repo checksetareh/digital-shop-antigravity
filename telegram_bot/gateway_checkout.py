@@ -30,7 +30,7 @@ from orders.wallet_topups import (
     has_applied_topup_credit,
     validate_stars_topup_pre_checkout,
 )
-from . import customer_input_checkout, discount_checkout
+from . import customer_input_checkout, discount_checkout, quantity_checkout
 from .catalog import (
     ACCOUNT,
     CatalogMenu,
@@ -102,6 +102,7 @@ def attach_gateway_options(
     bot_id: int,
     message_id: int,
     summary_callback: str,
+    quantity: int = 1,
     discount_quote: DiscountQuote | None = None,
     vip_quote: AutomaticVipQuote | None = None,
 ) -> CatalogMenu:
@@ -112,8 +113,10 @@ def attach_gateway_options(
     if selection.quoted_price is not None and selection.price != selection.quoted_price:
         return menu
 
+    qty = max(1, int(quantity))
+    gross_price = selection.price * qty
     resolved_vip = (
-        discount_checkout.get_vip_quote_for_telegram_user(user.id, selection.price)
+        discount_checkout.get_vip_quote_for_telegram_user(user.id, gross_price)
         if vip_quote is None
         else vip_quote
     )
@@ -131,8 +134,9 @@ def attach_gateway_options(
 
     stars_amount = compute_plan_stars_price(
         plan_stars_price=selection.stars_price,
-        base_toman_price=selection.price,
+        base_toman_price=gross_price,
         final_toman_price=effective_price,
+        quantity=qty,
         cfg=cfg,
     )
     if stars_amount is not None:
@@ -154,6 +158,8 @@ def _render_toman_invoice_menu(order: Order, attempt: PaymentAttempt, url: str, 
         f"محصول · {' '.join(order.product_name.split())}",
         f"پلن · {' '.join(order.plan_name.split())} ({_number(order.duration_days)} روز)",
     ]
+    if order.quantity > 1:
+        details.append(f"تعداد · {_number(order.quantity)} عدد (تحویل یک‌جا در فایل txt)")
     if order.customer_input:
         details.append(f"مشخصات اکانت شما · {order.customer_input}")
     if order.discount_amount:
@@ -207,9 +213,10 @@ def prepare_toman_checkout_sync(
         plan_id, quoted_price = parsed
         saved_back = cache.get(_back_key(bot_id, user.id, message_id))
         back_cb = saved_back if isinstance(saved_back, str) and saved_back else f"catalog:plan:{plan_id}"
+        qty = quantity_checkout.peek_selected_quantity(bot_id, user.id, message_id, plan_id)
 
         quote, expiry_notice = discount_checkout.get_active_discount_quote(
-            bot_id=bot_id, user=user, message_id=message_id, plan_id=plan_id,
+            bot_id=bot_id, user=user, message_id=message_id, plan_id=plan_id, quantity=qty,
         )
         if expiry_notice:
             return render_zibal_notice(expiry_notice, back_cb)
@@ -223,10 +230,12 @@ def prepare_toman_checkout_sync(
             customer=customer,
             plan_id=plan_id,
             quoted_price=quoted_price,
+            quantity=qty,
             discount_code=applied_code,
             customer_input=saved_cust_input,
         )
         discount_checkout.clear_active_coupon(bot_id, user.id, message_id)
+        quantity_checkout.clear_selected_quantity(bot_id, user.id, message_id)
         customer_input_checkout.clear_saved_customer_input(bot_id, user.id, plan_id)
         return _render_toman_invoice_menu(order, attempt, url, back_cb)
     except ValidationError as exc:
@@ -251,9 +260,10 @@ def prepare_stars_checkout_sync(
         plan_id, quoted_price = parsed
         saved_back = cache.get(_back_key(bot_id, user.id, message_id))
         back_cb = saved_back if isinstance(saved_back, str) and saved_back else f"catalog:plan:{plan_id}"
+        qty = quantity_checkout.peek_selected_quantity(bot_id, user.id, message_id, plan_id)
 
         quote, expiry_notice = discount_checkout.get_active_discount_quote(
-            bot_id=bot_id, user=user, message_id=message_id, plan_id=plan_id,
+            bot_id=bot_id, user=user, message_id=message_id, plan_id=plan_id, quantity=qty,
         )
         if expiry_notice:
             return render_zibal_notice(expiry_notice, back_cb)
@@ -268,17 +278,21 @@ def prepare_stars_checkout_sync(
             customer=customer,
             plan_id=plan_id,
             quoted_price=quoted_price,
+            quantity=qty,
             discount_code=applied_code,
             customer_input=saved_cust_input,
         )
         discount_checkout.clear_active_coupon(bot_id, user.id, message_id)
+        quantity_checkout.clear_selected_quantity(bot_id, user.id, message_id)
         customer_input_checkout.clear_saved_customer_input(bot_id, user.id, plan_id)
 
         stars_amount = int(attempt.expected_amount)
         title = "⭐ صورتحساب Telegram Stars ارسال شد"
+        qty_line = f"تعداد · {_number(order.quantity)} عدد\n" if order.quantity > 1 else ""
         details = (
             f"شمارهٔ سفارش · {order.number}\n"
             f"محصول · {' '.join(order.product_name.split())} — {' '.join(order.plan_name.split())}\n"
+            f"{qty_line}"
             f"مبلغ استارز · {_number(stars_amount)} ⭐"
         )
         guide = "صورتحساب پرداخت استارز در پیام پایین ارسال شد. روی دکمهٔ پرداخت استارز بزنید تا سفارش بلافاصله تحویل شود."

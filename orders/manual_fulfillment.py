@@ -38,11 +38,13 @@ def enqueue_manual_order_operator_notifications(*, order: Order) -> None:
 
     buyer = order.customer if "customer" in order._state.fields_cache else Customer.objects.get(pk=order.customer_id)
     buyer_label = f"{' '.join(buyer.display_name.split())}" + (f" (@{buyer.username})" if buyer.username else "")
+    qty_line = [f"تعداد درخواستی · {format_persian_amount(order.quantity)} عدد"] if order.quantity > 1 else []
     lines = [
         "👨‍💻 سفارش جدید «تحویل دستی» آمادهٔ انجام توسط اپراتور",
         f"شمارهٔ سفارش · {order.number}",
         f"مشتری · {buyer_label} [{buyer.telegram_id}]",
         f"محصول · {' '.join(order.product_name.split())} — {' '.join(order.plan_name.split())} ({format_persian_amount(order.duration_days)} روز)",
+        *qty_line,
         f"مبلغ پرداخت‌شده · {format_persian_amount(order.amount)} {order.unit}",
     ]
     if order.customer_input:

@@ -17,7 +17,7 @@ from orders.services import get_or_update_customer
 from orders.vip import AutomaticVipQuote, evaluate_automatic_vip_discount
 from orders.wallet import InsufficientCredit, confirmed_toman_balance, purchase_with_wallet
 from orders.wallet_topups import can_topup_wallet
-from . import customer_input_checkout, discount_checkout, wallet_topup
+from . import customer_input_checkout, discount_checkout, quantity_checkout, wallet_topup
 from .catalog import (
     CatalogMenu,
     HOME,
@@ -91,6 +91,7 @@ def attach_wallet_option(
     bot_id: int,
     message_id: int,
     summary_callback: str,
+    quantity: int = 1,
     discount_quote: DiscountQuote | None = None,
     vip_quote: AutomaticVipQuote | None = None,
 ) -> CatalogMenu:
@@ -101,8 +102,10 @@ def attach_wallet_option(
     if selection.quoted_price is not None and selection.price != selection.quoted_price:
         return menu
 
+    qty = max(1, int(quantity))
+    gross_price = selection.price * qty
     resolved_vip = (
-        discount_checkout.get_vip_quote_for_telegram_user(user.id, selection.price)
+        discount_checkout.get_vip_quote_for_telegram_user(user.id, gross_price)
         if vip_quote is None
         else vip_quote
     )
@@ -184,8 +187,15 @@ def handle_wallet_callback(
         plan = selectors.get_sellable_plans().filter(pk=plan_id).first()
         if plan is None:
             return render_zibal_notice("این پلن یا محصول آن اکنون در دسترس نیست.", HOME)
-        if not plan.is_on_demand_fulfillment and plan.available_count <= 0:
-            return render_zibal_notice("موجودی این پلن به پایان رسیده است.", cancel_target)
+        qty = quantity_checkout.peek_selected_quantity(bot_id, user.id, message_id, plan.pk)
+        if not plan.is_on_demand_fulfillment:
+            if plan.available_count <= 0:
+                return render_zibal_notice("موجودی این پلن به پایان رسیده است.", cancel_target)
+            if plan.available_count < qty:
+                return render_zibal_notice(
+                    f"موجودی آزاد فعلی این پلن ({_number(plan.available_count)} عدد) کمتر از تعداد انتخابی ({_number(qty)} عدد) است.",
+                    cancel_target,
+                )
         if plan.price != quoted_price:
             return render_zibal_notice("قیمت این پلن تغییر کرده است. خلاصهٔ پلن را دوباره باز کنید.", cancel_target)
 
@@ -193,13 +203,14 @@ def handle_wallet_callback(
         if plan.requires_customer_input and not saved_cust_input:
             return render_zibal_notice("ابتدا مشخصات اکانت خود را در خلاصهٔ پلن ثبت کنید.", cancel_target)
 
+        gross_price = plan.price * qty
         customer = get_or_update_customer(
             telegram_id=user.id, display_name=user.full_name, username=user.username,
         )
-        vip_quote = evaluate_automatic_vip_discount(customer=customer, base_price=plan.price)
+        vip_quote = evaluate_automatic_vip_discount(customer=customer, base_price=gross_price)
 
         quote, expiry_notice = discount_checkout.get_active_discount_quote(
-            bot_id=bot_id, user=user, message_id=message_id, plan_id=plan_id,
+            bot_id=bot_id, user=user, message_id=message_id, plan_id=plan_id, quantity=qty,
         )
         if expiry_notice:
             return render_zibal_notice(expiry_notice, cancel_target)
@@ -221,7 +232,7 @@ def handle_wallet_callback(
             )
 
         nonce = _make_nonce()
-        cache.set(_nonce_key(bot_id, user.id, nonce), (plan.pk, int(plan.price), applied_code), NONCE_TTL)
+        cache.set(_nonce_key(bot_id, user.id, nonce), (plan.pk, int(plan.price), applied_code, qty), NONCE_TTL)
         pay_cb = f"{PAY_PREFIX}{b62_encode(plan.pk)}.{b62_encode(int(plan.price))}.{nonce}"
         remaining = balance - effective_price
         if effective_price == 0 and quote:
@@ -234,24 +245,28 @@ def handle_wallet_callback(
             f"محصول · {' '.join(plan.product.name.split())}",
             f"پلن · {' '.join(plan.name.split())} ({_number(plan.duration_days)} روز)",
         ]
+        if qty > 1:
+            detail_lines.append(
+                f"تعداد · {_number(qty)} عدد (قیمت واحد: {_number(plan.price)} {TOMAN_UNIT} · تحویل فایل txt)"
+            )
         if saved_cust_input:
             detail_lines.append(f"مشخصات اکانت شما · {saved_cust_input}")
         if vip_quote.discount_amount > 0 and quote is not None:
             detail_lines.extend([
-                f"قیمت پایه · {_number(plan.price)} {TOMAN_UNIT}",
+                f"قیمت پایه · {_number(gross_price)} {TOMAN_UNIT}",
                 f"تخفیف خودکار حساب · {vip_quote.source_label} (−{_number(vip_quote.discount_amount)} {TOMAN_UNIT})",
                 f"کد تخفیف · {quote.code} (−{_number(quote.discount_amount)} {TOMAN_UNIT})",
                 f"مبلغ قابل پرداخت · {_number(effective_price)} {TOMAN_UNIT}",
             ])
         elif vip_quote.discount_amount > 0:
             detail_lines.extend([
-                f"قیمت پایه · {_number(plan.price)} {TOMAN_UNIT}",
+                f"قیمت پایه · {_number(gross_price)} {TOMAN_UNIT}",
                 f"تخفیف خودکار حساب · {vip_quote.source_label} (−{_number(vip_quote.discount_amount)} {TOMAN_UNIT})",
                 f"مبلغ قابل پرداخت · {_number(effective_price)} {TOMAN_UNIT}",
             ])
         elif quote is not None:
             detail_lines.extend([
-                f"قیمت پایه · {_number(plan.price)} {TOMAN_UNIT}",
+                f"قیمت پایه · {_number(gross_price)} {TOMAN_UNIT}",
                 f"کد تخفیف · {quote.code} (−{_number(quote.discount_amount)} {TOMAN_UNIT})",
                 f"مبلغ قابل پرداخت · {_number(effective_price)} {TOMAN_UNIT}",
             ])
@@ -291,11 +306,16 @@ def handle_wallet_callback(
             if nonce_state[:2] != (plan_id, quoted_price):
                 return render_zibal_notice(STALE_NOTICE, HOME)
             applied_code = nonce_state[2]
+            qty = int(nonce_state[3]) if len(nonce_state) >= 4 else 1
         else:
-            # Never drop an active coupon silently if the confirmation nonce expired.
-            if cache.get(discount_checkout.active_coupon_key(bot_id, user.id, message_id)) is not None:
+            # Never drop an active coupon or bulk quantity silently if the confirmation nonce expired.
+            if (
+                cache.get(discount_checkout.active_coupon_key(bot_id, user.id, message_id)) is not None
+                or quantity_checkout.peek_selected_quantity(bot_id, user.id, message_id, plan_id) > 1
+            ):
                 return render_zibal_notice(STALE_NOTICE, cancel_target)
             applied_code = None
+            qty = 1
 
         customer = get_or_update_customer(
             telegram_id=user.id, display_name=user.full_name, username=user.username,
@@ -308,6 +328,7 @@ def handle_wallet_callback(
                 plan_id=plan_id,
                 quoted_price=quoted_price,
                 attempt_key=attempt_key,
+                quantity=qty,
                 discount_code=applied_code,
                 customer_input=saved_cust_input,
             )
@@ -323,6 +344,7 @@ def handle_wallet_callback(
             return render_zibal_notice(" ".join(exc.messages), cancel_target)
 
         discount_checkout.clear_active_coupon(bot_id, user.id, message_id)
+        quantity_checkout.clear_selected_quantity(bot_id, user.id, message_id)
         customer_input_checkout.clear_saved_customer_input(bot_id, user.id, plan_id)
         order = result.order
         if order.amount == 0 and order.vip_discount_amount > 0 and not order.discount_code_text:
@@ -336,6 +358,8 @@ def handle_wallet_callback(
             f"محصول · {' '.join(order.product_name.split())}",
             f"پلن · {' '.join(order.plan_name.split())} ({_number(order.duration_days)} روز)",
         ]
+        if order.quantity > 1:
+            receipt_parts.append(f"تعداد · {_number(order.quantity)} عدد")
         if order.customer_input:
             receipt_parts.append(f"مشخصات اکانت شما · {order.customer_input}")
         if order.discount_amount:
@@ -349,7 +373,11 @@ def handle_wallet_callback(
         delivery_note = (
             "👨‍💻 سفارش شما ثبت شد و توسط اپراتور انجام و نتیجه در همین گفت‌وگو برایتان ارسال خواهد شد."
             if order.is_manual_fulfillment
-            else "📦 سفارش شما در صف تحویل قرار گرفت و محتوای آن در همین گفت‌وگو ارسال می‌شود."
+            else (
+                "📄 سفارش تعدادی شما در صف تحویل قرار گرفت و تمام اقلام یک‌جا در قالب فایل txt در همین گفت‌وگو ارسال می‌شوند."
+                if order.quantity > 1
+                else "📦 سفارش شما در صف تحویل قرار گرفت و محتوای آن در همین گفت‌وگو ارسال می‌شود."
+            )
         )
         text = _message(title, "\n".join(receipt_parts), delivery_note)
         rows = [

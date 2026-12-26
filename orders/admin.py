@@ -223,7 +223,7 @@ class OrderChangeList(ChangeList):
 class OrderAdmin(SalesReadOnlyAdmin):
     change_form_template = "admin/orders/order/change_form.html"
     fulfill_salt = "orders.admin.manual_fulfill"
-    list_display = ("number", "product_name", "order_amount", "status", "delivery_state", "placed_at")
+    list_display = ("number", "product_name", "quantity_display", "order_amount", "status", "delivery_state", "placed_at")
     list_filter = (
         "status",
         SupplierFulfillmentFilter,
@@ -240,7 +240,8 @@ class OrderAdmin(SalesReadOnlyAdmin):
     show_facets = admin.ShowFacets.NEVER
     fieldsets = (
         ("سفارش", {"fields": ("number", "placed_at", "status", "product_name", "plan_name", "duration_days",
-                              "order_amount", "discount_display", "fulfillment_kind_display", "customer_input_display")}),
+                              "quantity_detail_display", "order_amount", "discount_display", "fulfillment_kind_display",
+                              "customer_input_display")}),
         ("تأمین‌کنندهٔ API (فروش مجدد)", {"fields": ("supplier_info_display",)}),
         ("رزرو", {"fields": ("reservation_state", "reserved_until")}),
         ("پرداخت", {"fields": ("payment_state", "settlement_info", "review_info")}),
@@ -281,6 +282,19 @@ class OrderAdmin(SalesReadOnlyAdmin):
                 for r in summary["receipts"]
             ]
         return response
+
+    @admin.display(description="تعداد", ordering="quantity")
+    def quantity_display(self, obj):
+        return f"{display_amount(obj.quantity)} عدد"
+
+    @admin.display(description="تعداد و قیمت واحد")
+    def quantity_detail_display(self, obj):
+        if obj.unit_price_snapshot is not None:
+            return (
+                f"{display_amount(obj.quantity)} عدد "
+                f"(قیمت واحد کاتالوگ در زمان سفارش: {display_amount(obj.unit_price_snapshot)} {obj.unit})"
+            )
+        return f"{display_amount(obj.quantity)} عدد"
 
     @admin.display(description="مبلغ سفارش", ordering="amount")
     def order_amount(self, obj):

@@ -20,8 +20,50 @@ from orders.delivery import InvalidDelivery, claim_delivery, fail_delivery, fini
 async def _send(bot, delivery):
     heading = f"📦 سفارش شما آماده است\nشمارهٔ سفارش · {delivery.number}"
     guide = delivery.guide.strip() or "راهنمای جداگانه‌ای برای این پلن ثبت نشده است."
-    text = f"{heading}\n\nاطلاعات تحویل\n{delivery.payload}\n\nراهنمای استفاده\n{guide}"
     options = dict(chat_id=delivery.chat_id, protect_content=True, parse_mode=None, request_timeout=30)
+
+    if getattr(delivery, "quantity", 1) > 1:
+        qty = int(delivery.quantity)
+        qty_fa = format(qty, ",d").translate(str.maketrans("0123456789,", "۰۱۲۳۴۵۶۷۸۹٬"))
+        prod_line = f"{' '.join(delivery.product_name.split())} — {' '.join(delivery.plan_name.split())}".strip(" —")
+        caption_lines = [
+            "📦 سفارش تعدادی شما آماده است",
+            f"شمارهٔ سفارش · {delivery.number}",
+        ]
+        if prod_line:
+            caption_lines.append(f"محصول · {prod_line}")
+        caption_lines.append(f"تعداد تحویلی · {qty_fa} عدد (در فایل txt پیوست)")
+        caption = "\n".join(caption_lines)[:1024]
+
+        if len(delivery.items) > 1:
+            if all("\n" not in item.strip() for item in delivery.items):
+                items_body = "\n".join(item.strip() for item in delivery.items)
+            else:
+                items_body = "\n\n".join(
+                    f"--- مورد {idx} از {len(delivery.items)} ---\n{item.strip()}"
+                    for idx, item in enumerate(delivery.items, start=1)
+                )
+        else:
+            items_body = delivery.payload
+
+        file_lines = [f"شمارهٔ سفارش: {delivery.number}"]
+        if prod_line:
+            file_lines.append(f"محصول: {prod_line}")
+        file_lines.extend([
+            f"تعداد واحدها: {qty} عدد",
+            "=" * 44,
+            "اطلاعات تحویل:",
+            items_body,
+            "=" * 44,
+            "راهنمای استفاده:",
+            guide,
+            "",
+        ])
+        safe_num = "".join(ch for ch in delivery.number if ch.isalnum())[:12] or "bulk"
+        document = BufferedInputFile("\n".join(file_lines).encode("utf-8"), filename=f"order-{safe_num}-{qty}x.txt")
+        return await bot.send_document(document=document, caption=caption, **options)
+
+    text = f"{heading}\n\nاطلاعات تحویل\n{delivery.payload}\n\nراهنمای استفاده\n{guide}"
     if len(text.encode("utf-16-le")) // 2 <= 4096:
         return await bot.send_message(text=text, link_preview_options=LinkPreviewOptions(is_disabled=True), **options)
     # Keep long credentials intact, in a single API request with a single message ID.

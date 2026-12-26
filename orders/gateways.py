@@ -492,6 +492,7 @@ def _reuse_active_web_checkout(
     expected_discount_code: str,
     expected_customer_input: str = "",
     expected_vip_discount_amount: Decimal | None = None,
+    expected_quantity: int = 1,
 ):
     now = timezone.now()
     active_order = (
@@ -516,6 +517,7 @@ def _reuse_active_web_checkout(
         or active_order.vip_discount_amount == expected_vip_discount_amount
     )
     code_matches = active_order.discount_code_text == expected_discount_code
+    qty_matches = active_order.quantity == expected_quantity
     open_attempt = (
         active_order.payment_attempts.select_related("order")
         .filter(channel=PaymentAttempt.Channel.WEB, provider__in=("zibal", "zarinpal"))
@@ -524,12 +526,12 @@ def _reuse_active_web_checkout(
         .first()
     )
     if open_attempt is not None:
-        if not vip_matches or not code_matches:
+        if not vip_matches or not code_matches or not qty_matches:
             return None
         adapter = adapter_for_web_attempt(open_attempt)
         url = adapter.checkout_url(open_attempt)
         return active_order, open_attempt, url or ""
-    if code_matches and vip_matches and not active_order.payment_unknown:
+    if code_matches and vip_matches and qty_matches and not active_order.payment_unknown:
         return active_order, None, ""
     if not active_order.payment_unknown:
         cancel_purchase(customer=customer, order_id=active_order.pk)
@@ -541,13 +543,16 @@ def start_toman_gateway_checkout(
     customer: Customer,
     plan_id: int,
     quoted_price=None,
+    quantity: int = 1,
     discount_code: str | None = None,
     customer_input: str = "",
     selector=secret_choice,
 ) -> tuple[Order, PaymentAttempt, str]:
-    """Reserve unit and issue a Toman web payment link using random Zibal/Zarinpal switching + failover."""
+    """Reserve 1..N units and issue a Toman web payment link using random Zibal/Zarinpal switching + failover."""
+    from .reservations import clean_order_quantity
     from .vip import assert_customer_not_banned, evaluate_automatic_vip_discount
 
+    qty = clean_order_quantity(quantity)
     fresh_customer = Customer.objects.get(pk=customer.pk)
     assert_customer_not_banned(fresh_customer)
 
@@ -558,7 +563,7 @@ def start_toman_gateway_checkout(
 
     plan = ProductPlan.objects.sellable().filter(pk=plan_id).first()
     expected_vip_disc = (
-        evaluate_automatic_vip_discount(customer=fresh_customer, base_price=plan.price).discount_amount
+        evaluate_automatic_vip_discount(customer=fresh_customer, base_price=plan.price * qty).discount_amount
         if plan is not None
         else None
     )
@@ -571,6 +576,7 @@ def start_toman_gateway_checkout(
         normalized_disc,
         cleaned_input,
         expected_vip_discount_amount=expected_vip_disc,
+        expected_quantity=qty,
     )
     if reused is not None and reused[1] is not None:
         return reused
@@ -586,6 +592,7 @@ def start_toman_gateway_checkout(
             customer=fresh_customer,
             plan=plan,
             attempt_key=f"web-toman:{uuid4().hex}",
+            quantity=qty,
             discount_code=discount_code,
             customer_input=cleaned_input,
         )
@@ -622,16 +629,19 @@ def compute_plan_stars_price(
     plan_stars_price: int | None,
     base_toman_price: Decimal,
     final_toman_price: Decimal,
+    quantity: int = 1,
     cfg: GatewayRuntimeConfig | None = None,
 ) -> int | None:
     cfg = get_gateway_runtime_config() if cfg is None else cfg
     if not cfg.stars_enabled or final_toman_price <= 0:
         return None
+    qty = max(1, int(quantity))
     if plan_stars_price is not None and plan_stars_price >= 1:
+        total_plan_stars = int(plan_stars_price) * qty
         if base_toman_price > 0 and final_toman_price < base_toman_price:
-            numerator = int(plan_stars_price) * int(final_toman_price) + int(base_toman_price) - 1
+            numerator = total_plan_stars * int(final_toman_price) + int(base_toman_price) - 1
             return max(1, numerator // int(base_toman_price))
-        return int(plan_stars_price)
+        return total_plan_stars
     if cfg.toman_per_star and cfg.toman_per_star >= 1:
         return max(1, (int(final_toman_price) + int(cfg.toman_per_star) - 1) // int(cfg.toman_per_star))
     return None
@@ -706,12 +716,15 @@ def start_stars_checkout(
     customer: Customer,
     plan_id: int,
     quoted_price=None,
+    quantity: int = 1,
     discount_code: str | None = None,
     customer_input: str = "",
 ) -> tuple[Order, PaymentAttempt, str]:
-    """Reserve unit and create a pending Telegram Stars (XTR) invoice attempt."""
+    """Reserve 1..N units and create a pending Telegram Stars (XTR) invoice attempt."""
+    from .reservations import clean_order_quantity
     from .vip import assert_customer_not_banned, evaluate_automatic_vip_discount
 
+    qty = clean_order_quantity(quantity)
     fresh_customer = Customer.objects.get(pk=customer.pk)
     assert_customer_not_banned(fresh_customer)
 
@@ -725,15 +738,17 @@ def start_stars_checkout(
     if quoted_price is not None and plan.price != Decimal(quoted_price):
         raise ValidationError("قیمت پلن تغییر کرده است. خلاصهٔ پلن را دوباره باز کنید.")
 
-    expected_vip = evaluate_automatic_vip_discount(customer=fresh_customer, base_price=plan.price)
+    gross_toman = plan.price * qty
+    expected_vip = evaluate_automatic_vip_discount(customer=fresh_customer, base_price=gross_toman)
 
-    # Reuse an active pending Stars order for the same buyer, plan, VIP quote, discount code, and account input if still valid.
+    # Reuse an active pending Stars order for the same buyer, plan, quantity, VIP quote, discount code, and account input if still valid.
     normalized_disc = normalize_discount_code(discount_code) if discount_code else ""
     cleaned_input = (customer_input or "").strip()
     existing_order = (
         Order.objects.filter(
             customer=fresh_customer,
             plan_id=plan_id,
+            quantity=qty,
             status=Order.Status.PENDING,
             reserved_until__gt=timezone.now(),
             discount_code_text=normalized_disc,
@@ -762,13 +777,15 @@ def start_stars_checkout(
         customer=fresh_customer,
         plan=plan,
         attempt_key=f"tg-stars:{uuid4().hex}",
+        quantity=qty,
         discount_code=discount_code,
         customer_input=cleaned_input,
     )
     stars_amount = compute_plan_stars_price(
         plan_stars_price=plan.stars_price,
-        base_toman_price=plan.price,
+        base_toman_price=gross_toman,
         final_toman_price=order.amount,
+        quantity=qty,
         cfg=cfg,
     )
     if not stars_amount:
@@ -813,7 +830,7 @@ def validate_stars_pre_checkout(
     ):
         return False, "مهلت رزرو این سفارش به پایان رسیده است. لطفاً دوباره از ویترین انتخاب کنید."
     if not order.is_manual_fulfillment and not order.is_supplier_fulfillment:
-        has_stock = StockUnit.objects.filter(order=order, status=StockUnit.Status.RESERVED).exists()
+        has_stock = StockUnit.objects.filter(order=order, status=StockUnit.Status.RESERVED).count() == order.quantity
         if not has_stock:
             return False, "واحد رزروشده دیگر فعال نیست. لطفاً دوباره انتخاب کنید."
     return True, ""

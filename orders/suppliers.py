@@ -146,12 +146,13 @@ def _enqueue_supplier_issue_operator_notifications(*, order: Order, reason: str,
         if fell_back_to_manual
         else "⚠️ از بخش /suppliers در ربات یا پنل وب، وضعیت این سفارش را بررسی و «تلاش مجدد ارسال به API» را اجرا کنید."
     )
+    qty_part = f" × {format_persian_amount(order.quantity)} عدد" if order.quantity > 1 else ""
     lines = [
         "⚠️ خطا در تأمین خودکار سفارش از API تأمین‌کننده",
         f"شمارهٔ سفارش · {order.number}",
         f"تأمین‌کننده · {sup_name} (سرویس: {order.supplier_service_id_snapshot or '—'})",
         f"مشتری · {buyer_label} [{buyer.telegram_id}]",
-        f"محصول · {' '.join(order.product_name.split())} — {' '.join(order.plan_name.split())}",
+        f"محصول · {' '.join(order.product_name.split())} — {' '.join(order.plan_name.split())}{qty_part}",
         f"مبلغ پرداخت‌شده · {format_persian_amount(order.amount)} {order.unit}",
         f"علت خطا · {reason}",
     ]
@@ -246,7 +247,7 @@ def load_supplier_job_context(lease: SupplierJobLease) -> LoadedSupplierJob | No
         order_number=order.number,
         idempotency_key=job.idempotency_key,
         service_id=order.supplier_service_id_snapshot or (order.plan.supplier_service_id if order.plan else ""),
-        quantity=1,
+        quantity=max(1, int(order.quantity or 1)),
         duration_days=order.duration_days,
         customer_input=order.customer_input,
         extra_params=extra_params,

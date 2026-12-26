@@ -200,11 +200,12 @@ def enqueue_purchase_and_stock_alerts(*, order: Order, receipt: PaymentReceipt) 
             heading = "👨‍💻 خرید جدید (تحویل دستی — منتظر اقدام اپراتور)"
         else:
             heading = "🟢 خرید موفق جدید در فروشگاه"
+        qty_suffix = f" × {format_persian_amount(order.quantity)} عدد" if order.quantity > 1 else ""
         lines = [
             heading,
             f"شمارهٔ سفارش · {order.number}",
             f"مشتری · {_customer_badge(customer)}",
-            f"محصول · {' '.join(order.product_name.split())} — {' '.join(order.plan_name.split())} ({format_persian_amount(order.duration_days)} روز)",
+            f"محصول · {' '.join(order.product_name.split())} — {' '.join(order.plan_name.split())} ({format_persian_amount(order.duration_days)} روز){qty_suffix}",
             f"مبلغ نهایی · {format_persian_amount(order.amount)} {order.unit}",
         ]
         if order.discount_amount > 0:
