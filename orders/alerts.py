@@ -184,7 +184,7 @@ def enqueue_purchase_and_stock_alerts(*, order: Order, receipt: PaymentReceipt) 
             .filter(pk=order.plan_id)
             .first()
         )
-        if not order.is_manual_fulfillment:
+        if not order.is_manual_fulfillment and not order.is_supplier_fulfillment:
             remaining_available = StockUnit.objects.filter(
                 plan_id=order.plan_id,
                 status=StockUnit.Status.AVAILABLE,
@@ -192,11 +192,12 @@ def enqueue_purchase_and_stock_alerts(*, order: Order, receipt: PaymentReceipt) 
 
     if cfg.notify_successful_purchase:
         customer = order.customer if "customer" in order._state.fields_cache else Customer.objects.get(pk=order.customer_id)
-        heading = (
-            "👨‍💻 خرید جدید (تحویل دستی — منتظر اقدام اپراتور)"
-            if order.is_manual_fulfillment
-            else "🟢 خرید موفق جدید در فروشگاه"
-        )
+        if order.is_supplier_fulfillment:
+            heading = "🌐 خرید موفق جدید (فروش مجدد از API تأمین‌کننده)"
+        elif order.is_manual_fulfillment:
+            heading = "👨‍💻 خرید جدید (تحویل دستی — منتظر اقدام اپراتور)"
+        else:
+            heading = "🟢 خرید موفق جدید در فروشگاه"
         lines = [
             heading,
             f"شمارهٔ سفارش · {order.number}",
@@ -208,7 +209,16 @@ def enqueue_purchase_and_stock_alerts(*, order: Order, receipt: PaymentReceipt) 
             code_part = f" (کد {order.discount_code_text})" if order.discount_code_text else ""
             lines.append(f"تخفیف اعمال‌شده · {format_persian_amount(order.discount_amount)} {order.unit}{code_part}")
         lines.append(f"روش پرداخت · {_payment_method_label(order, receipt)}")
-        if order.is_manual_fulfillment:
+        if order.is_supplier_fulfillment:
+            sup_lbl = order.supplier_provider_name_snapshot or "API خارجی"
+            srv_lbl = order.supplier_service_id_snapshot or "—"
+            lines.append(f"نوع تحویل · 🌐 تأمین خودکار از API («{sup_lbl}» · سرویس: {srv_lbl})")
+            if order.supplier_cost_amount_snapshot is not None and order.unit == TOMAN_UNIT:
+                est_profit = order.amount - order.supplier_cost_amount_snapshot
+                lines.append(f"💰 سود ناخالص تخمینی · {format_persian_amount(est_profit)} {TOMAN_UNIT}")
+            if order.customer_input:
+                lines.append(f"📝 مشخصات ارسالی مشتری · {order.customer_input}")
+        elif order.is_manual_fulfillment:
             lines.append("نوع تحویل · تحویل دستی توسط اپراتور")
             if order.customer_input:
                 lines.append(f"📝 مشخصات ارسالی مشتری · {order.customer_input}")
@@ -229,9 +239,10 @@ def enqueue_purchase_and_stock_alerts(*, order: Order, receipt: PaymentReceipt) 
     if (
         cfg.notify_low_stock
         and not order.is_manual_fulfillment
+        and not order.is_supplier_fulfillment
         and remaining_available is not None
         and plan_obj is not None
-        and not plan_obj.manual_fulfillment
+        and not plan_obj.is_on_demand_fulfillment
         and plan_obj.is_active
         and plan_obj.product.is_active
         and plan_obj.product.category.is_active

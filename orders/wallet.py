@@ -150,7 +150,14 @@ def purchase_with_wallet(
         is_manual,
         requires_input,
         input_prompt,
+        supplier_provider_id,
+        supplier_provider_name,
+        supplier_service_id,
+        supplier_cost_price,
     ) = _plan_snapshot_full(plan)
+    is_supplier = supplier_provider_id is not None
+    if is_supplier:
+        is_manual = False
     cleaned_input = clean_customer_account_input(customer_input, required=bool(requires_input))
     prompt_snap = ((input_prompt or "").strip() or DEFAULT_CUSTOMER_INPUT_PROMPT) if requires_input else ""
     if quoted_price is not None:
@@ -185,7 +192,7 @@ def purchase_with_wallet(
         raise InsufficientCredit(balance=current_balance, required=final_price)
 
     unit = None
-    if not is_manual:
+    if not is_manual and not is_supplier:
         free = StockUnit.objects.filter(plan_id=plan_id, status=StockUnit.Status.AVAILABLE)
         unit = free.select_for_update(skip_locked=True).only("pk").order_by("pk").first()
         if unit is None:
@@ -207,6 +214,11 @@ def purchase_with_wallet(
         discount_code=applied_discount,
         discount_code_text=applied_code_text,
         is_manual_fulfillment=bool(is_manual),
+        is_supplier_fulfillment=bool(is_supplier),
+        supplier_provider_id=supplier_provider_id,
+        supplier_provider_name_snapshot=(supplier_provider_name or "") if is_supplier else "",
+        supplier_service_id_snapshot=(supplier_service_id or "") if is_supplier else "",
+        supplier_cost_amount_snapshot=supplier_cost_price if is_supplier else None,
         customer_input=cleaned_input,
         customer_input_prompt_snapshot=prompt_snap,
         unit=TOMAN_UNIT,

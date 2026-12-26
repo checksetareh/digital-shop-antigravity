@@ -11,7 +11,7 @@ logger = logging.getLogger("shop.operations")
 def record_operation(event, started, *, outcome="ok", order_id=None):
     if outcome in ("error", "invalid_response", "invalid_delivery"):
         level = logging.ERROR
-    elif outcome in ("ok", "delivered", "stale", "rejected"):
+    elif outcome in ("ok", "delivered", "completed", "polling", "stale", "rejected"):
         level = logging.INFO
     else:
         level = logging.WARNING

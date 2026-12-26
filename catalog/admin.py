@@ -1,4 +1,6 @@
+from decimal import Decimal
 from functools import wraps
+import json
 from secrets import token_hex
 
 from django import forms
@@ -9,11 +11,12 @@ from django.contrib.admin.options import IS_POPUP_VAR, TO_FIELD_VAR
 from django.contrib.admin.utils import unquote
 from django.contrib.admin.views.main import ChangeList
 from django.contrib.admin.widgets import AdminIntegerFieldWidget
+from django.core import signing
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied, SuspiciousOperation, ValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Q
-from django.http import Http404, HttpResponseNotAllowed, HttpResponseServerError
+from django.db.models import Count, Q, prefetch_related_objects
+from django.http import Http404, HttpResponseBadRequest, HttpResponseNotAllowed, HttpResponseServerError
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import path, reverse
 from django.utils import formats, timezone
@@ -33,6 +36,7 @@ from .models import (
     StockUnit,
     StorefrontButton,
     StorefrontSettings,
+    SupplierProvider,
     TOMAN_UNIT,
 )
 from .selectors import low_stock_plans, plans_with_stock_totals
@@ -40,8 +44,8 @@ from .stock import archive_units, insert_stock_codes, persist_stock_unit, prepar
 from .stock_crypto import stock_key_identity
 from .services import (
     archive_buttons, archive_categories, archive_discount_codes, archive_join_targets, archive_plans, archive_products,
-    deletion_block_reason, restore_buttons, restore_categories, restore_discount_codes, restore_join_targets,
-    restore_plans, restore_products,
+    archive_supplier_providers, deletion_block_reason, restore_buttons, restore_categories, restore_discount_codes,
+    restore_join_targets, restore_plans, restore_products, restore_supplier_providers,
 )
 
 
@@ -62,11 +66,52 @@ class DurationInput(UnitSuffixMixin, AdminIntegerFieldWidget):
     unit = "روز"
 
 
+class OptionalJsonObjectField(forms.CharField):
+    """Form field for optional JSON object dicts that safely defaults omitted/blank values to {}."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("required", False)
+        kwargs.setdefault(
+            "widget",
+            forms.Textarea(attrs={"rows": 3, "dir": "ltr", "style": "font-family: monospace; max-width: 620px;"}),
+        )
+        super().__init__(*args, **kwargs)
+
+    def prepare_value(self, value):
+        if value in (None, "", {}):
+            return ""
+        if isinstance(value, dict):
+            return json.dumps(value, ensure_ascii=False, indent=2)
+        return str(value)
+
+    def clean(self, value):
+        raw = super().clean(value)
+        cleaned = (raw or "").strip()
+        if not cleaned:
+            return {}
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            raise ValidationError(f"ساختار JSON معتبر نیست: {exc.msg}") from None
+        if not isinstance(parsed, dict):
+            raise ValidationError("مقدار واردشده باید یک شیء JSON با آکولاد (مانند {\"key\": \"value\"}) باشد.")
+        return parsed
+
+
 class ProductPlanAdminForm(forms.ModelForm):
+    supplier_extra_params = OptionalJsonObjectField(
+        label="پارامترهای اضافی ثابت ارسالی به API",
+        help_text="اختیاری؛ در صورت نیاز یک شیء JSON وارد کنید (مانند {\"region\": \"TR\"}) یا خالی بگذارید.",
+    )
+
     class Meta:
         model = ProductPlan
         fields = "__all__"
-        widgets = {"price": PriceInput, "duration_days": DurationInput}
+        widgets = {
+            "price": PriceInput,
+            "supplier_cost_price": PriceInput,
+            "duration_days": DurationInput,
+        }
 
 
 class ArchiveStatusFilter(admin.SimpleListFilter):
@@ -116,7 +161,7 @@ class CatalogAdmin(admin.ModelAdmin):
         records = self.get_queryset(request)
         if confirmed:
             # Serialize deletion with restores and PostgreSQL foreign-key checks.
-            records = records.select_for_update()
+            records = records.select_for_update(of=("self",))
         try:
             obj = get_object_or_404(records, **{to_field or "pk": unquote(object_id)})
         except (ValidationError, ValueError, OverflowError) as exc:
@@ -152,7 +197,7 @@ class CatalogAdmin(admin.ModelAdmin):
     def change_active_status(self, request, queryset, *, active, service):
         action_label = "فعال‌سازی مجدد" if active else "بایگانی"
         with transaction.atomic():
-            objects = list(queryset.filter(is_active=not active).select_for_update())
+            objects = list(queryset.filter(is_active=not active).select_for_update(of=("self",)))
             count = service(queryset.filter(pk__in=[obj.pk for obj in objects]))
             for obj in objects:
                 self.log_change(request, obj, action_label)
@@ -194,6 +239,9 @@ class ProductPlanInline(admin.StackedInline):
         "price",
         "stars_price",
         "duration_days",
+        "supplier_provider",
+        "supplier_service_id",
+        "supplier_cost_price",
         "manual_fulfillment",
         "requires_customer_input",
         "customer_input_prompt",
@@ -255,6 +303,7 @@ class PlanStockChangeList(ChangeList):
         super().get_results(request)
         if can_view_stock(request.user):
             self.result_list = plans_with_stock_totals(self.result_list)
+        prefetch_related_objects(list(self.result_list), "supplier_provider")
 
 
 @admin.register(ProductPlan)
@@ -264,8 +313,16 @@ class ProductPlanAdmin(CatalogAdmin):
         "name", "product", "price", "duration_days", "fulfillment_mode_label", "status_badge", "sort_order",
         "updated_at",
     )
-    search_fields = ("name", "product__name", "product__slug")
-    list_filter = (ArchiveStatusFilter, LowStockFilter, "manual_fulfillment", "requires_customer_input", "product", "product__category")
+    search_fields = ("name", "product__name", "product__slug", "supplier_service_id", "supplier_provider__name")
+    list_filter = (
+        ArchiveStatusFilter,
+        LowStockFilter,
+        "supplier_provider",
+        "manual_fulfillment",
+        "requires_customer_input",
+        "product",
+        "product__category",
+    )
     list_per_page = 50
     list_select_related = ("product",)
     ordering = ("sort_order", "pk")
@@ -276,6 +333,10 @@ class ProductPlanAdmin(CatalogAdmin):
         "price",
         "stars_price",
         "duration_days",
+        "supplier_provider",
+        "supplier_service_id",
+        "supplier_cost_price",
+        "supplier_extra_params",
         "manual_fulfillment",
         "requires_customer_input",
         "customer_input_prompt",
@@ -289,6 +350,11 @@ class ProductPlanAdmin(CatalogAdmin):
 
     @admin.display(description="روش تحویل", ordering="manual_fulfillment")
     def fulfillment_mode_label(self, obj):
+        if obj.supplier_provider_id:
+            sup_name = obj.supplier_provider.name if obj.supplier_provider else "API"
+            if obj.requires_customer_input:
+                return f"🌐 API فروش مجدد ({sup_name}) + ورودی مشتری"
+            return f"🌐 API فروش مجدد ({sup_name})"
         if obj.requires_customer_input:
             return "تحویل دستی + دریافت اکانت مشتری"
         if obj.manual_fulfillment:
@@ -802,3 +868,272 @@ class DiscountCodeAdmin(CatalogAdmin):
     @admin.action(description="فعال‌سازی مجدد کدهای تخفیف انتخاب‌شده", permissions=["change"])
     def restore_selected(self, request, queryset):
         self.change_active_status(request, queryset, active=True, service=restore_discount_codes)
+
+
+class SupplierProviderAdminForm(forms.ModelForm):
+    adapter_key = forms.ChoiceField(label="نوع آداپتور / پروتکل API")
+    adapter_config = OptionalJsonObjectField(
+        label="تنظیمات سفارشی آداپتور (JSON)",
+        help_text=(
+            "اختیاری؛ برای آداپتور عمومی JSON/REST می‌توانید مسیرهای سفارشی مانند "
+            "{\"balance_path\": \"/balance\", \"services_path\": \"/services\", \"order_path\": \"/orders\", "
+            "\"status_path\": \"/orders/{order_id}\", \"delivery_fields\": [\"data.code\"]} را تعریف کنید."
+        ),
+    )
+    new_api_key = forms.CharField(
+        label="ثبت یا تغییر کلید/توکن API تأمین‌کننده",
+        required=False,
+        strip=True,
+        widget=forms.PasswordInput(
+            render_value=False,
+            attrs={"autocomplete": "new-password", "class": "vTextField", "placeholder": "فقط در صورت ثبت یا تغییر توکن وارد کنید…"},
+        ),
+        help_text="کلید قبلی به صورت رمزنگاری‌شده در دیتابیس نگه‌داری می‌شود و در HTML صفحه نمایش داده نمی‌شود.",
+    )
+    clear_api_key = forms.BooleanField(
+        label="پاک‌کردن کلید API فعلی",
+        required=False,
+    )
+
+    class Meta:
+        model = SupplierProvider
+        fields = (
+            "name",
+            "slug",
+            "bot_username",
+            "adapter_key",
+            "base_url",
+            "auth_scheme",
+            "new_api_key",
+            "clear_api_key",
+            "timeout_seconds",
+            "max_auto_retries",
+            "fallback_to_manual_on_error",
+            "adapter_config",
+            "is_active",
+            "sort_order",
+        )
+
+    def __init__(self, *args, **kwargs):
+        from orders.supplier_adapters import supplier_adapter_choices
+
+        super().__init__(*args, **kwargs)
+        self.fields["adapter_key"].choices = supplier_adapter_choices()
+
+    def save(self, commit=True):
+        instance = super().save(commit=False)
+        new_key = (self.cleaned_data.get("new_api_key") or "").strip()
+        if new_key:
+            instance.set_api_key(new_key)
+        elif self.cleaned_data.get("clear_api_key"):
+            instance.set_api_key("")
+        if commit:
+            instance.save()
+        return instance
+
+
+@admin.register(SupplierProvider)
+class SupplierProviderAdmin(CatalogAdmin):
+    form = SupplierProviderAdminForm
+    change_form_template = "admin/catalog/supplierprovider/change_form.html"
+    action_salt = "catalog.admin.supplier_action"
+    list_display = (
+        "name",
+        "bot_username_display",
+        "adapter_display",
+        "api_key_badge",
+        "health_badge",
+        "balance_display",
+        "connected_plans_count",
+        "status_badge",
+        "sort_order",
+    )
+    list_filter = (ArchiveStatusFilter, "adapter_key", "last_health_status", "fallback_to_manual_on_error")
+    search_fields = ("name", "slug", "bot_username", "base_url")
+    prepopulated_fields = {"slug": ("name",)}
+    ordering = ("sort_order", "pk")
+    readonly_fields = (
+        "api_key_badge",
+        "health_badge",
+        "balance_display",
+        "last_checked_at",
+        "created_at",
+        "updated_at",
+    )
+    fieldsets = (
+        ("مشخصات تأمین‌کننده / ربات مرجع", {
+            "fields": ("name", "slug", "bot_username", "is_active", "sort_order"),
+        }),
+        ("پروتکل اتصال و احراز هویت رمزنگاری‌شده", {
+            "fields": (
+                "adapter_key",
+                "base_url",
+                "auth_scheme",
+                "api_key_badge",
+                "new_api_key",
+                "clear_api_key",
+            ),
+        }),
+        ("پایداری، تلاش مجدد و حفاظت از سفارش‌ها", {
+            "fields": (
+                "timeout_seconds",
+                "max_auto_retries",
+                "fallback_to_manual_on_error",
+                "adapter_config",
+            ),
+        }),
+        ("وضعیت سلامت و موجودی استعلام‌شده", {
+            "fields": ("health_badge", "balance_display", "last_checked_at", "created_at", "updated_at"),
+        }),
+    )
+    actions = ("archive_selected", "restore_selected")
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).annotate(_plans_total=Count("plans"))
+
+    @method_decorator(sensitive_post_parameters("new_api_key"))
+    def add_view(self, request, form_url="", extra_context=None):
+        return super().add_view(request, form_url, extra_context)
+
+    @method_decorator(sensitive_post_parameters("new_api_key"))
+    def change_view(self, request, object_id, form_url="", extra_context=None):
+        ctx = dict(extra_context or {})
+        provider = SupplierProvider.objects.filter(pk=unquote(object_id)).first()
+        if provider is not None:
+            can_act = self.has_change_permission(request, provider)
+            token = (
+                signing.dumps({"provider": provider.pk, "user": request.user.pk}, salt=self.action_salt)
+                if can_act
+                else ""
+            )
+            cache_key = f"supplier-admin-services:{request.user.pk}:{provider.pk}"
+            fetched = cache.get(cache_key)
+            if fetched is not None:
+                cache.delete(cache_key)
+            ctx.update(
+                {
+                    "supplier_obj": provider,
+                    "can_manage_supplier": can_act,
+                    "supplier_action_token": token,
+                    "supplier_check_health_url": reverse(
+                        "admin:catalog_supplierprovider_check_health", args=[provider.pk]
+                    ),
+                    "supplier_fetch_services_url": reverse(
+                        "admin:catalog_supplierprovider_fetch_services", args=[provider.pk]
+                    ),
+                    "fetched_remote_services": fetched,
+                }
+            )
+        return super().change_view(request, object_id, form_url, extra_context=ctx)
+
+    def get_urls(self):
+        custom = [
+            path(
+                "<int:provider_id>/check-health/",
+                self.admin_site.admin_view(self.check_health_view),
+                name="catalog_supplierprovider_check_health",
+            ),
+            path(
+                "<int:provider_id>/remote-services/",
+                self.admin_site.admin_view(self.fetch_services_view),
+                name="catalog_supplierprovider_fetch_services",
+            ),
+        ]
+        return custom + super().get_urls()
+
+    def _verify_action_post(self, request, provider_id: int) -> SupplierProvider | HttpResponseBadRequest:
+        provider = get_object_or_404(SupplierProvider, pk=provider_id)
+        if not self.has_change_permission(request, provider):
+            raise PermissionDenied
+        raw_tok = request.POST.get("supplier_token", "")
+        try:
+            payload = signing.loads(raw_tok, salt=self.action_salt, max_age=3600)
+        except signing.BadSignature:
+            return HttpResponseBadRequest("نشانهٔ فرم منقضی یا نامعتبر است. صفحه را دوباره باز کنید.")
+        if payload.get("provider") != provider.pk or payload.get("user") != request.user.pk:
+            return HttpResponseBadRequest("نشانهٔ فرم با این تأمین‌کننده مطابقت ندارد.")
+        return provider
+
+    def check_health_view(self, request, provider_id: int):
+        from orders.suppliers import check_and_record_supplier_health
+
+        if request.method != "POST":
+            return HttpResponseNotAllowed(["POST"])
+        verified = self._verify_action_post(request, provider_id)
+        if isinstance(verified, HttpResponseBadRequest):
+            return verified
+        detail_url = reverse("admin:catalog_supplierprovider_change", args=[verified.pk])
+        try:
+            _updated, res = check_and_record_supplier_health(verified.pk)
+            if res.ok:
+                self.message_user(request, f"✅ تست اتصال موفق بود: {res.message}", level=messages.SUCCESS)
+            else:
+                self.message_user(request, f"⚠️ خطا در اتصال به API تأمین‌کننده: {res.message}", level=messages.ERROR)
+        except ValidationError as exc:
+            self.message_user(request, " ".join(exc.messages), level=messages.ERROR)
+        return redirect(detail_url)
+
+    def fetch_services_view(self, request, provider_id: int):
+        from orders.suppliers import fetch_supplier_remote_services
+
+        if request.method != "POST":
+            return HttpResponseNotAllowed(["POST"])
+        verified = self._verify_action_post(request, provider_id)
+        if isinstance(verified, HttpResponseBadRequest):
+            return verified
+        detail_url = reverse("admin:catalog_supplierprovider_change", args=[verified.pk])
+        try:
+            services = fetch_supplier_remote_services(verified.pk)
+            cache.set(f"supplier-admin-services:{request.user.pk}:{verified.pk}", services, 120)
+            self.message_user(
+                request,
+                f"📥 تعداد {_persian_int(len(services))} سرویس از API تأمین‌کننده دریافت شد (جدول پایین صفحه).",
+                level=messages.SUCCESS,
+            )
+        except Exception as exc:
+            msg = " ".join(exc.messages) if isinstance(exc, ValidationError) else "دریافت فهرست سرویس‌ها از API ناموفق بود."
+            self.message_user(request, msg, level=messages.ERROR)
+        return redirect(detail_url)
+
+    @admin.display(description="ربات مرجع")
+    def bot_username_display(self, obj):
+        return obj.bot_username or "—"
+
+    @admin.display(description="آداپتور")
+    def adapter_display(self, obj):
+        from orders.supplier_adapters import get_supplier_adapter
+
+        ad = get_supplier_adapter(obj.adapter_key)
+        return ad.label.split("(")[0].strip() if ad else obj.adapter_key
+
+    @admin.display(description="کلید API")
+    def api_key_badge(self, obj):
+        return obj.api_key_hint if obj.has_api_key else "ثبت نشده"
+
+    @admin.display(description="سلامت اتصال")
+    def health_badge(self, obj):
+        if obj.last_health_status == SupplierProvider.HealthStatus.OK:
+            return "🟢 متصل"
+        if obj.last_health_status == SupplierProvider.HealthStatus.ERROR:
+            return f"🔴 خطا ({obj.last_health_message[:40]})" if obj.last_health_message else "🔴 خطا"
+        return "⚪ بررسی‌نشده"
+
+    @admin.display(description="موجودی نزد تأمین‌کننده")
+    def balance_display(self, obj):
+        if obj.last_known_balance is None:
+            return "—"
+        bal = int(obj.last_known_balance) if obj.last_known_balance == int(obj.last_known_balance) else obj.last_known_balance
+        unit = obj.balance_currency or TOMAN_UNIT
+        return f"{_persian_int(int(bal)) if isinstance(bal, int) else bal} {unit}"
+
+    @admin.display(description="پلن‌های متصل", ordering="_plans_total")
+    def connected_plans_count(self, obj):
+        return _persian_int(getattr(obj, "_plans_total", 0))
+
+    @admin.action(description="بایگانی تأمین‌کنندگان انتخاب‌شده (توقف موقت فروش پلن‌های متصل)", permissions=["change"])
+    def archive_selected(self, request, queryset):
+        self.change_active_status(request, queryset, active=False, service=archive_supplier_providers)
+
+    @admin.action(description="فعال‌سازی مجدد تأمین‌کنندگان انتخاب‌شده", permissions=["change"])
+    def restore_selected(self, request, queryset):
+        self.change_active_status(request, queryset, active=True, service=restore_supplier_providers)

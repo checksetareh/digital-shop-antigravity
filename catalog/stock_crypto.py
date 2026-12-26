@@ -49,3 +49,49 @@ def open_payload(ciphertext: str) -> str:
         return cipher.decrypt(ciphertext.encode("ascii")).decode("utf-8")
     except (InvalidToken, UnicodeError):
         raise ValidationError("بازخوانی محتوای واحد موجودی ممکن نیست.") from None
+
+
+@sensitive_variables()
+def _supplier_cipher() -> Fernet:
+    try:
+        master = base64.b64decode(settings.STOCK_MASTER_KEY, altchars=b"-_", validate=True)
+        if len(master) != 32:
+            raise ValueError
+    except (ValueError, binascii.Error):
+        raise ValidationError("کلید رمزنگاری سیستم (STOCK_MASTER_KEY) تنظیم نشده یا معتبر نیست.") from None
+    derived = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=None,
+        info=b"digital-shop/supplier/v1",
+    ).derive(master)
+    return Fernet(base64.urlsafe_b64encode(derived))
+
+
+@sensitive_variables()
+def seal_supplier_secret(secret: str) -> str:
+    cleaned = (secret or "").strip()
+    if not cleaned:
+        return ""
+    return _supplier_cipher().encrypt(cleaned.encode("utf-8")).decode("ascii")
+
+
+@sensitive_variables()
+def open_supplier_secret(ciphertext: str) -> str:
+    cleaned = (ciphertext or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        return _supplier_cipher().decrypt(cleaned.encode("ascii")).decode("utf-8")
+    except (InvalidToken, UnicodeError):
+        raise ValidationError("بازخوانی کلید یا محتوای رمزنگاری‌شدهٔ تأمین‌کننده ممکن نیست.") from None
+
+
+@sensitive_variables()
+def mask_api_key_hint(raw_key: str) -> str:
+    cleaned = (raw_key or "").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= 6:
+        return "••••••"
+    return f"••••••{cleaned[-4:]}"

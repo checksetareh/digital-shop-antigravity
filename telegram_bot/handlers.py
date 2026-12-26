@@ -36,6 +36,7 @@ from . import (
     admin_joins,
     admin_manual_orders,
     admin_panel,
+    admin_suppliers,
     alert_worker,
     broadcast_worker,
     customer_input_checkout,
@@ -44,6 +45,7 @@ from . import (
     forced_join,
     gateway_checkout,
     loyalty_bot,
+    supplier_worker,
     support_tickets,
     support_worker,
     wallet_checkout,
@@ -81,6 +83,7 @@ async def read_menu(
     admin_loyalty_input_args=None,
     admin_broadcast_input_args=None,
     admin_manual_input_args=None,
+    admin_supplier_input_args=None,
 ):
     return await threads.run(
         chat_id,
@@ -98,6 +101,7 @@ async def read_menu(
         admin_loyalty_input_args=admin_loyalty_input_args,
         admin_broadcast_input_args=admin_broadcast_input_args,
         admin_manual_input_args=admin_manual_input_args,
+        admin_supplier_input_args=admin_supplier_input_args,
     )
 
 
@@ -152,6 +156,7 @@ def _read_menu(
     admin_loyalty_input_args=None,
     admin_broadcast_input_args=None,
     admin_manual_input_args=None,
+    admin_supplier_input_args=None,
 ):
     # The polling worker doesn't pass through Django's HTTP connection lifecycle.
     close_old_connections()
@@ -182,6 +187,21 @@ def _read_menu(
             if not admin_panel.is_authorized_bot_admin(owner.id):
                 return None
             return admin_manual_orders.render_manual_admin_hub()
+        if data == "__bot_suppliers_command__" and owner is not None:
+            if not admin_panel.is_authorized_bot_admin(owner.id):
+                return None
+            return admin_suppliers.render_suppliers_hub()
+        if admin_supplier_input_args is not None:
+            raw_text, pending_state, user, bot_id, chat_id = admin_supplier_input_args
+            if not admin_panel.is_authorized_bot_admin(user.id):
+                admin_suppliers.clear_all_state(bot_id, chat_id)
+                return None
+            return admin_suppliers.apply_typed_admin_supplier_input(
+                raw_text,
+                pending_state=pending_state,
+                bot_id=bot_id,
+                chat_id=chat_id,
+            )
         if admin_manual_input_args is not None:
             raw_text, pending_state, user, bot_id, chat_id = admin_manual_input_args
             if not admin_panel.is_authorized_bot_admin(user.id):
@@ -535,6 +555,7 @@ def _clear_all_pending_inputs_for_chat(bot_id: int, chat_id: int) -> None:
     loyalty_bot.clear_pending_input(bot_id, chat_id)
     admin_broadcast.clear_pending_input(bot_id, chat_id)
     admin_manual_orders.clear_pending_input(bot_id, chat_id)
+    admin_suppliers.clear_pending_input(bot_id, chat_id)
 
 
 def _clear_all_pending_inputs(message: Message) -> None:
@@ -736,6 +757,17 @@ async def manual_admin_command(message: Message, menu_reader):
     await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
 
 
+async def suppliers_admin_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    _clear_all_pending_inputs(message)
+    menu = await menu_reader("__bot_suppliers_command__", owner=message.from_user)
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
 async def bind_alerts_command(message: Message, menu_reader):
     if message.from_user is None or message.from_user.is_bot:
         return
@@ -800,6 +832,7 @@ async def handle_successful_payment(message: Message):
     await message.answer(notification.text, reply_markup=notification.markup, parse_mode=None)
     await alert_worker.flush_admin_alerts(message.bot)
     await broadcast_worker.flush_customer_notifications(message.bot)
+    await supplier_worker.flush_supplier_jobs(message.bot)
 
 
 def _pending_key(message):
@@ -1072,6 +1105,31 @@ async def admin_manual_text_input(message: Message, manual_input_target, menu_re
         await broadcast_worker.flush_customer_notifications(message.bot)
 
 
+async def pending_admin_supplier_input(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    pending = cache.get(admin_suppliers.pending_input_key(message.bot.id, message.chat.id))
+    return {"supplier_input_target": pending} if pending else False
+
+
+async def admin_supplier_text_input(message: Message, supplier_input_target, menu_reader):
+    target_message_id = supplier_input_target[1]
+    menu = await menu_reader(
+        admin_suppliers.SUPPLIER_ADMIN_PREFIX,
+        admin_supplier_input_args=(
+            message.text,
+            supplier_input_target,
+            message.from_user,
+            message.bot.id,
+            message.chat.id,
+        ),
+    )
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+
+
 def _button_in_message(message, data):
     return bool(message.reply_markup and any(
         button.callback_data == data for row in message.reply_markup.inline_keyboard for button in row
@@ -1298,6 +1356,7 @@ async def _handle_gateway_navigation(query: CallbackQuery, message: Message, dat
             message_id=message.message_id,
         )
         await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+        await supplier_worker.flush_supplier_jobs(query.bot)
         return
 
 
@@ -1382,6 +1441,14 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         admin_manual_orders.MODE_WITH_INPUT,
         admin_manual_orders.MODE_NO_INPUT,
     )
+    supplier_prompt_prefixes = (
+        admin_suppliers.PICK_ADAPTER_PREFIX,
+        admin_suppliers.ASK_API_KEY_PREFIX,
+        admin_suppliers.RP_ASK_NEW_CAT,
+        admin_suppliers.RP_ASK_NEW_PROD_PREFIX,
+        admin_suppliers.RP_MODE_NO_INPUT,
+        admin_suppliers.RP_MODE_WITH_INPUT,
+    )
     all_prompt_starters = (
         discount_checkout.ASK_PREFIX,
         customer_input_checkout.ASK_PREFIX,
@@ -1392,6 +1459,7 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         *loyalty_prompt_prefixes,
         *broadcast_prompt_prefixes,
         *manual_prompt_prefixes,
+        *supplier_prompt_prefixes,
     )
     if _own_private_chat(message, query.from_user):
         pending = cache.get(_pending_key(message))
@@ -1442,6 +1510,11 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
             (pending_mn and pending_mn[1] == message.message_id) or data.startswith(all_prompt_starters)
         ):
             admin_manual_orders.clear_pending_input(query.bot.id, message.chat.id)
+        pending_sp = cache.get(admin_suppliers.pending_input_key(query.bot.id, message.chat.id))
+        if not data.startswith(supplier_prompt_prefixes) and (
+            (pending_sp and pending_sp[1] == message.message_id) or data.startswith(all_prompt_starters)
+        ):
+            admin_suppliers.clear_pending_input(query.bot.id, message.chat.id)
     if data == SEARCH or data.startswith(SEARCH_FROM):
         _clear_all_pending_inputs_for_chat(query.bot.id, message.chat.id)
         back = search_back(data)
@@ -1491,6 +1564,9 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         await alert_worker.flush_admin_alerts(query.bot)
     if data.startswith(wallet_checkout.PAY_PREFIX):
         await broadcast_worker.flush_customer_notifications(query.bot)
+        await supplier_worker.flush_supplier_jobs(query.bot)
+    if data.startswith(admin_suppliers.RETRY_ORDER_PREFIX):
+        await supplier_worker.flush_supplier_jobs(query.bot)
     if data == admin_broadcast.CONFIRM_SEND or data.startswith(admin_broadcast.RESUME_PREFIX):
         await broadcast_worker.flush_broadcast_batch(query.bot, max_batch=25, spacing_seconds=0.01)
 
@@ -1562,6 +1638,7 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(loyalty_admin_command, Command("loyalty"))
     dispatcher.message.register(broadcast_admin_command, Command("broadcast"))
     dispatcher.message.register(manual_admin_command, Command("manual"))
+    dispatcher.message.register(suppliers_admin_command, Command("suppliers", "resell"))
     dispatcher.message.register(bind_alerts_command, Command("bind_alerts", "set_alert_group"))
     dispatcher.message.register(search_input, F.text, pending_search)
     dispatcher.message.register(coupon_input, F.text, pending_coupon)
@@ -1573,5 +1650,6 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(admin_loyalty_text_input, F.text, pending_admin_loyalty_input)
     dispatcher.message.register(admin_broadcast_text_input, F.text, pending_admin_broadcast_input)
     dispatcher.message.register(admin_manual_text_input, F.text, pending_admin_manual_input)
+    dispatcher.message.register(admin_supplier_text_input, F.text, pending_admin_supplier_input)
     dispatcher.callback_query.register(navigate, F.data.startswith(("catalog:", CATEGORY_SELECTION_PREFIX, SEARCH_SELECTION_PREFIX)))
     return dispatcher

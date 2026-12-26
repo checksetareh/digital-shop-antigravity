@@ -13,7 +13,7 @@ from config.operations import observe
 from .alerts import enqueue_purchase_and_stock_alerts
 from .loyalty import apply_order_loyalty_rewards
 from .manual_fulfillment import enqueue_manual_order_operator_notifications
-from .models import DeliveryJob, Order, OrderSettlement, PaymentReceipt
+from .models import DeliveryJob, Order, OrderSettlement, PaymentReceipt, SupplierFulfillmentJob
 from .payment_adapters import quote_amount
 
 
@@ -44,7 +44,7 @@ def _review_reason(order, stock, event):
         return "no_active_reservation"
     if order.reserved_until <= timezone.now():
         return "reservation_expired"
-    if order.is_manual_fulfillment:
+    if order.is_manual_fulfillment or order.is_supplier_fulfillment:
         if stock is not None:
             return "reservation_mismatch"
     elif stock is None or stock.status != StockUnit.Status.RESERVED or stock.plan_id != order.plan_id:
@@ -119,7 +119,21 @@ def _record_verified(order, payment, *, review_reason="", attempt=None, transact
         receipt.save(update_fields=["reason"])
         return receipt
 
-    if order.is_manual_fulfillment:
+    if order.is_supplier_fulfillment:
+        order.status = Order.Status.CONFIRMED
+        order.payment_unknown = False
+        order.supplier_fulfillment_status = Order.SupplierFulfillmentStatus.QUEUED
+        order.save(update_fields=["status", "payment_unknown", "supplier_fulfillment_status"])
+        receipt.outcome = PaymentReceipt.Outcome.APPLIED
+        receipt.save(update_fields=["outcome"])
+        SupplierFulfillmentJob.objects.get_or_create(
+            order=order,
+            defaults={
+                "idempotency_key": f"sup-ord-{order.number}",
+                "status": SupplierFulfillmentJob.Status.PENDING,
+            },
+        )
+    elif order.is_manual_fulfillment:
         order.status = Order.Status.CONFIRMED
         order.payment_unknown = False
         order.manual_fulfillment_status = Order.ManualFulfillmentStatus.WAITING_OPERATOR

@@ -9,7 +9,7 @@ from django.core.exceptions import ValidationError
 from django.db import OperationalError, connection, transaction
 from django.utils import timezone
 
-from catalog.models import DEFAULT_CUSTOMER_INPUT_PROMPT, ProductPlan, StockUnit
+from catalog.models import DEFAULT_CUSTOMER_INPUT_PROMPT, ProductPlan, StockUnit, SupplierProvider
 from config.operations import observe
 from .discounts import evaluate_discount_code, lock_discount_by_raw_code
 from .models import Customer, Order
@@ -28,7 +28,7 @@ class OutOfStock(ValidationError):
 
 def _plan_snapshot_full(plan):
     # FOR SHARE allows other buyers to read the same plan but keeps an admin
-    # price change/archive from racing the purchase across any of the three rows.
+    # price change/archive from racing the purchase across any of the rows.
     snapshot = ProductPlan.objects.sellable().filter(pk=plan.pk).order_by().values_list(
         "product__name",
         "name",
@@ -39,6 +39,9 @@ def _plan_snapshot_full(plan):
         "manual_fulfillment",
         "requires_customer_input",
         "customer_input_prompt",
+        "supplier_provider_id",
+        "supplier_service_id",
+        "supplier_cost_price",
     )
     sql, params = snapshot.query.sql_with_params()
     with connection.cursor() as cursor:
@@ -46,7 +49,45 @@ def _plan_snapshot_full(plan):
         row = cursor.fetchone()
     if row is None:
         raise ValidationError("این پلن قابل فروش نیست.")
-    return row
+    (
+        product_name,
+        plan_name,
+        days,
+        price,
+        product_id,
+        category_id,
+        is_manual,
+        requires_input,
+        input_prompt,
+        supplier_provider_id,
+        supplier_service_id,
+        supplier_cost_price,
+    ) = row
+    supplier_provider_name = ""
+    if supplier_provider_id is not None:
+        sup_q = SupplierProvider.objects.filter(pk=supplier_provider_id, is_active=True).order_by().values_list("name")
+        sup_sql, sup_params = sup_q.query.sql_with_params()
+        with connection.cursor() as cursor:
+            cursor.execute(sup_sql + " FOR SHARE NOWAIT", sup_params)
+            sup_row = cursor.fetchone()
+        if sup_row is None:
+            raise ValidationError("این پلن قابل فروش نیست.")
+        supplier_provider_name = sup_row[0]
+    return (
+        product_name,
+        plan_name,
+        days,
+        price,
+        product_id,
+        category_id,
+        is_manual,
+        requires_input,
+        input_prompt,
+        supplier_provider_id,
+        supplier_provider_name,
+        supplier_service_id,
+        supplier_cost_price,
+    )
 
 
 def _plan_snapshot_with_hierarchy(plan):
@@ -117,7 +158,14 @@ def start_purchase(
         is_manual,
         requires_input,
         input_prompt,
+        supplier_provider_id,
+        supplier_provider_name,
+        supplier_service_id,
+        supplier_cost_price,
     ) = _plan_snapshot_full(plan)
+    is_supplier = supplier_provider_id is not None
+    if is_supplier:
+        is_manual = False
     cleaned_input = clean_customer_account_input(customer_input, required=bool(requires_input))
     prompt_snap = ((input_prompt or "").strip() or DEFAULT_CUSTOMER_INPUT_PROMPT) if requires_input else ""
     final_amount = price
@@ -144,12 +192,17 @@ def start_purchase(
         amount=final_amount, discount_amount=discount_amount,
         discount_code=applied_discount, discount_code_text=applied_code_text,
         is_manual_fulfillment=bool(is_manual),
+        is_supplier_fulfillment=bool(is_supplier),
+        supplier_provider_id=supplier_provider_id,
+        supplier_provider_name_snapshot=(supplier_provider_name or "") if is_supplier else "",
+        supplier_service_id_snapshot=(supplier_service_id or "") if is_supplier else "",
+        supplier_cost_amount_snapshot=supplier_cost_price if is_supplier else None,
         customer_input=cleaned_input,
         customer_input_prompt_snapshot=prompt_snap,
         unit=ProductPlan.PRICE_UNIT,
         reserved_until=timezone.now() + timedelta(minutes=settings.RESERVATION_TTL_MINUTES),
     )
-    if not is_manual:
+    if not is_manual and not is_supplier:
         free = StockUnit.objects.filter(plan=plan, status=StockUnit.Status.AVAILABLE)
         unit = free.select_for_update(skip_locked=True).only("pk").order_by("pk").first()
         if unit is None:

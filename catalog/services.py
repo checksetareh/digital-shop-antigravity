@@ -85,6 +85,14 @@ def restore_join_targets(targets: CatalogQuerySet) -> int:
     return targets.restore()
 
 
+def archive_supplier_providers(providers: CatalogQuerySet) -> int:
+    return providers.archive()
+
+
+def restore_supplier_providers(providers: CatalogQuerySet) -> int:
+    return providers.restore()
+
+
 def _get_or_create_storefront_singleton_for_update() -> StorefrontSettings:
     obj = StorefrontSettings.objects.select_for_update().filter(pk=1).first()
     if obj is None:

@@ -11,7 +11,7 @@ from django.db.models.functions import Now
 from django.views.decorators.debug import sensitive_variables
 
 from catalog.models import StockUnit
-from catalog.stock_crypto import open_payload
+from catalog.stock_crypto import open_payload, open_supplier_secret
 from .models import DeliveryJob, Order, PaymentReceipt
 
 
@@ -80,9 +80,14 @@ def _verified_sales(jobs):
     # order owner. Only a Telegram user ID can be a private destination.
     auto_stock_q = Q(
         order__is_manual_fulfillment=False,
+        order__is_supplier_fulfillment=False,
         order__stock_unit__status=StockUnit.Status.SOLD,
         order__stock_unit__plan_id=F("order__plan_id"),
     )
+    supplier_ready_q = Q(
+        order__is_supplier_fulfillment=True,
+        order__supplier_fulfillment_status=Order.SupplierFulfillmentStatus.DELIVERED,
+    ) & ~Q(order__supplier_delivery_ciphertext="")
     manual_ready_q = Q(
         order__is_manual_fulfillment=True,
         order__manual_fulfillment_status=Order.ManualFulfillmentStatus.DELIVERED,
@@ -95,7 +100,7 @@ def _verified_sales(jobs):
         )
     )
     return jobs.filter(
-        auto_stock_q | manual_ready_q,
+        auto_stock_q | supplier_ready_q | manual_ready_q,
         has_applied_receipt,
         order__status=Order.Status.CONFIRMED,
         order__customer__telegram_id__gt=0,
@@ -109,7 +114,11 @@ def load_delivery(lease: DeliveryLease) -> DeliveryData | None:
         "order__customer__telegram_id",
         "order__number",
         "order__is_manual_fulfillment",
+        "order__manual_fulfillment_status",
         "order__manual_delivery_note",
+        "order__is_supplier_fulfillment",
+        "order__supplier_fulfillment_status",
+        "order__supplier_delivery_ciphertext",
         "order__plan__activation_guide",
         "order__stock_unit__ciphertext",
         "order__stock_unit__plan__activation_guide",
@@ -118,8 +127,28 @@ def load_delivery(lease: DeliveryLease) -> DeliveryData | None:
         if current.exists():
             raise InvalidDelivery()
         return None
-    chat_id, number, is_manual, manual_note, order_plan_guide, ciphertext, stock_plan_guide = row
-    if is_manual:
+    (
+        chat_id,
+        number,
+        is_manual,
+        manual_status,
+        manual_note,
+        is_supplier,
+        supplier_status,
+        supplier_ciphertext,
+        order_plan_guide,
+        ciphertext,
+        stock_plan_guide,
+    ) = row
+    if is_supplier and supplier_status == Order.SupplierFulfillmentStatus.DELIVERED and supplier_ciphertext:
+        try:
+            payload = open_supplier_secret(supplier_ciphertext).strip()
+        except ValidationError:
+            raise InvalidDelivery() from None
+        if not payload:
+            raise InvalidDelivery()
+        return DeliveryData(chat_id, number, payload, order_plan_guide or "")
+    if is_manual and manual_status == Order.ManualFulfillmentStatus.DELIVERED:
         payload = (manual_note or "").strip()
         if not payload:
             raise InvalidDelivery()

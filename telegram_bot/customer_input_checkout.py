@@ -146,7 +146,7 @@ def handle_customer_input_callback(
         return render_zibal_notice(STALE_NOTICE, HOME)
     summary_cb = saved_back if isinstance(saved_back, str) and saved_back else f"catalog:plan:{plan_id}"
     plan = selectors.get_sellable_plans().filter(pk=plan_id).first()
-    if plan is None or not (plan.manual_fulfillment or plan.available_count > 0):
+    if plan is None or not (plan.is_on_demand_fulfillment or plan.available_count > 0):
         return render_zibal_notice("این پلن در حال حاضر در دسترس نیست.", summary_cb)
     if not plan.requires_customer_input:
         return render_menu(summary_cb)

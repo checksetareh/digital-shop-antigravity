@@ -17,6 +17,7 @@ from telegram_bot.broadcast_worker import (
 )
 from telegram_bot.db_connections import close_worker_connection, configure_worker_connection
 from telegram_bot.delivery_worker import process_one
+from telegram_bot.supplier_worker import process_one_supplier_job
 from telegram_bot.support_worker import process_one_support_notification
 from telegram_bot.transport import make_session
 
@@ -56,7 +57,9 @@ class Command(BaseCommand):
                         if monotonic() >= next_expiry:
                             await sync_to_async(expire_due_reservations)()
                             next_expiry = monotonic() + 60
-                        worked = await process_one(bot)
+                        worked = await process_one_supplier_job(bot)
+                        if not worked:
+                            worked = await process_one(bot)
                         if not worked:
                             worked = await process_one_support_notification(bot)
                         if not worked:

@@ -775,7 +775,7 @@ def validate_stars_pre_checkout(
         or order.reserved_until <= timezone.now()
     ):
         return False, "مهلت رزرو این سفارش به پایان رسیده است. لطفاً دوباره از ویترین انتخاب کنید."
-    if not order.is_manual_fulfillment:
+    if not order.is_manual_fulfillment and not order.is_supplier_fulfillment:
         has_stock = StockUnit.objects.filter(order=order, status=StockUnit.Status.RESERVED).exists()
         if not has_stock:
             return False, "واحد رزروشده دیگر فعال نیست. لطفاً دوباره انتخاب کنید."

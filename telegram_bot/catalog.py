@@ -60,12 +60,13 @@ class PlanSelection:
     available_count: int = 0
     stars_price: int | None = None
     manual_fulfillment: bool = False
+    supplier_fulfillment: bool = False
     requires_customer_input: bool = False
     customer_input_prompt: str = ""
 
     @property
     def is_purchasable(self) -> bool:
-        return self.manual_fulfillment or self.available_count > 0
+        return self.manual_fulfillment or self.supplier_fulfillment or self.available_count > 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,6 +297,11 @@ def _purchase_status(order):
         delivery = "منتظر انجام توسط اپراتور"
     elif order.is_manual_fulfillment and order.manual_fulfillment_status == Order.ManualFulfillmentStatus.REFUNDED:
         delivery = "لغو و بازگشت وجه به کیف‌پول"
+    elif order.is_supplier_fulfillment and order.supplier_fulfillment_status in (
+        Order.SupplierFulfillmentStatus.QUEUED,
+        Order.SupplierFulfillmentStatus.REMOTE_PROCESSING,
+    ):
+        delivery = "در حال آماده‌سازی و تحویل خودکار"
     else:
         delivery = job.get_status_display() if job else "سابقهٔ تحویل ثبت نشده است"
         if job and job.status == DeliveryJob.Status.DELIVERED:
@@ -423,7 +429,12 @@ def _compact_link(kind, *values):
 
 
 def _product_button_availability(product) -> str:
+    has_supplier = getattr(product, "has_supplier_plan", False)
     has_manual = getattr(product, "has_manual_plan", False)
+    if has_supplier:
+        if product.available_count > 0:
+            return f"{_number(product.available_count)} عدد + تحویل آنی"
+        return "تحویل آنی"
     if has_manual:
         if product.available_count > 0:
             return f"{_number(product.available_count)} عدد + تحویل دستی"
@@ -576,9 +587,12 @@ def expired_search():
 
 
 def _delivery_methods(plans):
+    has_supplier = any(bool(getattr(plan, "supplier_provider_id", None)) for plan in plans)
     has_manual = any(getattr(plan, "manual_fulfillment", False) for plan in plans)
     kinds = {kind for plan in plans for kind in plan.delivery_kinds}
     labels = [label for kind, label in StockUnit.Kind.choices if kind in kinds]
+    if has_supplier:
+        labels.append("تحویل خودکار آنی")
     if has_manual:
         labels.append("انجام توسط اپراتور")
     return "روش دریافت · " + " یا ".join(labels) + " در گفت‌وگوی خصوصی" if labels else ""
@@ -600,14 +614,16 @@ def _summary(plan, store_page, plan_page, quoted_price=None):
     title = "🧾 خلاصهٔ انتخاب"
     name_prefix = title + "\n\nمحصول · "
     guide = _guide_preview(plan)
-    is_manual = bool(getattr(plan, "manual_fulfillment", False))
+    is_supplier = bool(getattr(plan, "supplier_provider_id", None))
+    is_manual = bool(getattr(plan, "manual_fulfillment", False)) and not is_supplier
     req_input = bool(getattr(plan, "requires_customer_input", False))
     input_prompt = plan.effective_customer_input_prompt if req_input else ""
-    stock_or_mode_line = (
-        "👨‍💻 وضعیت سفارش · فعال (تحویل دستی توسط اپراتور)"
-        if is_manual
-        else _stock_heading(plan.available_count)
-    )
+    if is_supplier:
+        stock_or_mode_line = "⚡ وضعیت سفارش · فعال (تأمین و تحویل خودکار)"
+    elif is_manual:
+        stock_or_mode_line = "👨‍💻 وضعیت سفارش · فعال (تحویل دستی توسط اپراتور)"
+    else:
+        stock_or_mode_line = _stock_heading(plan.available_count)
     input_info_line = f"📝 اطلاعات لازم هنگام خرید · {input_prompt}" if req_input else ""
     text = _message(
         title, "محصول · " + plan.product.name,
@@ -631,6 +647,7 @@ def _summary(plan, store_page, plan_page, quoted_price=None):
             plan.available_count,
             plan.stars_price,
             manual_fulfillment=is_manual,
+            supplier_fulfillment=is_supplier,
             requires_customer_input=req_input,
             customer_input_prompt=input_prompt,
         ),
@@ -662,7 +679,12 @@ def _product(product_id, store_page, plan_page=0, *, quoted_plan_id=None, quoted
             # Show the distinguishing suffix when long names share a prefix.
             suffix = name if name == plan.name else "…" + plan.name[-16:]
             name = f"{_number(position)}. {suffix}"
-        plan_avail = "تحویل دستی" if getattr(plan, "manual_fulfillment", False) else _stock_label(plan.available_count)
+        if getattr(plan, "supplier_provider_id", None):
+            plan_avail = "تحویل آنی"
+        elif getattr(plan, "manual_fulfillment", False):
+            plan_avail = "تحویل دستی"
+        else:
+            plan_avail = _stock_label(plan.available_count)
         terms = f"{_number(plan.duration_days)} روزه · {_number(plan.price)} {plan.PRICE_UNIT} · {plan_avail}"
         label = f"{name} · {terms}"
         if _text_length(label) > 46 or name != plan.name:
@@ -673,8 +695,13 @@ def _product(product_id, store_page, plan_page=0, *, quoted_plan_id=None, quoted
     rows.append(_navigation(store_page.link()))
     product = plans[0].product
     total = sum(plan.available_count for plan in plans)
+    any_supplier = any(bool(getattr(plan, "supplier_provider_id", None)) for plan in plans)
     any_manual = any(getattr(plan, "manual_fulfillment", False) for plan in plans)
-    offered = [plan for plan in plans if (getattr(plan, "manual_fulfillment", False) or plan.available_count)] or plans
+    offered = [
+        plan
+        for plan in plans
+        if (getattr(plan, "supplier_provider_id", None) or getattr(plan, "manual_fulfillment", False) or plan.available_count)
+    ] or plans
     title = f"📦 {product.name}"
     price = _term_range([plan.price for plan in offered], plans[0].PRICE_UNIT)
     duration = _term_range([plan.duration_days for plan in offered], "روز")
@@ -686,10 +713,12 @@ def _product(product_id, store_page, plan_page=0, *, quoted_plan_id=None, quoted
             guide = f"راهنمای فعال‌سازی · {common}"
     elif any(guides):
         guide = "برای دیدن راهنمای فعال‌سازی، پلن دلخواهت را انتخاب کن."
-    if any_manual and total == 0:
+    if any_supplier and total == 0:
+        avail_heading = "⚡ نحوهٔ سفارش · فعال (تأمین و تحویل خودکار)"
+    elif any_manual and total == 0:
         avail_heading = "👨‍💻 نحوهٔ سفارش · فعال (تحویل دستی توسط اپراتور)"
-    elif any_manual:
-        avail_heading = f"{_stock_heading(total)} + پلن تحویل دستی"
+    elif any_supplier or any_manual:
+        avail_heading = f"{_stock_heading(total)} + پلن‌های تحویل فوری/دستی"
     else:
         avail_heading = _stock_heading(total)
     text = _message(

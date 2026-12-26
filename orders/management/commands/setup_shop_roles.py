@@ -17,6 +17,7 @@ class Command(BaseCommand):
         catalog_models = (
             "category", "product", "productplan", "stockunit",
             "storefrontsettings", "storefrontbutton", "requiredjointarget", "discountcode",
+            "supplierprovider",
         )
         catalog_read = {f"catalog.view_{model}" for model in catalog_models}
         catalog_write = {
@@ -28,6 +29,11 @@ class Command(BaseCommand):
             "catalog.change_requiredjointarget",
             "catalog.delete_requiredjointarget",
         }
+        supplier_manage = {
+            "catalog.add_supplierprovider",
+            "catalog.change_supplierprovider",
+            "catalog.delete_supplierprovider",
+        }
         support_ticket_rw = {
             "orders.view_supportticket",
             "orders.change_supportticket",
@@ -38,15 +44,20 @@ class Command(BaseCommand):
             SUPPORT: sales_read | support_ticket_rw | {
                 "orders.view_customer",
                 "orders.fulfill_manual_order",
+                "orders.view_supplierfulfillmentjob",
+                "orders.retry_supplier_order",
             },
             CATALOG: catalog_read | catalog_write | {
                 "catalog.delete_requiredjointarget",
+                "catalog.delete_supplierprovider",
                 "orders.view_adminalertsettings",
                 "orders.view_loyaltyrewardsettings",
                 "orders.view_broadcastcampaign",
             },
-            OPERATIONS: sales_read | catalog_read | support_ticket_rw | join_target_manage | {
+            OPERATIONS: sales_read | catalog_read | support_ticket_rw | join_target_manage | supplier_manage | {
                 "orders.fulfill_manual_order",
+                "orders.retry_supplier_order",
+                "orders.view_supplierfulfillmentjob",
                 "orders.view_supportnotification",
                 "orders.view_adminalertsettings",
                 "orders.add_adminalertsettings",

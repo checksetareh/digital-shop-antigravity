@@ -11,6 +11,24 @@
 
 {% block after_field_sets %}
   {{ block.super }}
+  {% if supplier_retry_order_obj %}
+    <section class="ticket-thread-panel" aria-labelledby="supplier-retry-heading">
+      <h2 id="supplier-retry-heading">🌐 اقدام تأمین خودکار API («{{ supplier_retry_order_obj.supplier_provider_name_snapshot }}»)</h2>
+      <p class="fin-panel__hint">
+        وضعیت فعلی API: <strong>{{ supplier_retry_order_obj.get_supplier_fulfillment_status_display }}</strong>
+        {% if supplier_retry_order_obj.supplier_last_error %}
+          <br>آخرین خطای ثبت‌شده: <strong>{{ supplier_retry_order_obj.supplier_last_error }}</strong>
+        {% endif %}
+      </p>
+      {% if can_retry_supplier_order %}
+        <div style="margin-top:10px;">
+          <button type="submit" form="supplier-order-retry-form" class="fin-btn fin-btn--primary">
+            🔄 تلاش مجدد ارسال خودکار سفارش به API تأمین‌کننده
+          </button>
+        </div>
+      {% endif %}
+    </section>
+  {% endif %}
   {% if manual_order_obj and manual_order_obj.is_manual_fulfillment %}
     <section class="ticket-thread-panel" aria-labelledby="manual-fulfill-heading">
       <h2 id="manual-fulfill-heading">👨‍💻 پنل اقدام اپراتور برای سفارش تحویل دستی</h2>
@@ -75,6 +93,12 @@
       {% csrf_token %}
       <input type="hidden" name="fulfill_token" value="{{ manual_fulfill_token }}">
       <input type="hidden" name="action" value="refund">
+    </form>
+  {% endif %}
+  {% if supplier_retry_order_obj and can_retry_supplier_order %}
+    <form id="supplier-order-retry-form" method="post" action="{{ supplier_retry_url }}" style="display:none;">
+      {% csrf_token %}
+      <input type="hidden" name="retry_token" value="{{ supplier_retry_token }}">
     </form>
   {% endif %}
 {% endblock %}

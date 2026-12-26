@@ -13,6 +13,7 @@ from config.operations import logger
 from telegram_bot.alert_worker import flush_admin_alerts
 from telegram_bot.broadcast_worker import flush_broadcast_batch, flush_customer_notifications
 from telegram_bot.handlers import create_dispatcher
+from telegram_bot.supplier_worker import flush_supplier_jobs
 from telegram_bot.support_worker import flush_support_notifications
 from telegram_bot.transport import make_session
 
@@ -90,6 +91,8 @@ class Command(BaseCommand):
             async def _support_outbox_pump():
                 while True:
                     await asyncio.sleep(3)
+                    with suppress(Exception):
+                        await flush_supplier_jobs(bot, max_jobs=5)
                     with suppress(Exception):
                         await flush_support_notifications(bot)
                     with suppress(Exception):

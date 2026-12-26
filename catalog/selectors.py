@@ -81,6 +81,7 @@ class StorefrontProductItem:
     last_plan_id: int
     plan_price: Decimal
     has_manual_plan: bool = False
+    has_supplier_plan: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,6 +258,7 @@ def get_home_snapshot() -> HomeSnapshot:
             last_plan_id=int(item["last_plan_id"]),
             plan_price=Decimal(str(item["plan_price"])),
             has_manual_plan=bool(item.get("has_manual_plan", False)),
+            has_supplier_plan=bool(item.get("has_supplier_plan", False)),
         )
         for item in (raw_products or [])
     ]
@@ -300,7 +302,10 @@ def low_stock_plans(threshold: int | None = None):
     else:
         limit_expr = int(threshold)
     return plans_with_stock_totals(
-        ProductPlan.objects.sellable().filter(manual_fulfillment=False)
+        ProductPlan.objects.sellable().filter(
+            manual_fulfillment=False,
+            supplier_provider__isnull=True,
+        )
     ).filter(available_total__lte=limit_expr)
 
 
@@ -358,6 +363,14 @@ def storefront_products(*, search=None):
                 Value(False),
                 output_field=BooleanField(),
             ),
+            has_supplier_plan=Coalesce(
+                BoolOr(
+                    "plans__supplier_provider__is_active",
+                    filter=Q(plans__is_active=True, plans__supplier_provider__isnull=False),
+                ),
+                Value(False),
+                output_field=BooleanField(),
+            ),
         )
         .order_by(*Product._meta.ordering)
     )
@@ -377,7 +390,7 @@ def _filter_product_names(products, search):
 
 
 def get_sellable_plans(product_id=None):
-    plans = _plans_with_stock().select_related("product__category").annotate(
+    plans = _plans_with_stock().select_related("product__category", "supplier_provider").annotate(
         delivery_kinds=ArrayAgg(
             "free_units__kind", distinct=True, filter=Q(free_units__kind__isnull=False), default=[],
         ),

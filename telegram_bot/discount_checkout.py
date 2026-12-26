@@ -171,7 +171,7 @@ def handle_discount_callback(
             return render_zibal_notice(STALE_NOTICE, HOME), None
         summary_cb = saved_back if isinstance(saved_back, str) and saved_back else f"catalog:plan:{plan_id}"
         plan = selectors.get_sellable_plans().filter(pk=plan_id).first()
-        if plan is None or not (plan.manual_fulfillment or plan.available_count > 0):
+        if plan is None or not (plan.is_on_demand_fulfillment or plan.available_count > 0):
             return render_zibal_notice("این پلن در حال حاضر موجود یا فعال نیست.", summary_cb), None
         cache.set(pending_input_key(bot_id, chat_id), (message_id, plan_id, summary_cb), COUPON_TTL)
         return coupon_prompt(summary_cb), None

@@ -173,7 +173,7 @@ def handle_wallet_callback(
         plan = selectors.get_sellable_plans().filter(pk=plan_id).first()
         if plan is None:
             return render_zibal_notice("این پلن یا محصول آن اکنون در دسترس نیست.", HOME)
-        if not plan.manual_fulfillment and plan.available_count <= 0:
+        if not plan.is_on_demand_fulfillment and plan.available_count <= 0:
             return render_zibal_notice("موجودی این پلن به پایان رسیده است.", cancel_target)
         if plan.price != quoted_price:
             return render_zibal_notice("قیمت این پلن تغییر کرده است. خلاصهٔ پلن را دوباره باز کنید.", cancel_target)

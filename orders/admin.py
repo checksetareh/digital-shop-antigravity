@@ -27,6 +27,7 @@ from .delivery import delayed_deliveries, request_redelivery
 from .gateways import get_gateway_runtime_config, toman_routing_status_label
 from .loyalty import get_global_loyalty_stats, get_loyalty_runtime_config
 from .manual_fulfillment import complete_manual_order_delivery, refund_manual_order_to_wallet
+from .suppliers import retry_supplier_fulfillment
 from .models import (
     AdminAlertEvent,
     AdminAlertSettings,
@@ -41,6 +42,7 @@ from .models import (
     PaymentAttempt,
     PaymentGatewaySettings,
     PaymentReceipt,
+    SupplierFulfillmentJob,
     SupportMessage,
     SupportNotification,
     SupportTicket,
@@ -157,6 +159,46 @@ class ManualFulfillmentFilter(admin.SimpleListFilter):
         return queryset
 
 
+class SupplierFulfillmentFilter(admin.SimpleListFilter):
+    title = "سفارش‌های فروش مجدد (API تأمین‌کننده)"
+    parameter_name = "supplier"
+
+    def lookups(self, request, model_admin):
+        return (
+            ("active_api", "در صف / در حال آماده‌سازی نزد تأمین‌کننده"),
+            ("delivered", "تأمین و تحویل‌شده از API"),
+            ("issues", "خطای API / منتقل‌شده به صف اپراتور"),
+            ("all_supplier", "همهٔ سفارش‌های فروش مجدد API"),
+        )
+
+    def queryset(self, request, queryset):
+        val = self.value()
+        if val == "active_api":
+            return queryset.filter(
+                is_supplier_fulfillment=True,
+                supplier_fulfillment_status__in=(
+                    Order.SupplierFulfillmentStatus.QUEUED,
+                    Order.SupplierFulfillmentStatus.REMOTE_PROCESSING,
+                ),
+            )
+        if val == "delivered":
+            return queryset.filter(
+                is_supplier_fulfillment=True,
+                supplier_fulfillment_status=Order.SupplierFulfillmentStatus.DELIVERED,
+            )
+        if val == "issues":
+            return queryset.filter(
+                is_supplier_fulfillment=True,
+                supplier_fulfillment_status__in=(
+                    Order.SupplierFulfillmentStatus.FALLBACK_MANUAL,
+                    Order.SupplierFulfillmentStatus.FAILED,
+                ),
+            )
+        if val == "all_supplier":
+            return queryset.filter(is_supplier_fulfillment=True)
+        return queryset
+
+
 class OrderChangeList(ChangeList):
     def get_filters_params(self, params=None):
         lookups = super().get_filters_params(params)
@@ -169,16 +211,24 @@ class OrderAdmin(SalesReadOnlyAdmin):
     change_form_template = "admin/orders/order/change_form.html"
     fulfill_salt = "orders.admin.manual_fulfill"
     list_display = ("number", "product_name", "order_amount", "status", "delivery_state", "placed_at")
-    list_filter = ("status", ManualFulfillmentFilter, OrderPeriodProductFilter, FinancialReviewFilter, DueReservationFilter)
-    search_fields = ("number__exact", "discount_code_text__iexact", "customer_input__icontains")
+    list_filter = (
+        "status",
+        SupplierFulfillmentFilter,
+        ManualFulfillmentFilter,
+        OrderPeriodProductFilter,
+        FinancialReviewFilter,
+        DueReservationFilter,
+    )
+    search_fields = ("number__exact", "discount_code_text__iexact", "customer_input__icontains", "supplier_remote_order_id__exact")
     ordering = ("-pk",)
     list_per_page = 50
     show_full_result_count = False
-    search_help_text = "شمارهٔ کامل سفارش، کد تخفیف یا مشخصات اکانت مشتری را وارد کنید."
+    search_help_text = "شمارهٔ کامل سفارش، کد تخفیف، شناسهٔ سفارش تأمین‌کننده یا مشخصات اکانت مشتری را وارد کنید."
     show_facets = admin.ShowFacets.NEVER
     fieldsets = (
         ("سفارش", {"fields": ("number", "placed_at", "status", "product_name", "plan_name", "duration_days",
                               "order_amount", "discount_display", "fulfillment_kind_display", "customer_input_display")}),
+        ("تأمین‌کنندهٔ API (فروش مجدد)", {"fields": ("supplier_info_display",)}),
         ("رزرو", {"fields": ("reservation_state", "reserved_until")}),
         ("پرداخت", {"fields": ("payment_state", "settlement_info", "review_info")}),
         ("تحویل", {"fields": ("delivery_state", "manual_operator_note_display", "delivery_info")}),
@@ -282,12 +332,44 @@ class OrderAdmin(SalesReadOnlyAdmin):
             Order.ManualFulfillmentStatus.REFUNDED,
         ):
             return obj.get_manual_fulfillment_status_display()
+        if obj.is_supplier_fulfillment and obj.supplier_fulfillment_status in (
+            Order.SupplierFulfillmentStatus.QUEUED,
+            Order.SupplierFulfillmentStatus.REMOTE_PROCESSING,
+            Order.SupplierFulfillmentStatus.FAILED,
+        ):
+            return obj.get_supplier_fulfillment_status_display()
         job = getattr(obj, "delivery_job", None)
         return job.get_status_display() if job else "کار تحویل ثبت نشده"
 
     @admin.display(description="نوع تحویل سفارش")
     def fulfillment_kind_display(self, obj):
+        if obj.is_supplier_fulfillment:
+            sup = obj.supplier_provider_name_snapshot or "API خارجی"
+            if obj.is_manual_fulfillment:
+                return f"🌐 فروش مجدد API ({sup}) — منتقل‌شده به صف اپراتور"
+            return f"🌐 تأمین خودکار از API ({sup})"
         return "تحویل دستی توسط اپراتور" if obj.is_manual_fulfillment else "تحویل خودکار از انبار کد"
+
+    @admin.display(description="اطلاعات تأمین‌کننده و سود فروش مجدد")
+    def supplier_info_display(self, obj):
+        if not obj.is_supplier_fulfillment:
+            return "—"
+        parts = [
+            f"تأمین‌کننده: {obj.supplier_provider_name_snapshot or '—'}",
+            f"سرویس: {obj.supplier_service_id_snapshot or '—'}",
+            f"وضعیت API: {obj.get_supplier_fulfillment_status_display()}",
+        ]
+        if obj.supplier_remote_order_id:
+            parts.append(f"شناسهٔ سفارش راه دور: {obj.supplier_remote_order_id}")
+        if obj.supplier_cost_amount_snapshot is not None and obj.unit == TOMAN_UNIT:
+            profit = obj.amount - obj.supplier_cost_amount_snapshot
+            parts.append(
+                f"قیمت خرید: {display_amount(obj.supplier_cost_amount_snapshot)} {TOMAN_UNIT} · "
+                f"سود ناخالص: {display_amount(profit)} {TOMAN_UNIT}"
+            )
+        if obj.supplier_last_error:
+            parts.append(f"آخرین خطای API: {obj.supplier_last_error}")
+        return " | ".join(parts)
 
     @admin.display(description="مشخصات ارسالی مشتری")
     def customer_input_display(self, obj):
@@ -312,12 +394,25 @@ class OrderAdmin(SalesReadOnlyAdmin):
             and request.user.has_perm("orders.fulfill_manual_order")
         )
 
+    def _can_retry_supplier(self, request) -> bool:
+        return bool(
+            request.user
+            and request.user.is_active
+            and request.user.is_staff
+            and request.user.has_perm("orders.retry_supplier_order")
+        )
+
     def get_urls(self):
         custom = [
             path(
                 "<int:order_id>/fulfill/",
                 self.admin_site.admin_view(self.manual_fulfill_view),
                 name="orders_order_fulfill",
+            ),
+            path(
+                "<int:order_id>/retry-supplier/",
+                self.admin_site.admin_view(self.retry_supplier_view),
+                name="orders_order_retry_supplier",
             ),
         ]
         return custom + super().get_urls()
@@ -340,7 +435,60 @@ class OrderAdmin(SalesReadOnlyAdmin):
                     "manual_fulfill_token": token,
                 }
             )
+        if (
+            order is not None
+            and order.is_supplier_fulfillment
+            and order.status == Order.Status.CONFIRMED
+            and order.supplier_fulfillment_status in (
+                Order.SupplierFulfillmentStatus.FALLBACK_MANUAL,
+                Order.SupplierFulfillmentStatus.FAILED,
+            )
+            and order.manual_fulfillment_status not in (
+                Order.ManualFulfillmentStatus.DELIVERED,
+                Order.ManualFulfillmentStatus.REFUNDED,
+            )
+        ):
+            can_retry = self._can_retry_supplier(request)
+            retry_tok = (
+                signing.dumps({"order": order.pk, "user": request.user.pk}, salt="orders.admin.supplier_retry")
+                if can_retry
+                else ""
+            )
+            ctx.update(
+                {
+                    "supplier_retry_order_obj": order,
+                    "can_retry_supplier_order": can_retry,
+                    "supplier_retry_url": reverse("admin:orders_order_retry_supplier", args=[order.pk]),
+                    "supplier_retry_token": retry_tok,
+                }
+            )
         return super().change_view(request, object_id, form_url, extra_context=ctx)
+
+    def retry_supplier_view(self, request, order_id: int):
+        if request.method != "POST":
+            return HttpResponseNotAllowed(["POST"])
+        if not self._can_retry_supplier(request):
+            raise PermissionDenied
+        order = get_object_or_404(Order, pk=order_id)
+        detail_url = reverse("admin:orders_order_change", args=[order.pk])
+        raw_tok = request.POST.get("retry_token", "")
+        try:
+            payload = signing.loads(raw_tok, salt="orders.admin.supplier_retry", max_age=3600)
+        except signing.BadSignature:
+            return HttpResponseBadRequest("نشانهٔ فرم منقضی یا نامعتبر است. صفحه را دوباره باز کنید.")
+        if payload.get("order") != order.pk or payload.get("user") != request.user.pk:
+            return HttpResponseBadRequest("نشانهٔ فرم با این سفارش مطابقت ندارد.")
+
+        try:
+            retry_supplier_fulfillment(order_id=order.pk)
+            self.message_user(
+                request,
+                "سفارش مجدداً در صف ارسال خودکار به API تأمین‌کننده قرار گرفت.",
+                level=messages.SUCCESS,
+            )
+        except ValidationError as exc:
+            self.message_user(request, " ".join(exc.messages), level=messages.ERROR)
+        return redirect(detail_url)
 
     def manual_fulfill_view(self, request, order_id: int):
         if request.method != "POST":
@@ -1438,4 +1586,52 @@ class BroadcastRecipientAdmin(SalesReadOnlyAdmin):
             return "اپراتور تلگرام"
         url = reverse("admin:orders_customer_change", args=[obj.customer_id])
         return format_html('<a href="{}">{}</a>', url, obj.customer.display_name)
+
+
+@admin.register(SupplierFulfillmentJob)
+class SupplierFulfillmentJobAdmin(SalesReadOnlyAdmin):
+    list_display = (
+        "order_number",
+        "supplier_name",
+        "status",
+        "attempts",
+        "poll_attempts",
+        "remote_order_id",
+        "available_at",
+        "completed_at",
+        "last_error",
+    )
+    list_filter = ("status",)
+    list_select_related = ("order",)
+    search_fields = ("order__number__exact", "idempotency_key__exact", "order__supplier_remote_order_id__exact")
+    ordering = ("-queued_at",)
+    list_per_page = 50
+    show_full_result_count = False
+    fields = readonly_fields = (
+        "order_number",
+        "supplier_name",
+        "idempotency_key",
+        "status",
+        "attempts",
+        "poll_attempts",
+        "remote_order_id",
+        "queued_at",
+        "available_at",
+        "completed_at",
+        "last_error",
+        "last_error_at",
+    )
+
+    @admin.display(description="سفارش")
+    def order_number(self, obj):
+        url = reverse("admin:orders_order_change", args=[obj.order_id])
+        return format_html('<a href="{}">{}</a>', url, obj.order.number)
+
+    @admin.display(description="تأمین‌کننده")
+    def supplier_name(self, obj):
+        return obj.order.supplier_provider_name_snapshot or "—"
+
+    @admin.display(description="شناسهٔ سفارش راه دور")
+    def remote_order_id(self, obj):
+        return obj.order.supplier_remote_order_id or "—"
 

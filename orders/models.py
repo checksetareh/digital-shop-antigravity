@@ -162,6 +162,14 @@ class Order(models.Model):
         DELIVERED = "delivered", "انجام و ارسال شد"
         REFUNDED = "refunded", "لغو و بازگشت وجه به کیف‌پول"
 
+    class SupplierFulfillmentStatus(models.TextChoices):
+        NONE = "none", "غیرمرتبط"
+        QUEUED = "queued", "در صف ارسال به API تأمین‌کننده"
+        REMOTE_PROCESSING = "processing", "ثبت‌شده نزد تأمین‌کننده (در حال آماده‌سازی)"
+        DELIVERED = "delivered", "تأمین‌شده از API تأمین‌کننده"
+        FALLBACK_MANUAL = "fallback_manual", "خطای API — منتقل‌شده به صف اپراتور"
+        FAILED = "failed", "خطای تأمین API (نیازمند بررسی)"
+
     customer = models.ForeignKey(Customer, on_delete=models.PROTECT, related_name="orders", verbose_name="مشتری")
     plan = models.ForeignKey("catalog.ProductPlan", on_delete=models.PROTECT, null=True, blank=True)
     attempt_key = models.CharField(max_length=128, null=True, blank=True)
@@ -226,12 +234,77 @@ class Order(models.Model):
         null=True,
         blank=True,
     )
+    is_supplier_fulfillment = models.BooleanField(
+        "تأمین خودکار از API خارجی (فروش مجدد)",
+        default=False,
+        db_default=False,
+    )
+    supplier_provider = models.ForeignKey(
+        "catalog.SupplierProvider",
+        verbose_name="تأمین‌کنندهٔ API",
+        on_delete=models.PROTECT,
+        related_name="orders",
+        null=True,
+        blank=True,
+    )
+    supplier_provider_name_snapshot = models.CharField(
+        "نام تأمین‌کننده در زمان سفارش",
+        max_length=150,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    supplier_service_id_snapshot = models.CharField(
+        "شناسهٔ سرویس تأمین‌کننده در زمان سفارش",
+        max_length=160,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    supplier_cost_amount_snapshot = WholeAmountField(
+        "قیمت خرید از تأمین‌کننده در زمان سفارش",
+        max_digits=18,
+        decimal_places=0,
+        null=True,
+        blank=True,
+    )
+    supplier_fulfillment_status = models.CharField(
+        "وضعیت تأمین API",
+        max_length=20,
+        choices=SupplierFulfillmentStatus,
+        default=SupplierFulfillmentStatus.NONE,
+        db_default="none",
+    )
+    supplier_remote_order_id = models.CharField(
+        "شناسهٔ سفارش نزد تأمین‌کننده",
+        max_length=160,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    supplier_delivery_ciphertext = models.TextField(
+        "محتوای تحویل رمزنگاری‌شدهٔ دریافتی از API",
+        blank=True,
+        default="",
+        db_default="",
+        editable=False,
+    )
+    supplier_last_error = models.CharField(
+        "آخرین خطای API تأمین‌کننده",
+        max_length=300,
+        blank=True,
+        default="",
+        db_default="",
+    )
     status = models.CharField("وضعیت سفارش", max_length=16, choices=Status, default=Status.PENDING)
 
     class Meta:
         verbose_name = "سفارش"
         verbose_name_plural = "سفارش‌ها"
-        permissions = [("fulfill_manual_order", "تکمیل یا بازگشت وجه سفارش‌های تحویل دستی")]
+        permissions = [
+            ("fulfill_manual_order", "تکمیل یا بازگشت وجه سفارش‌های تحویل دستی"),
+            ("retry_supplier_order", "تلاش مجدد ارسال سفارش به API تأمین‌کننده"),
+        ]
         constraints = [
             models.CheckConstraint(
                 condition=models.Q(number__regex=r"\S", unit__regex=r"\S", product_name__regex=r"\S", plan_name__regex=r"\S"),
@@ -253,6 +326,23 @@ class Order(models.Model):
                     )
                 ),
                 name="orders_manual_status_consistent",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(is_supplier_fulfillment=False, supplier_fulfillment_status="none")
+                    | models.Q(
+                        is_supplier_fulfillment=True,
+                        supplier_fulfillment_status__in=[
+                            "none",
+                            "queued",
+                            "processing",
+                            "delivered",
+                            "fallback_manual",
+                            "failed",
+                        ],
+                    )
+                ),
+                name="orders_supplier_status_consistent",
             ),
             models.UniqueConstraint(fields=["customer", "attempt_key"], name="orders_unique_purchase_attempt"),
             models.CheckConstraint(
@@ -1105,6 +1195,7 @@ class CustomerNotification(models.Model):
         CASHBACK = "cashback", "کش‌بک خرید"
         MANUAL_REFUND = "manual_refund", "لغو و بازگشت وجه سفارش دستی"
         MANUAL_ORDER_OP = "manual_order_op", "اعلان سفارش تحویل دستی به اپراتور"
+        SUPPLIER_FALLBACK_OP = "supplier_fallback_op", "هشدار خطای API تأمین‌کننده و انتقال به اپراتور"
 
     Error = DeliveryError
     Status = DeliveryJob.Status
@@ -1160,6 +1251,7 @@ class CustomerNotification(models.Model):
                         "cashback",
                         "manual_refund",
                         "manual_order_op",
+                        "supplier_fallback_op",
                     ],
                     status__in=["pending", "processing", "delivered", "failed"],
                     dedup_key__regex=r"\S",
@@ -1389,3 +1481,57 @@ class BroadcastRecipient(models.Model):
 
     def __str__(self):
         return f"کمپین #{self.campaign_id} -> {self.chat_id} ({self.get_status_display()})"
+
+
+class SupplierFulfillmentJob(models.Model):
+    """Transactional leased outbox for provisioning paid resell orders against external supplier APIs."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "در صف ارسال به API"
+        PROCESSING = "processing", "در حال ارتباط با API"
+        POLLING = "polling", "منتظر آماده‌شدن نزد تأمین‌کننده"
+        COMPLETED = "completed", "تأمین و تحویل شد"
+        FALLBACK = "fallback", "منتقل‌شده به صف اپراتور (/manual)"
+        FAILED = "failed", "خطای قطعی (نیازمند اقدام)"
+
+    order = models.OneToOneField(
+        Order,
+        on_delete=models.CASCADE,
+        primary_key=True,
+        related_name="supplier_job",
+        verbose_name="سفارش",
+    )
+    idempotency_key = models.CharField("کلید یکتای ارسال به API", max_length=160, unique=True)
+    status = models.CharField("وضعیت تأمین", max_length=16, choices=Status, default=Status.PENDING)
+    attempts = models.PositiveIntegerField("تعداد تلاش‌های ارسال", default=0)
+    poll_attempts = models.PositiveIntegerField("تعداد استعلام‌های وضعیت", default=0)
+    queued_at = models.DateTimeField("زمان ثبت در صف", default=timezone.now)
+    available_at = models.DateTimeField("زمان تلاش بعدی", default=timezone.now)
+    lease_token = models.UUIDField(null=True, blank=True)
+    lease_until = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField("زمان تکمیل تأمین", null=True, blank=True)
+    last_error = models.CharField("علت آخرین خطا", max_length=300, blank=True, default="")
+    last_error_at = models.DateTimeField("زمان آخرین خطا", null=True, blank=True)
+
+    class Meta:
+        verbose_name = "کار تأمین خودکار از API"
+        verbose_name_plural = "کارهای تأمین خودکار از API"
+        indexes = [
+            models.Index(
+                fields=["available_at", "order"],
+                condition=models.Q(status__in=["pending", "processing", "polling"]),
+                name="orders_supplier_job_queue_idx",
+            ),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(
+                    status__in=["pending", "processing", "polling", "completed", "fallback", "failed"],
+                    idempotency_key__regex=r"\S",
+                ),
+                name="orders_supplier_job_valid",
+            ),
+        ]
+
+    def __str__(self):
+        return f"تأمین API سفارش {self.order.number} ({self.get_status_display()})"

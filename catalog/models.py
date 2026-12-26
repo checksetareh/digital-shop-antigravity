@@ -57,14 +57,24 @@ class CatalogQuerySet(models.QuerySet):
 class CategoryQuerySet(CatalogQuerySet):
     def sellable(self):
         return self.active().filter(
-            products__is_active=True, products__plans__is_active=True
+            models.Q(
+                products__is_active=True,
+                products__plans__is_active=True,
+                products__plans__supplier_provider__isnull=True,
+            )
+            | models.Q(
+                products__is_active=True,
+                products__plans__is_active=True,
+                products__plans__supplier_provider__is_active=True,
+            )
         ).distinct()
 
 
 class ProductQuerySet(CatalogQuerySet):
     def sellable(self):
-        return self.active().filter(
-            category__is_active=True, plans__is_active=True
+        return self.active().filter(category__is_active=True).filter(
+            models.Q(plans__is_active=True, plans__supplier_provider__isnull=True)
+            | models.Q(plans__is_active=True, plans__supplier_provider__is_active=True)
         ).distinct()
 
 
@@ -72,6 +82,13 @@ class ProductPlanQuerySet(CatalogQuerySet):
     def sellable(self):
         return self.active().filter(
             product__is_active=True, product__category__is_active=True
+        ).exclude(
+            models.Exists(
+                SupplierProvider.objects.filter(
+                    pk=models.OuterRef("supplier_provider_id"),
+                    is_active=False,
+                )
+            )
         )
 
 
@@ -124,6 +141,213 @@ class Product(CatalogRecord):
 
     def __str__(self):
         return self.name
+
+
+class SupplierProvider(CatalogRecord):
+    """External Telegram bot / upstream API supplier configuration for automated reselling."""
+
+    class AuthScheme(models.TextChoices):
+        BEARER = "bearer", "هدر Authorization: Bearer <TOKEN>"
+        X_API_KEY = "x_api_key", "هدر X-API-Key: <TOKEN>"
+        TOKEN_HEADER = "token_header", "هدر Authorization: Token <TOKEN>"
+        BODY_KEY = "body_key", "ارسال کلید در بدنهٔ درخواست (api_key / key)"
+
+    class HealthStatus(models.TextChoices):
+        UNKNOWN = "unknown", "بررسی‌نشده"
+        OK = "ok", "متصل و آماده"
+        ERROR = "error", "خطا در اتصال"
+
+    name = models.CharField("نام تأمین‌کننده / ربات مرجع", max_length=150)
+    slug = models.SlugField("شناسه متنی", max_length=160, unique=True, allow_unicode=True)
+    bot_username = models.CharField(
+        "یوزرنیم ربات تلگرام مرجع (اختیاری)",
+        max_length=64,
+        blank=True,
+        default="",
+        db_default="",
+        help_text="اختیاری؛ مانند @UpstreamShopBot جهت مستندسازی و دسترسی سریع مدیر.",
+    )
+    adapter_key = models.CharField(
+        "نوع آداپتور / پروتکل API",
+        max_length=48,
+        default="generic_json_rest",
+        db_default="generic_json_rest",
+        help_text="آداپتور ارتباطی با API تأمین‌کننده (قابل توسعه برای هر ربات جدید).",
+    )
+    base_url = models.CharField(
+        "نشانی پایهٔ API تأمین‌کننده (HTTPS)",
+        max_length=500,
+        blank=True,
+        default="",
+        db_default="",
+        help_text="نشانی کامل HTTPS وب‌سرویس ربات تأمین‌کننده؛ مانند https://api.supplierbot.example/v1",
+    )
+    auth_scheme = models.CharField(
+        "روش ارسال کلید احراز هویت",
+        max_length=24,
+        choices=AuthScheme,
+        default=AuthScheme.BEARER,
+        db_default="bearer",
+    )
+    api_key_ciphertext = models.TextField(
+        "کلید رمزنگاری‌شدهٔ API",
+        blank=True,
+        default="",
+        db_default="",
+        editable=False,
+    )
+    api_key_hint = models.CharField(
+        "نمای کلید API",
+        max_length=24,
+        blank=True,
+        default="",
+        db_default="",
+        editable=False,
+    )
+    timeout_seconds = models.PositiveSmallIntegerField(
+        "مهلت پاسخ‌گویی API (ثانیه)",
+        default=15,
+        db_default=15,
+        validators=[MinValueValidator(3), MaxValueValidator(60)],
+    )
+    max_auto_retries = models.PositiveSmallIntegerField(
+        "حداکثر تلاش مجدد خودکار در خطاهای موقت",
+        default=3,
+        db_default=3,
+        validators=[MinValueValidator(1), MaxValueValidator(10)],
+    )
+    fallback_to_manual_on_error = models.BooleanField(
+        "انتقال خودکار به صف اپراتور (/manual) در صورت خطای API",
+        default=True,
+        db_default=True,
+        help_text=(
+            "در صورت فعال‌بودن، اگر API ربات تأمین‌کننده قطع باشد یا شارژ حساب شما نزد تأمین‌کننده کافی نباشد، "
+            "سفارش پرداخت‌شدهٔ مشتری گم نمی‌شود و به صف تحویل دستی اپراتور منتقل می‌گردد."
+        ),
+    )
+    adapter_config = models.JSONField(
+        "تنظیمات سفارشی آداپتور (JSON)",
+        default=dict,
+        blank=True,
+        help_text=(
+            "اختیاری؛ مانند {\"balance_path\": \"/balance\", \"order_path\": \"/orders\", "
+            "\"delivery_fields\": [\"data.code\"]}."
+        ),
+    )
+    last_known_balance = models.DecimalField(
+        "آخرین موجودی استعلام‌شده",
+        max_digits=18,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        editable=False,
+    )
+    balance_currency = models.CharField(
+        "واحد مالی تأمین‌کننده",
+        max_length=24,
+        blank=True,
+        default="",
+        db_default="",
+        editable=False,
+    )
+    last_health_status = models.CharField(
+        "وضعیت آخرین بررسی اتصال",
+        max_length=16,
+        choices=HealthStatus,
+        default=HealthStatus.UNKNOWN,
+        db_default="unknown",
+        editable=False,
+    )
+    last_health_message = models.CharField(
+        "پیام آخرین بررسی اتصال",
+        max_length=300,
+        blank=True,
+        default="",
+        db_default="",
+        editable=False,
+    )
+    last_checked_at = models.DateTimeField("زمان آخرین بررسی اتصال", null=True, blank=True, editable=False)
+
+    objects = CatalogQuerySet.as_manager()
+
+    class Meta(CatalogRecord.Meta):
+        verbose_name = "تأمین‌کنندهٔ API (فروش مجدد)"
+        verbose_name_plural = "تأمین‌کنندگان API (فروش مجدد)"
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(timeout_seconds__gte=3, timeout_seconds__lte=60),
+                name="catalog_supplier_timeout_range",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(max_auto_retries__gte=1, max_auto_retries__lte=10),
+                name="catalog_supplier_retries_range",
+            ),
+        ]
+
+    @property
+    def has_api_key(self) -> bool:
+        return bool(self.api_key_ciphertext)
+
+    def set_api_key(self, raw_key: str) -> None:
+        from .stock_crypto import mask_api_key_hint, seal_supplier_secret
+
+        cleaned = (raw_key or "").strip()
+        if not cleaned:
+            self.api_key_ciphertext = ""
+            self.api_key_hint = ""
+            return
+        self.api_key_ciphertext = seal_supplier_secret(cleaned)
+        self.api_key_hint = mask_api_key_hint(cleaned)
+
+    def get_api_key(self) -> str:
+        from .stock_crypto import open_supplier_secret
+
+        return open_supplier_secret(self.api_key_ciphertext)
+
+    def clean(self):
+        from orders.supplier_adapters import get_supplier_adapter, validate_supplier_https_base_url
+
+        super().clean()
+        self.name = " ".join((self.name or "").split())
+        self.adapter_key = (self.adapter_key or "").strip()
+        self.base_url = (self.base_url or "").strip().rstrip("/")
+        raw_bot = (self.bot_username or "").strip()
+        if raw_bot.startswith("https://t.me/"):
+            raw_bot = "@" + raw_bot[len("https://t.me/"):].strip("/")
+        elif raw_bot and not raw_bot.startswith("@"):
+            raw_bot = "@" + raw_bot
+        self.bot_username = raw_bot
+        if self.adapter_config in (None, ""):
+            self.adapter_config = {}
+
+        errors = {}
+        if not self.name:
+            errors["name"] = "نام تأمین‌کننده الزامی است."
+        if self.bot_username and not re.fullmatch(r"^@[A-Za-z][A-Za-z0-9_]{3,31}$", self.bot_username):
+            errors["bot_username"] = "یوزرنیم ربات باید معتبر باشد (مانند @SupplierBot)."
+
+        adapter = get_supplier_adapter(self.adapter_key)
+        if adapter is None:
+            errors["adapter_key"] = "نوع آداپتور انتخاب‌شده معتبر نیست."
+        elif adapter.requires_base_url:
+            try:
+                self.base_url = validate_supplier_https_base_url(self.base_url)
+            except ValidationError as exc:
+                errors["base_url"] = " ".join(exc.messages)
+        elif self.base_url:
+            try:
+                self.base_url = validate_supplier_https_base_url(self.base_url)
+            except ValidationError as exc:
+                errors["base_url"] = " ".join(exc.messages)
+
+        if not isinstance(self.adapter_config, dict):
+            errors["adapter_config"] = "تنظیمات سفارشی آداپتور باید یک شیء JSON (مانند {}) باشد."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        suffix = f" ({self.bot_username})" if self.bot_username else ""
+        return f"{self.name}{suffix}"
 
 
 class ProductPlan(CatalogRecord):
@@ -180,6 +404,38 @@ class ProductPlan(CatalogRecord):
             f"اختیاری؛ راهنمایی که هنگام دریافت اطلاعات به مشتری نمایش داده می‌شود (پیش‌فرض: {DEFAULT_CUSTOMER_INPUT_PROMPT})."
         ),
     )
+    supplier_provider = models.ForeignKey(
+        SupplierProvider,
+        verbose_name="تأمین‌کنندهٔ API خارجی (فروش مجدد / Resell)",
+        on_delete=models.PROTECT,
+        related_name="plans",
+        null=True,
+        blank=True,
+        help_text="در صورت انتخاب، این پلن نیازی به انبار کد داخلی ندارد و پس از پرداخت مشتری به‌طور خودکار از API این تأمین‌کننده خریداری و تحویل می‌شود.",
+    )
+    supplier_service_id = models.CharField(
+        "شناسهٔ سرویس / محصول در API تأمین‌کننده",
+        max_length=160,
+        blank=True,
+        default="",
+        db_default="",
+        help_text="کد یا شناسهٔ دقیق محصول در ربات/پنل تأمین‌کننده (هنگام انتخاب تأمین‌کننده الزامی است).",
+    )
+    supplier_cost_price = models.DecimalField(
+        f"قیمت خرید از تأمین‌کننده ({PRICE_UNIT})",
+        max_digits=12,
+        decimal_places=0,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal("0"))],
+        help_text="اختیاری؛ جهت ثبت بهای تمام‌شده و محاسبهٔ سود ناخالص فروش مجدد در پنل.",
+    )
+    supplier_extra_params = models.JSONField(
+        "پارامترهای اضافی ثابت ارسالی به API",
+        default=dict,
+        blank=True,
+        help_text="اختیاری؛ پارامترهای ثابتی که برای این پلن به درخواست ثبت سفارش API اضافه می‌شوند (مانند {\"region\": \"TR\"}).",
+    )
 
     objects = ProductPlanQuerySet.as_manager()
 
@@ -199,10 +455,37 @@ class ProductPlan(CatalogRecord):
                 name="catalog_plan_stars_positive",
             ),
             models.CheckConstraint(
-                condition=~models.Q(requires_customer_input=True, manual_fulfillment=False),
-                name="catalog_plan_input_implies_manual",
+                condition=~models.Q(
+                    requires_customer_input=True,
+                    manual_fulfillment=False,
+                    supplier_provider__isnull=True,
+                ),
+                name="catalog_plan_input_requires_non_stock_mode",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(supplier_provider__isnull=True, supplier_service_id="")
+                    | models.Q(
+                        supplier_provider__isnull=False,
+                        supplier_service_id__regex=r"\S",
+                        manual_fulfillment=False,
+                    )
+                ),
+                name="catalog_plan_supplier_service_consistent",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(supplier_cost_price__isnull=True) | models.Q(supplier_cost_price__gte=0),
+                name="catalog_plan_supplier_cost_nonnegative",
             ),
         ]
+
+    @property
+    def is_supplier_fulfillment(self) -> bool:
+        return bool(self.supplier_provider_id)
+
+    @property
+    def is_on_demand_fulfillment(self) -> bool:
+        return bool(self.manual_fulfillment or self.supplier_provider_id)
 
     @property
     def effective_customer_input_prompt(self) -> str:
@@ -211,8 +494,22 @@ class ProductPlan(CatalogRecord):
     def clean(self):
         super().clean()
         self.customer_input_prompt = " ".join((self.customer_input_prompt or "").split())
-        if self.requires_customer_input:
-            self.manual_fulfillment = True
+        self.supplier_service_id = (self.supplier_service_id or "").strip()
+        if self.supplier_extra_params in (None, ""):
+            self.supplier_extra_params = {}
+        errors = {}
+        if not isinstance(self.supplier_extra_params, dict):
+            errors["supplier_extra_params"] = "پارامترهای اضافی API باید یک شیء JSON معتبر (مانند {}) باشد."
+        if self.supplier_provider_id:
+            self.manual_fulfillment = False
+            if not self.supplier_service_id:
+                errors["supplier_service_id"] = "برای پلن متصل به تأمین‌کنندهٔ API، وارد کردن شناسهٔ سرویس الزامی است."
+        else:
+            self.supplier_service_id = ""
+            if self.requires_customer_input:
+                self.manual_fulfillment = True
+        if errors:
+            raise ValidationError(errors)
 
     def __str__(self):
         return f"{self.product.name} — {self.name}"

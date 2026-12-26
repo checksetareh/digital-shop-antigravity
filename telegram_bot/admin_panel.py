@@ -3,7 +3,7 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
 from django.conf import settings
 
-from catalog.models import RequiredJoinTarget, TOMAN_UNIT
+from catalog.models import RequiredJoinTarget, SupplierProvider, TOMAN_UNIT
 from catalog.selectors import get_storefront_config
 from orders.gateways import (
     get_gateway_runtime_config,
@@ -15,11 +15,20 @@ from orders.gateways import (
 from orders.alerts import get_alert_runtime_config
 from orders.loyalty import get_loyalty_runtime_config
 from orders.manual_fulfillment import waiting_manual_orders
+from orders.suppliers import failed_or_fallback_supplier_orders
 from orders.models import BroadcastCampaign, Customer, PaymentGatewaySettings, SupportTicket
 from orders.reporting import build_financial_dashboard_report, resolve_report_window
 from orders.support import toggle_support_tickets_flag
 from orders.wallet_topups import toggle_store_credit_flag
-from . import admin_alerts, admin_broadcast, admin_joins, admin_manual_orders, loyalty_bot, support_tickets
+from . import (
+    admin_alerts,
+    admin_broadcast,
+    admin_joins,
+    admin_manual_orders,
+    admin_suppliers,
+    loyalty_bot,
+    support_tickets,
+)
 from .catalog import CatalogMenu, HOME, HOME_LABEL, _button, _message, _number, _shorten, _text_length
 
 
@@ -98,6 +107,8 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
     loyalty_state = f"🟢 ({' · '.join(loyalty_parts)})" if loyalty_parts else "🔴 غیرفعال"
     running_bc_cnt = BroadcastCampaign.objects.filter(status=BroadcastCampaign.Status.RUNNING).count()
     waiting_manual_cnt = waiting_manual_orders().count()
+    active_suppliers_cnt = SupplierProvider.objects.filter(is_active=True).count()
+    supplier_issues_cnt = failed_or_fallback_supplier_orders().count()
 
     summary = (
         f"وضعیت درگاه تومانی · {toman_routing_status_label(cfg)}\n\n"
@@ -109,7 +120,9 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
         f"• اعلان خودکار گروه · {alert_state}\n"
         f"• عضویت اجباری کانال و گروه · {join_state}\n"
         f"• دعوت از دوستان و کش‌بک · {loyalty_state}\n"
-        f"• سفارش‌های تحویل دستی منتظر اپراتور · {_number(waiting_manual_cnt)} مورد"
+        f"• سفارش‌های تحویل دستی منتظر اپراتور · {_number(waiting_manual_cnt)} مورد\n"
+        f"• تأمین‌کنندگان API فروش مجدد · {_number(active_suppliers_cnt)} فعال"
+        + (f" (⚠️ {_number(supplier_issues_cnt)} نیازمند تلاش مجدد)" if supplier_issues_cnt else "")
     )
     hint = "با لمس هر دکمه، وضعیت فعال یا غیرفعال بودن آن گزینه بلافاصله در دیتابیس تغییر می‌کند."
     text = _message(title, notice, summary, hint)
@@ -131,6 +144,16 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
             InlineKeyboardButton(
                 text=f"👨‍💻 محصولات تحویل دستی و سفارش‌ها ({_number(waiting_manual_cnt)} منتظر)",
                 callback_data=admin_manual_orders.OPEN_MANUAL_HUB,
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=(
+                    f"🌐 تأمین‌کنندگان API و فروش مجدد ({_number(active_suppliers_cnt)} فعال · ⚠️ {_number(supplier_issues_cnt)})"
+                    if supplier_issues_cnt
+                    else f"🌐 تأمین‌کنندگان API و فروش مجدد ({_number(active_suppliers_cnt)} فعال)"
+                ),
+                callback_data=admin_suppliers.OPEN_SUPPLIERS_HUB,
             )
         ],
         [
@@ -285,6 +308,8 @@ def _clear_admin_subpanel_inputs(bot_id: int, chat_id: int, *, keep: str = "") -
         admin_broadcast.clear_pending_input(bot_id, chat_id)
     if keep != "manual":
         admin_manual_orders.clear_pending_input(bot_id, chat_id)
+    if keep != "suppliers":
+        admin_suppliers.clear_pending_input(bot_id, chat_id)
 
 
 def handle_bot_admin_callback(
@@ -336,6 +361,15 @@ def handle_bot_admin_callback(
             chat_id=chat_id,
             message_id=message_id,
         )
+    if data.startswith(admin_suppliers.SUPPLIER_ADMIN_PREFIX):
+        _clear_admin_subpanel_inputs(bot_id, chat_id, keep="suppliers")
+        menu, _flush_now = admin_suppliers.handle_admin_supplier_callback(
+            data,
+            bot_id=bot_id,
+            chat_id=chat_id,
+            message_id=message_id,
+        )
+        return menu
     if data.startswith((
         support_tickets.ADMIN_LIST_PREFIX,
         support_tickets.ADMIN_VIEW_PREFIX,
