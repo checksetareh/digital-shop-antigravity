@@ -13,10 +13,11 @@ from orders.gateways import (
     toman_routing_status_label,
 )
 from orders.alerts import get_alert_runtime_config
+from orders.card_to_card import pending_c2c_submissions_queryset
 from orders.loyalty import get_loyalty_runtime_config
 from orders.manual_fulfillment import waiting_manual_orders
 from orders.suppliers import failed_or_fallback_supplier_orders
-from orders.models import BroadcastCampaign, Customer, PaymentGatewaySettings, SupportTicket
+from orders.models import BroadcastCampaign, Customer, DestinationBankCard, PaymentGatewaySettings, SupportTicket
 from orders.reporting import build_financial_dashboard_report, resolve_report_window
 from orders.support import toggle_support_tickets_flag
 from orders.vip import active_banned_customers_q, get_vip_runtime_config, get_vip_tier_distribution_stats
@@ -29,6 +30,7 @@ from . import (
     admin_manual_orders,
     admin_suppliers,
     admin_users_vip,
+    card_to_card_bot,
     loyalty_bot,
     support_tickets,
 )
@@ -52,6 +54,7 @@ _TOGGLE_MAP = {
     "zibal": ("zibal_enabled", "درگاه زیبال"),
     "zarinpal": ("zarinpal_enabled", "درگاه زرین‌پال"),
     "stars": ("stars_enabled", "پرداخت استارز (Stars)"),
+    "c2c": ("card_to_card_enabled", "پرداخت کارت‌به‌کارت"),
 }
 
 
@@ -126,11 +129,21 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
         if storefront_cfg.bulk_purchase_enabled
         else "🔴 غیرفعال"
     )
+    active_c2c_cards_cnt = DestinationBankCard.objects.active().count()
+    pending_c2c_cnt = pending_c2c_submissions_queryset().count()
+    c2c_state = (
+        f"🟢 فعال ({_number(active_c2c_cards_cnt)} کارت فعال)"
+        if (cfg.card_to_card_enabled and active_c2c_cards_cnt > 0)
+        else ("🟡 فعال (بدون کارت مقصد)" if cfg.card_to_card_enabled else "🔴 غیرفعال")
+    )
 
     summary = (
         f"وضعیت درگاه تومانی · {toman_routing_status_label(cfg)}\n\n"
         f"• زیبال ({_mode_label(cfg.zibal_mode)}) · {zibal_state}{zibal_ready}\n"
         f"• زرین‌پال ({_mode_label(cfg.zarinpal_mode)}) · {zarinpal_state}{zarinpal_ready}\n"
+        f"• کارت‌به‌کارت بانکی · {c2c_state}"
+        + (f" (⏳ {_number(pending_c2c_cnt)} منتظر تأیید)" if pending_c2c_cnt else "")
+        + "\n"
         f"• تلگرام استارز · {stars_state}{stars_rate}\n"
         f"• کیف‌پول فروشگاه · {wallet_state}\n"
         f"• خرید تعدادی در یک سفارش · {bulk_state}\n"
@@ -152,6 +165,16 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
             InlineKeyboardButton(
                 text="📊 گزارش مالی و آمار فروش",
                 callback_data=f"{REPORT_PREFIX}30d",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=(
+                    f"💳 کارت‌به‌کارت و صف تأیید ({_number(pending_c2c_cnt)} منتظر تأیید)"
+                    if pending_c2c_cnt
+                    else f"💳 مدیریت کارت‌به‌کارت ({_number(active_c2c_cards_cnt)} کارت فعال)"
+                ),
+                callback_data=card_to_card_bot.OPEN_C2C_HUB,
             )
         ],
         [
@@ -272,6 +295,7 @@ def render_bot_financial_report(period_key: str = "30d") -> CatalogMenu:
     gw_map = {row.provider: row for row in rep.gateway_inflows}
     zibal = gw_map["zibal"]
     zarinpal = gw_map["zarinpal"]
+    c2c = gw_map.get("card_to_card")
     stars = gw_map["telegram_stars"]
 
     title = f"📊 گزارش مالی فروشگاه · {window.label}"
@@ -289,6 +313,11 @@ def render_bot_financial_report(period_key: str = "30d") -> CatalogMenu:
         "🏦 ورودی واقعی درگاه‌ها (سفارش + شارژ کیف‌پول):",
         f"• زیبال · {_number(zibal.total_toman)} {TOMAN_UNIT} ({_number(zibal.total_count)} تراکنش)",
         f"• زرین‌پال · {_number(zarinpal.total_toman)} {TOMAN_UNIT} ({_number(zarinpal.total_count)} تراکنش)",
+        *(
+            [f"• کارت‌به‌کارت · {_number(c2c.total_toman)} {TOMAN_UNIT} ({_number(c2c.total_count)} تراکنش)"]
+            if c2c is not None
+            else []
+        ),
         f"• تلگرام استارز · {_number(stars.native_total)} ⭐ ({_number(stars.total_count)} تراکنش)",
         f"• جمع کل تومانی آنلاین · {_number(rep.total_external_toman_inflow)} {TOMAN_UNIT}",
     ]
@@ -354,6 +383,8 @@ def _clear_admin_subpanel_inputs(bot_id: int, chat_id: int, *, keep: str = "") -
         admin_users_vip.clear_pending_input(bot_id, chat_id)
     if keep != "bulk":
         admin_bulk.clear_pending_input(bot_id, chat_id)
+    if keep != "c2c":
+        card_to_card_bot.clear_pending_admin_input(bot_id, chat_id)
 
 
 def handle_bot_admin_callback(

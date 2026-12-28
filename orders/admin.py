@@ -1,13 +1,17 @@
+from contextlib import closing
+from http.client import HTTPSConnection
+import json
 from secrets import token_hex
 
 from django import forms
+from django.conf import settings
 from django.contrib import admin, messages
 from django.contrib.admin.views.main import ChangeList
 from django.core import signing
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import Q
-from django.http import HttpResponseBadRequest, HttpResponseNotAllowed
+from django.http import Http404, HttpResponse, HttpResponseBadRequest, HttpResponseNotAllowed
 from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
@@ -24,6 +28,14 @@ from .broadcasts import (
     pause_broadcast_campaign,
     start_or_resume_broadcast_campaign,
 )
+from .card_to_card import (
+    ROTATION_LABELS,
+    approve_card_to_card_submission,
+    card_remaining_daily_capacity,
+    cards_with_today_usage,
+    pending_c2c_submissions_queryset,
+    reject_card_to_card_submission,
+)
 from .delivery import delayed_deliveries, request_redelivery
 from .gateways import get_gateway_runtime_config, toman_routing_status_label
 from .loyalty import get_global_loyalty_stats, get_loyalty_runtime_config
@@ -34,10 +46,12 @@ from .models import (
     AdminAlertSettings,
     BroadcastCampaign,
     BroadcastRecipient,
+    CardToCardSubmission,
     CreditEntry,
     Customer,
     CustomerNotification,
     DeliveryJob,
+    DestinationBankCard,
     LoyaltyRewardSettings,
     Order,
     PaymentAttempt,
@@ -1258,9 +1272,29 @@ class WalletTopUpAdmin(SalesReadOnlyAdmin):
         return format_html('<a href="{}">گردش #{}</a>', url, entry.pk)
 
 
+class PaymentGatewaySettingsAdminForm(forms.ModelForm):
+    class Meta:
+        model = PaymentGatewaySettings
+        fields = "__all__"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if "card_to_card_rotation_mode" in self.fields:
+            self.fields["card_to_card_rotation_mode"].required = False
+
+    def clean_card_to_card_rotation_mode(self):
+        val = self.cleaned_data.get("card_to_card_rotation_mode")
+        if not val:
+            if self.instance and self.instance.pk and self.instance.card_to_card_rotation_mode:
+                return self.instance.card_to_card_rotation_mode
+            return PaymentGatewaySettings.CardRotationMode.ROUND_ROBIN
+        return val
+
+
 @admin.register(PaymentGatewaySettings)
 class PaymentGatewaySettingsAdmin(admin.ModelAdmin):
-    readonly_fields = ("routing_status", "updated_at")
+    form = PaymentGatewaySettingsAdminForm
+    readonly_fields = ("routing_status", "c2c_status_overview", "updated_at")
     fieldsets = (
         ("درگاه آنلاین تومانی (چرخش تصادفی هوشمند بین زیبال و زرین‌پال)", {
             "fields": (
@@ -1272,6 +1306,18 @@ class PaymentGatewaySettingsAdmin(admin.ModelAdmin):
                 "public_base_url",
             ),
         }),
+        ("پرداخت کارت‌به‌کارت بانکی (با تأیید یک‌کلیکه اپراتور)", {
+            "fields": (
+                "c2c_status_overview",
+                "card_to_card_enabled",
+                "card_to_card_rotation_mode",
+                "card_to_card_instructions",
+            ),
+            "description": (
+                "در زمان اختلال درگاه‌های شاپرک یا بنا به سیاست فروشگاه، مشتریان می‌توانند خرید سفارش و شارژ کیف‌پول را "
+                "به‌صورت کارت‌به‌کارت انجام دهند و عکس رسید یا کد پیگیری را در ربات بفرستند تا اپراتور با یک کلیک تأیید یا رد کند."
+            ),
+        }),
         ("پرداخت داخل تلگرام با Stars (XTR)", {
             "fields": ("stars_enabled", "toman_per_star", "updated_at"),
         }),
@@ -1280,6 +1326,28 @@ class PaymentGatewaySettingsAdmin(admin.ModelAdmin):
     @admin.display(description="وضعیت فعلی مسیریابی تومانی")
     def routing_status(self, obj=None):
         return toman_routing_status_label(get_gateway_runtime_config())
+
+    @admin.display(description="وضعیت کارت‌به‌کارت و صف رسیدها")
+    def c2c_status_overview(self, obj=None):
+        cfg = get_gateway_runtime_config()
+        active_cards = DestinationBankCard.objects.active().count()
+        pending_cnt = pending_c2c_submissions_queryset().count()
+        state = "🟢 فعال" if (cfg.card_to_card_enabled and active_cards > 0) else (
+            "🟡 فعال (اما کارت مقصدی ثبت/فعال نشده است!)" if cfg.card_to_card_enabled else "🔴 غیرفعال"
+        )
+        rot = ROTATION_LABELS.get(cfg.card_to_card_rotation_mode, cfg.card_to_card_rotation_mode)
+        cards_url = reverse("admin:orders_destinationbankcard_changelist")
+        subs_url = reverse("admin:orders_cardtocardsubmission_changelist") + "?status__exact=pending_review"
+        return format_html(
+            "{} · کارت‌های فعال: {} · شیوهٔ چرخش: {} · رسیدهای منتظر تأیید: {} | "
+            '<a href="{}">مدیریت شماره‌کارت‌ها</a> · <a href="{}">صف تأیید رسیدها</a>',
+            state,
+            display_amount(active_cards),
+            rot,
+            display_amount(pending_cnt),
+            cards_url,
+            subs_url,
+        )
 
     def has_add_permission(self, request):
         return super().has_add_permission(request) and not PaymentGatewaySettings.objects.filter(pk=1).exists()
@@ -2013,4 +2081,461 @@ class VipProgramSettingsAdmin(admin.ModelAdmin):
         if self.has_add_permission(request):
             return redirect(reverse("admin:orders_vipprogramsettings_add"))
         return super().changelist_view(request, extra_context)
+
+
+class DestinationCardStateFilter(admin.SimpleListFilter):
+    title = "وضعیت کارت"
+    parameter_name = "card_state"
+
+    def lookups(self, request, model_admin):
+        return (
+            ("active", "فعال در چرخش"),
+            ("paused", "متوقف موقت"),
+            ("archived", "بایگانی‌شده"),
+        )
+
+    def queryset(self, request, queryset):
+        val = self.value()
+        if val == "active":
+            return queryset.filter(is_active=True, archived_at__isnull=True)
+        if val == "paused":
+            return queryset.filter(is_active=False, archived_at__isnull=True)
+        if val == "archived":
+            return queryset.filter(archived_at__isnull=False)
+        return queryset
+
+
+class DestinationBankCardAdminForm(forms.ModelForm):
+    class Meta:
+        model = DestinationBankCard
+        fields = (
+            "bank_name",
+            "card_number",
+            "sheba_number",
+            "holder_name",
+            "daily_limit_toman",
+            "is_active",
+            "sort_order",
+        )
+        widgets = {
+            "daily_limit_toman": PriceInput,
+        }
+
+
+@admin.register(DestinationBankCard)
+class DestinationBankCardAdmin(admin.ModelAdmin):
+    form = DestinationBankCardAdminForm
+    list_display = (
+        "formatted_card",
+        "bank_name",
+        "holder_name",
+        "state_badge",
+        "today_usage_display",
+        "daily_limit_display",
+        "sort_order",
+        "last_assigned_at",
+    )
+    list_filter = (DestinationCardStateFilter, "bank_name")
+    search_fields = ("card_number", "bank_name", "holder_name", "sheba_number")
+    ordering = ("sort_order", "pk")
+    list_per_page = 50
+    readonly_fields = ("today_usage_display", "remaining_capacity_display", "last_assigned_at", "archived_at", "created_at", "updated_at")
+    actions = (
+        "activate_selected_cards",
+        "pause_selected_cards",
+        "archive_selected_cards",
+        "restore_selected_cards",
+    )
+    fieldsets = (
+        ("مشخصات حساب و شماره کارت مقصد", {
+            "fields": ("bank_name", "card_number", "sheba_number", "holder_name"),
+        }),
+        ("چرخش هوشمند و سقف دریافت روزانه", {
+            "fields": (
+                "is_active",
+                "sort_order",
+                "daily_limit_toman",
+                "today_usage_display",
+                "remaining_capacity_display",
+                "last_assigned_at",
+                "archived_at",
+                "created_at",
+                "updated_at",
+            ),
+        }),
+    )
+
+    def get_queryset(self, request):
+        return cards_with_today_usage(super().get_queryset(request))
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    @admin.display(description="شماره کارت", ordering="card_number")
+    def formatted_card(self, obj):
+        return obj.formatted_card_number
+
+    @admin.display(description="وضعیت")
+    def state_badge(self, obj):
+        if obj.archived_at is not None:
+            return format_html('<span class="shop-status shop-status--archived">بایگانی‌شده</span>')
+        if obj.is_active:
+            rem = card_remaining_daily_capacity(obj)
+            if rem is not None and rem <= 0:
+                return format_html('<span class="shop-status shop-status--ticket-open">تکمیل سقف امروز</span>')
+            return format_html('<span class="shop-status shop-status--active">فعال در چرخش</span>')
+        return format_html('<span class="shop-status shop-status--archived">متوقف موقت</span>')
+
+    @admin.display(description="دریافتی امروز (تأیید + در انتظار)")
+    def today_usage_display(self, obj):
+        if not obj or not obj.pk:
+            return "—"
+        used = getattr(obj, "today_used_toman", 0) or 0
+        cnt = getattr(obj, "today_tx_count", 0) or 0
+        return f"{display_amount(used)} {TOMAN_UNIT} ({display_amount(cnt)} تراکنش)"
+
+    @admin.display(description="سقف روزانه", ordering="daily_limit_toman")
+    def daily_limit_display(self, obj):
+        if not obj.daily_limit_toman or obj.daily_limit_toman <= 0:
+            return "نامحدود"
+        return f"{display_amount(obj.daily_limit_toman)} {TOMAN_UNIT}"
+
+    @admin.display(description="ظرفیت باقی‌مانده امروز")
+    def remaining_capacity_display(self, obj):
+        if not obj or not obj.pk:
+            return "—"
+        rem = card_remaining_daily_capacity(obj)
+        if rem is None:
+            return "نامحدود (بدون سقف روزانه)"
+        return f"{display_amount(rem)} {TOMAN_UNIT}"
+
+    @admin.action(description="فعال‌سازی کارت‌های انتخاب‌شده در چرخش", permissions=["change"])
+    def activate_selected_cards(self, request, queryset):
+        updated = queryset.filter(archived_at__isnull=True).update(is_active=True, updated_at=timezone.now())
+        self.message_user(request, f"{display_amount(updated)} کارت در چرخش فعال شد.", level=messages.SUCCESS)
+
+    @admin.action(description="توقف موقت کارت‌های انتخاب‌شده در چرخش", permissions=["change"])
+    def pause_selected_cards(self, request, queryset):
+        updated = queryset.filter(archived_at__isnull=True).update(is_active=False, updated_at=timezone.now())
+        self.message_user(request, f"{display_amount(updated)} کارت به‌طور موقت از چرخش خارج شد.", level=messages.WARNING)
+
+    @admin.action(description="بایگانی کارت‌های انتخاب‌شده", permissions=["change"])
+    def archive_selected_cards(self, request, queryset):
+        updated = queryset.archive()
+        self.message_user(request, f"{display_amount(updated)} کارت بایگانی شد.", level=messages.WARNING)
+
+    @admin.action(description="بازگردانی کارت‌های بایگانی‌شده", permissions=["change"])
+    def restore_selected_cards(self, request, queryset):
+        updated = queryset.restore()
+        self.message_user(request, f"{display_amount(updated)} کارت بازگردانی و فعال شد.", level=messages.SUCCESS)
+
+
+@admin.register(CardToCardSubmission)
+class CardToCardSubmissionAdmin(admin.ModelAdmin):
+    change_form_template = "admin/orders/cardtocardsubmission/change_form.html"
+    review_salt = "orders.admin.c2c_review"
+    list_display = (
+        "number",
+        "status_badge",
+        "target_kind",
+        "target_link",
+        "customer_link",
+        "formatted_amount",
+        "card_snapshot_display",
+        "receipt_summary",
+        "submitted_at",
+    )
+    list_filter = ("status", "target_kind", "destination_card")
+    list_select_related = ("customer", "order", "wallet_topup", "destination_card", "reviewed_by_staff")
+    ordering = ("-submitted_at", "-pk")
+    list_per_page = 50
+    show_full_result_count = False
+    actions = None
+    search_fields = (
+        "number__exact",
+        "tracking_code",
+        "card_number_snapshot",
+        "customer__display_name",
+        "customer__username",
+        "customer__telegram_id__exact",
+        "order__number__exact",
+        "wallet_topup__number__exact",
+    )
+    fields = readonly_fields = (
+        "number",
+        "status",
+        "target_kind",
+        "target_link",
+        "customer_link",
+        "formatted_amount",
+        "card_snapshot_full",
+        "tracking_code_display",
+        "customer_note_display",
+        "receipt_photo_info",
+        "submitted_at",
+        "reviewed_at",
+        "reviewer_display",
+        "rejection_reason_display",
+        "created_at",
+        "updated_at",
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        if request.method == "POST":
+            return False
+        return super().has_change_permission(request, obj=obj)
+
+    def _can_review(self, request) -> bool:
+        return bool(
+            request.user
+            and request.user.is_active
+            and request.user.is_staff
+            and request.user.has_perm("orders.review_card_to_card")
+        )
+
+    @admin.display(description="وضعیت", ordering="status")
+    def status_badge(self, obj):
+        if obj.status == CardToCardSubmission.Status.PENDING_REVIEW:
+            css = "shop-status shop-status--ticket-open"
+        elif obj.status == CardToCardSubmission.Status.APPROVED:
+            css = "shop-status shop-status--active"
+        else:
+            css = "shop-status shop-status--archived"
+        return format_html('<span class="{}">{}</span>', css, obj.get_status_display())
+
+    @admin.display(description="مشتری")
+    def customer_link(self, obj):
+        url = reverse("admin:orders_customer_change", args=[obj.customer_id])
+        uname = f" (@{obj.customer.username})" if obj.customer.username else ""
+        return format_html('<a href="{}">{}{} [{}]</a>', url, obj.customer.display_name, uname, obj.customer.telegram_id)
+
+    @admin.display(description="سفارش / شارژ مرتبط")
+    def target_link(self, obj):
+        if obj.target_kind == CardToCardSubmission.TargetKind.ORDER and obj.order_id:
+            url = reverse("admin:orders_order_change", args=[obj.order_id])
+            return format_html('<a href="{}">سفارش {} ({})</a>', url, obj.order.number, obj.order.product_name)
+        if obj.target_kind == CardToCardSubmission.TargetKind.TOPUP and obj.wallet_topup_id:
+            url = reverse("admin:orders_wallettopup_change", args=[obj.wallet_topup_id])
+            return format_html('<a href="{}">شارژ کیف‌پول {}</a>', url, obj.wallet_topup.number)
+        return "—"
+
+    @admin.display(description="مبلغ واریزی", ordering="amount_toman")
+    def formatted_amount(self, obj):
+        return f"{display_amount(obj.amount_toman)} {TOMAN_UNIT}"
+
+    @admin.display(description="کارت مقصد")
+    def card_snapshot_display(self, obj):
+        return f"{obj.bank_name_snapshot} · {obj.formatted_card_snapshot}"
+
+    @admin.display(description="مشخصات کامل کارت مقصد (در زمان تراکنش)")
+    def card_snapshot_full(self, obj):
+        sheba = f" · شبا: {obj.sheba_number_snapshot}" if obj.sheba_number_snapshot else ""
+        return f"{obj.bank_name_snapshot} · {obj.formatted_card_snapshot} · به نام {obj.holder_name_snapshot}{sheba}"
+
+    @admin.display(description="رسید ارسالی")
+    def receipt_summary(self, obj):
+        parts = []
+        if obj.receipt_photo_file_id:
+            parts.append("🖼️ عکس رسید")
+        if obj.tracking_code:
+            parts.append(f"🔢 کد: {obj.tracking_code[:32]}")
+        return " + ".join(parts) or "—"
+
+    @admin.display(description="کد پیگیری بانکی مشتری")
+    def tracking_code_display(self, obj):
+        return obj.tracking_code or "—"
+
+    @admin.display(description="توضیح / کپشن مشتری")
+    def customer_note_display(self, obj):
+        return obj.customer_note or "—"
+
+    @admin.display(description="تصویر رسید تلگرام")
+    def receipt_photo_info(self, obj):
+        if not obj.receipt_photo_file_id:
+            return "بدون تصویر (فقط کد پیگیری متنی ارسال شده است)"
+        photo_url = reverse("admin:orders_cardtocardsubmission_photo", args=[obj.pk])
+        return format_html(
+            '🖼️ تصویر رسید ثبت شده است (<a href="{}" target="_blank" rel="noopener">مشاهده تصویر در تب جدید</a>)',
+            photo_url,
+        )
+
+    @admin.display(description="بررسی‌کننده")
+    def reviewer_display(self, obj):
+        if obj.reviewed_by_staff_id:
+            return f"اپراتور وب ({obj.reviewed_by_staff.get_username()})"
+        if obj.reviewed_by_telegram_id:
+            return f"ادمین تلگرام ({obj.reviewed_by_telegram_id})"
+        return "—"
+
+    @admin.display(description="علت رد (در صورت رد شدن)")
+    def rejection_reason_display(self, obj):
+        return obj.rejection_reason or "—"
+
+    def get_urls(self):
+        custom = [
+            path(
+                "<int:submission_id>/review/",
+                self.admin_site.admin_view(self.review_submission_view),
+                name="orders_cardtocardsubmission_review",
+            ),
+            path(
+                "<int:submission_id>/receipt-photo/",
+                self.admin_site.admin_view(self.receipt_photo_view),
+                name="orders_cardtocardsubmission_photo",
+            ),
+        ]
+        return custom + super().get_urls()
+
+    def _sign_review_token(self, request, submission_id: int) -> str:
+        return signing.dumps(
+            {"sub": submission_id, "user": request.user.pk, "nonce": token_hex(8)},
+            salt=self.review_salt,
+        )
+
+    def change_view(self, request, object_id, form_url="", extra_context=None):
+        ctx = {
+            **(extra_context or {}),
+            "show_save": False,
+            "show_save_and_continue": False,
+            "show_save_and_add_another": False,
+        }
+        sub = (
+            CardToCardSubmission.objects.select_related(
+                "customer", "order", "wallet_topup", "destination_card", "reviewed_by_staff"
+            )
+            .filter(pk=object_id)
+            .first()
+        )
+        if sub is not None:
+            can_rev = self._can_review(request)
+            ctx.update(
+                {
+                    "c2c_obj": sub,
+                    "c2c_amount_fmt": f"{display_amount(sub.amount_toman)} {TOMAN_UNIT}",
+                    "can_review_c2c": can_rev,
+                    "c2c_is_pending": sub.status == CardToCardSubmission.Status.PENDING_REVIEW,
+                    "c2c_review_url": reverse("admin:orders_cardtocardsubmission_review", args=[sub.pk]),
+                    "c2c_review_token": self._sign_review_token(request, sub.pk) if can_rev else "",
+                    "c2c_has_photo": bool(sub.receipt_photo_file_id and settings.TELEGRAM_BOT_TOKEN),
+                    "c2c_photo_url": reverse("admin:orders_cardtocardsubmission_photo", args=[sub.pk]),
+                }
+            )
+        return super().change_view(request, object_id, form_url, extra_context=ctx)
+
+    def receipt_photo_view(self, request, submission_id: int):
+        if request.method != "GET":
+            return HttpResponseNotAllowed(["GET"])
+        if not self.has_view_or_change_permission(request):
+            raise PermissionDenied
+        sub = get_object_or_404(CardToCardSubmission, pk=submission_id)
+        if not sub.receipt_photo_file_id or not settings.TELEGRAM_BOT_TOKEN:
+            raise Http404("تصویر رسید در دسترس نیست.")
+
+        token = settings.TELEGRAM_BOT_TOKEN
+        try:
+            with closing(HTTPSConnection("api.telegram.org", timeout=8)) as conn:
+                conn.request(
+                    "POST",
+                    f"/bot{token}/getFile",
+                    body=json.dumps({"file_id": sub.receipt_photo_file_id}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                raw = resp.read(64 * 1024)
+            meta = json.loads(raw.decode("utf-8"))
+            file_path = (meta.get("result") or {}).get("file_path") or ""
+            if not meta.get("ok") or not file_path or ".." in file_path:
+                raise Http404("فایل تصویر در تلگرام یافت نشد.")
+
+            with closing(HTTPSConnection("api.telegram.org", timeout=12)) as conn:
+                conn.request("GET", f"/file/bot{token}/{file_path.lstrip('/')}")
+                img_resp = conn.getresponse()
+                if img_resp.status != 200:
+                    raise Http404("دانلود تصویر از تلگرام ناموفق بود.")
+                img_bytes = img_resp.read(10 * 1024 * 1024 + 1)
+            if len(img_bytes) > 10 * 1024 * 1024:
+                return HttpResponseBadRequest("حجم تصویر بیش از حد مجاز است.")
+        except Http404:
+            raise
+        except Exception as exc:
+            raise Http404("ارتباط با سرور تلگرام برای دریافت تصویر برقرار نشد.") from exc
+
+        lower_path = file_path.lower()
+        content_type = "image/png" if lower_path.endswith(".png") else (
+            "image/webp" if lower_path.endswith(".webp") else "image/jpeg"
+        )
+        response = HttpResponse(img_bytes, content_type=content_type)
+        response["Content-Disposition"] = f'inline; filename="c2c-receipt-{sub.pk}.jpg"'
+        response["X-Content-Type-Options"] = "nosniff"
+        response["Cache-Control"] = "private, max-age=300"
+        return response
+
+    def review_submission_view(self, request, submission_id: int):
+        if request.method != "POST":
+            return HttpResponseNotAllowed(["POST"])
+        if not self._can_review(request):
+            raise PermissionDenied
+        sub = get_object_or_404(CardToCardSubmission, pk=submission_id)
+        detail_url = reverse("admin:orders_cardtocardsubmission_change", args=[sub.pk])
+
+        raw_token = request.POST.get("review_token", "")
+        try:
+            payload = signing.loads(raw_token, salt=self.review_salt, max_age=3600)
+        except signing.BadSignature:
+            return HttpResponseBadRequest("نشانهٔ امنیتی فرم منقضی یا نامعتبر است. صفحه را دوباره بارگذاری کنید.")
+        if payload.get("sub") != sub.pk or payload.get("user") != request.user.pk:
+            raise PermissionDenied
+
+        action = request.POST.get("action", "")
+        try:
+            if action == "approve":
+                res = approve_card_to_card_submission(
+                    submission_id=sub.pk,
+                    actor_staff=request.user,
+                )
+                if res.changed:
+                    self.log_change(
+                        request,
+                        res.submission,
+                        f"تأیید یک‌کلیکه کارت‌به‌کارت توسط {request.user.get_username()}",
+                    )
+                    self.message_user(
+                        request,
+                        "✅ پرداخت کارت‌به‌کارت با موفقیت تأیید شد، سفارش/شارژ تکمیل گردید و اعلان به تلگرام مشتری ارسال شد.",
+                        level=messages.SUCCESS,
+                    )
+                else:
+                    self.message_user(request, "این رسید قبلاً تأیید شده است.", level=messages.INFO)
+            elif action == "reject":
+                reason = request.POST.get("rejection_reason", "")
+                res = reject_card_to_card_submission(
+                    submission_id=sub.pk,
+                    reason=reason,
+                    actor_staff=request.user,
+                )
+                if res.changed:
+                    self.log_change(
+                        request,
+                        res.submission,
+                        f"رد رسید کارت‌به‌کارت توسط {request.user.get_username()} · علت: {res.submission.rejection_reason}",
+                    )
+                    self.message_user(
+                        request,
+                        "❌ رسید کارت‌به‌کارت رد شد، موجودی رزروشده آزاد گردید و علت رد برای مشتری در تلگرام ارسال شد.",
+                        level=messages.WARNING,
+                    )
+                else:
+                    self.message_user(request, "این رسید قبلاً رد شده است.", level=messages.INFO)
+            else:
+                return HttpResponseBadRequest("عملیات درخواستی معتبر نیست.")
+        except ValidationError as exc:
+            self.message_user(request, " ".join(exc.messages), level=messages.ERROR)
+
+        return redirect(detail_url)
 

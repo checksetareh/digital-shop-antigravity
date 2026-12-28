@@ -701,11 +701,16 @@ class DeliveryJob(models.Model):
 
 
 class PaymentGatewaySettings(models.Model):
-    """Singleton database control for Toman gateways (Zibal / Zarinpal) and Telegram Stars."""
+    """Singleton database control for Toman gateways (Zibal / Zarinpal), Stars, and Card-to-Card."""
 
     class GatewayMode(models.TextChoices):
         SANDBOX = "sandbox", "آزمایشی (Sandbox)"
         LIVE = "live", "واقعی (Live)"
+
+    class CardRotationMode(models.TextChoices):
+        ROUND_ROBIN = "round_robin", "چرخش متوازن بین کارت‌ها (Round-Robin)"
+        PRIORITY = "priority", "بر اساس ترتیب اولویت و سرریز سقف روزانه"
+        RANDOM = "random", "انتخاب تصادفی بین کارت‌های مجاز"
 
     zibal_enabled = models.BooleanField(
         "فعال‌بودن درگاه زیبال",
@@ -739,6 +744,28 @@ class PaymentGatewaySettings(models.Model):
         default=0,
         help_text="اگر بزرگ‌تر از صفر باشد (مثلاً ۱۵۰۰)، برای پلن‌های فاقد قیمت اختصاصی استارز به‌طور خودکار معادل استارز محاسبه می‌شود.",
     )
+    card_to_card_enabled = models.BooleanField(
+        "فعال‌بودن پرداخت کارت‌به‌کارت (با تأیید اپراتور)",
+        default=False,
+        db_default=False,
+        help_text="نمایش دکمهٔ پرداخت کارت‌به‌کارت برای خرید سفارش و شارژ کیف‌پول (بسیار کاربردی هنگام اختلال درگاه‌های شاپرک).",
+    )
+    card_to_card_rotation_mode = models.CharField(
+        "شیوهٔ چرخش و انتخاب شماره کارت مقصد",
+        max_length=16,
+        choices=CardRotationMode,
+        default=CardRotationMode.ROUND_ROBIN,
+        db_default="round_robin",
+        help_text="کارت‌هایی که سقف دریافت روزانهٔ آن‌ها پر شده باشد به‌طور خودکار از چرخش امروز کنار گذاشته می‌شوند.",
+    )
+    card_to_card_instructions = models.CharField(
+        "توضیحات تکمیلی کارت‌به‌کارت برای مشتری (اختیاری)",
+        max_length=500,
+        blank=True,
+        default="",
+        db_default="",
+        help_text="متن اختیاری که زیر مشخصات کارت مقصد به مشتری نمایش داده می‌شود.",
+    )
     public_base_url = models.CharField(
         "نشانی پایهٔ HTTPS بازگشت از درگاه",
         max_length=500,
@@ -759,12 +786,17 @@ class PaymentGatewaySettings(models.Model):
                 ),
                 name="orders_gateway_modes_valid",
             ),
+            models.CheckConstraint(
+                condition=models.Q(card_to_card_rotation_mode__in=["round_robin", "priority", "random"]),
+                name="orders_gateway_c2c_rotation_valid",
+            ),
         ]
 
     def clean(self):
         super().clean()
         self.pk = 1
         self.public_base_url = (self.public_base_url or "").strip().rstrip("/")
+        self.card_to_card_instructions = (self.card_to_card_instructions or "").strip()
         if self.public_base_url and not is_valid_https_url(self.public_base_url + "/"):
             raise ValidationError({"public_base_url": "نشانی پایه باید یک آدرس معتبر با پیشوند https:// باشد."})
 
@@ -1320,6 +1352,9 @@ class CustomerNotification(models.Model):
         VIP_TIER_UPGRADE = "vip_tier_upgrade", "ارتقای خودکار سطح کاربری VIP"
         VIP_PERSONAL_GRANT = "vip_personal_grant", "اعطای تخفیف اختصاصی یا سطح VIP"
         ACCOUNT_MODERATION = "account_moderation", "اطلاع‌رسانی وضعیت مسدودسازی / رفع مسدودیت"
+        C2C_APPROVED = "c2c_approved", "تأیید پرداخت کارت‌به‌کارت"
+        C2C_REJECTED = "c2c_rejected", "رد پرداخت کارت‌به‌کارت"
+        C2C_OPERATOR_ALERT = "c2c_operator_alert", "اعلان رسید جدید کارت‌به‌کارت به اپراتور"
 
     Error = DeliveryError
     Status = DeliveryJob.Status
@@ -1379,6 +1414,9 @@ class CustomerNotification(models.Model):
                         "vip_tier_upgrade",
                         "vip_personal_grant",
                         "account_moderation",
+                        "c2c_approved",
+                        "c2c_rejected",
+                        "c2c_operator_alert",
                     ],
                     status__in=["pending", "processing", "delivered", "failed"],
                     dedup_key__regex=r"\S",
@@ -1801,3 +1839,343 @@ class VipProgramSettings(models.Model):
 
     def __str__(self):
         return "تنظیمات سطوح کاربری VIP و همکار"
+
+
+_BANK_DIGITS_MAP = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def normalize_bank_card_number(raw: str | None) -> str:
+    cleaned = (raw or "").translate(_BANK_DIGITS_MAP)
+    for sep in (" ", "-", "–", "—", "_", ",", "٬", "\u200c", "\t", "\n", "\r"):
+        cleaned = cleaned.replace(sep, "")
+    return cleaned
+
+
+def format_bank_card_number(card_number: str, sep: str = "-") -> str:
+    norm = normalize_bank_card_number(card_number)
+    if len(norm) == 16 and norm.isascii() and norm.isdecimal():
+        return sep.join(norm[i : i + 4] for i in range(0, 16, 4))
+    return card_number or ""
+
+
+def normalize_sheba_number(raw: str | None) -> str:
+    cleaned = (raw or "").translate(_BANK_DIGITS_MAP).upper()
+    for sep in (" ", "-", "–", "—", "_", "\u200c", "\t", "\n", "\r"):
+        cleaned = cleaned.replace(sep, "")
+    if cleaned and len(cleaned) == 24 and cleaned.isascii() and cleaned.isdecimal():
+        cleaned = "IR" + cleaned
+    return cleaned
+
+
+class DestinationBankCardQuerySet(models.QuerySet):
+    def active(self):
+        return self.filter(is_active=True, archived_at__isnull=True)
+
+    def archived(self):
+        return self.filter(archived_at__isnull=False)
+
+    def archive(self):
+        now = timezone.now()
+        return self.update(is_active=False, archived_at=now, updated_at=now)
+
+    def restore(self):
+        now = timezone.now()
+        return self.update(is_active=True, archived_at=None, updated_at=now)
+
+
+class DestinationBankCard(models.Model):
+    """Shop-owned destination bank card for Card-to-Card payments with daily limit & rotation."""
+
+    bank_name = models.CharField(
+        "نام بانک",
+        max_length=80,
+        help_text="مانند: بانک ملت، بانک سامان، بانک ملی، بلو بانک",
+    )
+    card_number = models.CharField(
+        "شماره کارت ۱۶ رقمی",
+        max_length=24,
+        unique=True,
+        help_text="۱۶ رقم شماره کارت مقصد (با یا بدون فاصله و خط تیره قابل وارد کردن است).",
+    )
+    sheba_number = models.CharField(
+        "شماره شبا (اختیاری)",
+        max_length=34,
+        blank=True,
+        default="",
+        db_default="",
+        help_text="اختیاری؛ ۲۴ رقم با پیشوند IR (مانند IR120120000000001234567890).",
+    )
+    holder_name = models.CharField(
+        "نام صاحب کارت",
+        max_length=150,
+    )
+    daily_limit_toman = WholeAmountField(
+        f"سقف دریافت روزانه ({TOMAN_UNIT})",
+        max_digits=15,
+        decimal_places=0,
+        default=0,
+        validators=[MinValueValidator(Decimal("0"))],
+        help_text="۰ یعنی بدون سقف روزانه؛ در صورت تعیین سقف، پس از تکمیل ظرفیت امروز خودکار به کارت بعدی چرخش می‌کند.",
+    )
+    is_active = models.BooleanField(
+        "فعال در چرخش پرداخت",
+        default=True,
+        db_default=True,
+    )
+    sort_order = models.PositiveIntegerField(
+        "ترتیب اولویت",
+        default=0,
+        db_default=0,
+    )
+    last_assigned_at = models.DateTimeField(
+        "آخرین تخصیص",
+        null=True,
+        blank=True,
+    )
+    archived_at = models.DateTimeField(
+        "زمان بایگانی",
+        null=True,
+        blank=True,
+    )
+    created_at = models.DateTimeField("زمان ثبت", auto_now_add=True)
+    updated_at = models.DateTimeField("آخرین ویرایش", auto_now=True)
+
+    objects = DestinationBankCardQuerySet.as_manager()
+
+    class Meta:
+        verbose_name = "شماره کارت مقصد (کارت‌به‌کارت)"
+        verbose_name_plural = "شماره‌کارت‌های مقصد (کارت‌به‌کارت)"
+        ordering = ("sort_order", "pk")
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        bank_name__regex=r"\S",
+                        holder_name__regex=r"\S",
+                        card_number__regex=r"^[0-9]{16}$",
+                        daily_limit_toman__gte=0,
+                    )
+                    & (models.Q(sheba_number="") | models.Q(sheba_number__regex=r"^IR[0-9]{24}$"))
+                ),
+                name="orders_dest_card_valid_fields",
+            ),
+        ]
+
+    @property
+    def formatted_card_number(self) -> str:
+        return format_bank_card_number(self.card_number, sep="-")
+
+    @property
+    def spaced_card_number(self) -> str:
+        return format_bank_card_number(self.card_number, sep=" ")
+
+    @property
+    def masked_card_number(self) -> str:
+        if len(self.card_number or "") == 16:
+            return f"{self.card_number[:4]}-****-****-{self.card_number[-4:]}"
+        return self.card_number or ""
+
+    def clean(self):
+        super().clean()
+        self.bank_name = " ".join((self.bank_name or "").split())
+        self.holder_name = " ".join((self.holder_name or "").split())
+        self.card_number = normalize_bank_card_number(self.card_number)
+        self.sheba_number = normalize_sheba_number(self.sheba_number)
+        if self.archived_at is not None:
+            self.is_active = False
+
+        errors = {}
+        if not self.bank_name:
+            errors["bank_name"] = "نام بانک را وارد کنید."
+        if not self.holder_name:
+            errors["holder_name"] = "نام صاحب کارت را وارد کنید."
+        if not (len(self.card_number) == 16 and self.card_number.isascii() and self.card_number.isdecimal()):
+            errors["card_number"] = "شماره کارت باید دقیقاً ۱۶ رقم عددی معتبر باشد."
+        if self.sheba_number and not (
+            len(self.sheba_number) == 26
+            and self.sheba_number.startswith("IR")
+            and self.sheba_number[2:].isascii()
+            and self.sheba_number[2:].isdecimal()
+        ):
+            errors["sheba_number"] = "شماره شبا باید با IR شروع شود و شامل ۲۴ رقم باشد (مجموعاً ۲۶ کاراکتر)."
+        if self.daily_limit_toman is not None and self.daily_limit_toman < 0:
+            errors["daily_limit_toman"] = "سقف روزانه نمی‌تواند منفی باشد (۰ برای نامحدود)."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.bank_name = " ".join((self.bank_name or "").split())
+        self.holder_name = " ".join((self.holder_name or "").split())
+        self.card_number = normalize_bank_card_number(self.card_number)
+        self.sheba_number = normalize_sheba_number(self.sheba_number)
+        if self.archived_at is not None:
+            self.is_active = False
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.bank_name} · {self.formatted_card_number} ({self.holder_name})"
+
+
+class CardToCardSubmission(models.Model):
+    """Customer Card-to-Card transfer receipt awaiting 1-click operator approval or rejection."""
+
+    class TargetKind(models.TextChoices):
+        ORDER = "order", "خرید سفارش"
+        TOPUP = "topup", "شارژ کیف‌پول"
+
+    class Status(models.TextChoices):
+        AWAITING_RECEIPT = "awaiting_receipt", "منتظر ارسال رسید مشتری"
+        PENDING_REVIEW = "pending_review", "منتظر تأیید اپراتور"
+        APPROVED = "approved", "تأیید و تکمیل‌شده"
+        REJECTED = "rejected", "ردشده توسط اپراتور"
+        CANCELLED = "cancelled", "لغو یا منقضی‌شده"
+
+    number = models.CharField("شمارهٔ درخواست کارت‌به‌کارت", max_length=40, unique=True)
+    customer = models.ForeignKey(
+        Customer,
+        on_delete=models.PROTECT,
+        related_name="c2c_submissions",
+        verbose_name="مشتری",
+    )
+    target_kind = models.CharField("نوع تراکنش", max_length=16, choices=TargetKind)
+    order = models.ForeignKey(
+        Order,
+        on_delete=models.PROTECT,
+        related_name="c2c_submissions",
+        verbose_name="سفارش مرتبط",
+        null=True,
+        blank=True,
+    )
+    wallet_topup = models.OneToOneField(
+        WalletTopUp,
+        on_delete=models.PROTECT,
+        related_name="c2c_submission",
+        verbose_name="شارژ کیف‌پول مرتبط",
+        null=True,
+        blank=True,
+    )
+    destination_card = models.ForeignKey(
+        DestinationBankCard,
+        on_delete=models.PROTECT,
+        related_name="submissions",
+        verbose_name="کارت مقصد",
+    )
+    card_number_snapshot = models.CharField("شماره کارت مقصد (ثبت‌شده)", max_length=16)
+    bank_name_snapshot = models.CharField("نام بانک مقصد (ثبت‌شده)", max_length=80)
+    holder_name_snapshot = models.CharField("صاحب کارت مقصد (ثبت‌شده)", max_length=150)
+    sheba_number_snapshot = models.CharField(
+        "شماره شبای مقصد (ثبت‌شده)",
+        max_length=34,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    amount_toman = WholeAmountField(
+        f"مبلغ قابل واریز ({TOMAN_UNIT})",
+        max_digits=18,
+        decimal_places=0,
+    )
+    status = models.CharField(
+        "وضعیت رسید",
+        max_length=20,
+        choices=Status,
+        default=Status.AWAITING_RECEIPT,
+        db_default="awaiting_receipt",
+    )
+    tracking_code = models.CharField(
+        "کد پیگیری / شماره مرجع ارسالی مشتری",
+        max_length=160,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    customer_note = models.CharField(
+        "توضیحات / کپشن رسید مشتری",
+        max_length=600,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    receipt_photo_file_id = models.CharField(
+        "شناسهٔ تصویر رسید در تلگرام (file_id)",
+        max_length=255,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    submitted_at = models.DateTimeField("زمان ارسال رسید", null=True, blank=True)
+    reviewed_at = models.DateTimeField("زمان بررسی اپراتور", null=True, blank=True)
+    reviewed_by_staff = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="reviewed_c2c_submissions",
+        verbose_name="اپراتور بررسی‌کننده (پنل وب)",
+        null=True,
+        blank=True,
+    )
+    reviewed_by_telegram_id = models.BigIntegerField(
+        "شناسهٔ تلگرام ادمین بررسی‌کننده",
+        null=True,
+        blank=True,
+    )
+    rejection_reason = models.CharField(
+        "علت رد پرداخت",
+        max_length=400,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    created_at = models.DateTimeField("زمان ایجاد", auto_now_add=True)
+    updated_at = models.DateTimeField("آخرین تغییر", auto_now=True)
+
+    class Meta:
+        verbose_name = "رسید پرداخت کارت‌به‌کارت"
+        verbose_name_plural = "رسیدهای پرداخت کارت‌به‌کارت"
+        ordering = ("-pk",)
+        permissions = [
+            ("review_card_to_card", "تأیید یا رد رسیدهای پرداخت کارت‌به‌کارت"),
+        ]
+        indexes = [
+            models.Index(fields=["status", "-submitted_at", "-id"], name="orders_c2c_status_idx"),
+            models.Index(fields=["destination_card", "status", "created_at"], name="orders_c2c_card_daily_idx"),
+            models.Index(fields=["customer", "-created_at"], name="orders_c2c_customer_idx"),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(target_kind="order", order__isnull=False, wallet_topup__isnull=True)
+                    | models.Q(target_kind="topup", order__isnull=True, wallet_topup__isnull=False)
+                ),
+                name="orders_c2c_target_xor",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    number__regex=r"\S",
+                    card_number_snapshot__regex=r"^[0-9]{16}$",
+                    bank_name_snapshot__regex=r"\S",
+                    holder_name_snapshot__regex=r"\S",
+                    amount_toman__gt=0,
+                    status__in=["awaiting_receipt", "pending_review", "approved", "rejected", "cancelled"],
+                ),
+                name="orders_c2c_valid_fields",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(status__in=["awaiting_receipt", "rejected", "cancelled"])
+                    | models.Q(tracking_code__regex=r"\S")
+                    | models.Q(receipt_photo_file_id__regex=r"\S")
+                ),
+                name="orders_c2c_receipt_present",
+            ),
+        ]
+
+    @property
+    def formatted_card_snapshot(self) -> str:
+        return format_bank_card_number(self.card_number_snapshot, sep="-")
+
+    @property
+    def spaced_card_snapshot(self) -> str:
+        return format_bank_card_number(self.card_number_snapshot, sep=" ")
+
+    def __str__(self):
+        return f"{self.number} · {self.get_target_kind_display()} ({self.get_status_display()})"

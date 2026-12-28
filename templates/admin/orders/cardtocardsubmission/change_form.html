@@ -1,0 +1,88 @@
+{% extends "admin/change_form.html" %}
+
+{% block after_field_sets %}
+  {{ block.super }}
+  {% if c2c_obj %}
+    <section class="ticket-thread-panel" aria-labelledby="c2c-review-heading">
+      <h2 id="c2c-review-heading">💳 پنل بررسی و تأیید یک‌کلیکه رسید کارت‌به‌کارت</h2>
+      <p class="fin-panel__hint">
+        وضعیت فعلی: <strong>{{ c2c_obj.get_status_display }}</strong>
+        · مبلغ مورد انتظار: <strong>{{ c2c_amount_fmt }}</strong>
+        · کارت مقصد: <strong>{{ c2c_obj.bank_name_snapshot }} ({{ c2c_obj.formatted_card_snapshot }})</strong>
+      </p>
+
+      {% if c2c_obj.tracking_code or c2c_obj.customer_note %}
+        <div style="margin: 12px 0; padding: 12px 14px; border-radius: 8px; background: rgba(15, 118, 110, 0.08); border: 1px solid rgba(15, 118, 110, 0.25);">
+          {% if c2c_obj.tracking_code %}
+            <div style="margin-bottom: 6px;">
+              <strong>🔢 کد پیگیری / مشخصات ارسالی مشتری:</strong>
+              <span>{{ c2c_obj.tracking_code }}</span>
+            </div>
+          {% endif %}
+          {% if c2c_obj.customer_note %}
+            <div>
+              <strong>📝 توضیح / کپشن مشتری:</strong>
+              <pre style="margin: 4px 0 0; white-space: pre-wrap; font-family: inherit;">{{ c2c_obj.customer_note }}</pre>
+            </div>
+          {% endif %}
+        </div>
+      {% endif %}
+
+      {% if c2c_has_photo %}
+        <div style="margin: 14px 0;">
+          <div style="font-weight: 600; margin-bottom: 8px;">🖼️ تصویر رسید ارسالی مشتری در تلگرام:</div>
+          <a href="{{ c2c_photo_url }}" target="_blank" rel="noopener">
+            <img src="{{ c2c_photo_url }}" alt="تصویر رسید کارت‌به‌کارت" style="max-width: 420px; max-height: 560px; border-radius: 10px; border: 1px solid rgba(128,128,128,0.3);">
+          </a>
+        </div>
+      {% endif %}
+
+      {% if can_review_c2c and c2c_is_pending %}
+        <div style="margin-top: 16px;">
+          <button type="submit" form="c2c-approve-form" class="fin-btn fin-btn--primary">
+            ✅ تأیید پرداخت و تکمیل آنی سفارش / شارژ کیف‌پول
+          </button>
+        </div>
+
+        <hr style="margin: 20px 0; opacity: 0.25;">
+
+        <div>
+          <label for="id_c2c_rejection_reason" style="display:block; font-weight:600; margin-bottom:6px;">
+            ❌ رد رسید با ذکر علت (علت واردشده مستقیماً برای مشتری در تلگرام ارسال و رزرو موجودی آزاد می‌شود):
+          </label>
+          <input
+            id="id_c2c_rejection_reason"
+            type="text"
+            name="rejection_reason"
+            form="c2c-reject-form"
+            maxlength="400"
+            required
+            style="width:100%; max-width:680px;"
+            placeholder="مثال: مبلغ واریزی با فاکتور مطابقت ندارد / تصویر رسید ناخوانا است / واریز در حساب بانکی مشاهده نشد"
+          >
+          <div style="margin-top: 10px;">
+            <button type="submit" form="c2c-reject-form" class="fin-btn">
+              ❌ رد پرداخت و اطلاع‌رسانی علت به مشتری
+            </button>
+          </div>
+        </div>
+      {% endif %}
+    </section>
+  {% endif %}
+{% endblock %}
+
+{% block content %}
+  {{ block.super }}
+  {% if c2c_obj and can_review_c2c and c2c_is_pending %}
+    <form id="c2c-approve-form" method="post" action="{{ c2c_review_url }}" style="display:none;">
+      {% csrf_token %}
+      <input type="hidden" name="review_token" value="{{ c2c_review_token }}">
+      <input type="hidden" name="action" value="approve">
+    </form>
+    <form id="c2c-reject-form" method="post" action="{{ c2c_review_url }}" style="display:none;">
+      {% csrf_token %}
+      <input type="hidden" name="review_token" value="{{ c2c_review_token }}">
+      <input type="hidden" name="action" value="reject">
+    </form>
+  {% endif %}
+{% endblock %}

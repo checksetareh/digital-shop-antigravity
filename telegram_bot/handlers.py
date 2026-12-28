@@ -42,6 +42,7 @@ from . import (
     admin_users_vip,
     alert_worker,
     broadcast_worker,
+    card_to_card_bot,
     customer_input_checkout,
     delivery_worker,
     discount_checkout,
@@ -198,6 +199,10 @@ def _read_menu(
     try:
         if search is not None:
             return search_results(*search)
+        if data == "__bot_cards_command__" and owner is not None:
+            if not admin_panel.is_authorized_bot_admin(owner.id):
+                return None
+            return card_to_card_bot.render_admin_c2c_hub()
         if data == "__bot_bulk_command__" and owner is not None:
             if not admin_panel.is_authorized_bot_admin(owner.id):
                 return None
@@ -590,6 +595,8 @@ async def _observe_handler(handler, event, data):
         operation = "bot.discount"
     elif data["handler"].callback in (customer_account_input, quantity_text_input):
         operation = "bot.selection"
+    elif data["handler"].callback in (c2c_buyer_photo_input, c2c_buyer_text_input):
+        operation = "bot.c2c_receipt"
     elif data["handler"].callback is topup_amount_input:
         operation = "bot.wallet_topup"
     elif data["handler"].callback in (ticket_text_input, support_command):
@@ -609,6 +616,7 @@ async def _observe_handler(handler, event, data):
         vip_admin_command,
         users_admin_command,
         bulk_admin_command,
+        cards_admin_command,
         bind_alerts_command,
         admin_alert_text_input,
         admin_join_text_input,
@@ -618,6 +626,7 @@ async def _observe_handler(handler, event, data):
         admin_supplier_text_input,
         admin_users_vip_text_input,
         admin_bulk_text_input,
+        admin_c2c_text_input,
     ):
         operation = "bot.admin"
     elif data["handler"].callback is handle_successful_payment:
@@ -644,6 +653,8 @@ async def _observe_handler(handler, event, data):
             operation = "bot.wallet_topup"
         elif callback.startswith(gateway_checkout.PREFIX):
             operation = "bot.gateway"
+        elif callback.startswith(card_to_card_bot.C2C_PREFIX):
+            operation = "bot.c2c"
         elif callback.startswith(discount_checkout.PREFIX):
             operation = "bot.discount"
         elif callback.startswith((customer_input_checkout.PREFIX, quantity_checkout.PREFIX)):
@@ -675,6 +686,8 @@ def _clear_all_pending_inputs_for_chat(bot_id: int, chat_id: int) -> None:
     admin_suppliers.clear_pending_input(bot_id, chat_id)
     admin_users_vip.clear_pending_input(bot_id, chat_id)
     admin_bulk.clear_pending_input(bot_id, chat_id)
+    card_to_card_bot.clear_pending_buyer_receipt(bot_id, chat_id)
+    card_to_card_bot.clear_pending_admin_input(bot_id, chat_id)
 
 
 def _clear_all_pending_inputs(message: Message) -> None:
@@ -942,6 +955,17 @@ async def bulk_admin_command(message: Message, menu_reader):
         return
     _clear_all_pending_inputs(message)
     menu = await menu_reader("__bot_bulk_command__", owner=message.from_user)
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
+async def cards_admin_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    _clear_all_pending_inputs(message)
+    menu = await menu_reader("__bot_cards_command__", owner=message.from_user)
     if menu is None:
         await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
         return
@@ -1281,6 +1305,16 @@ async def _flush_one_delivery_safe(bot) -> None:
         await sync_to_async(connections.close_all)()
 
 
+async def _flush_ready_deliveries_safe(bot, *, max_batch: int = 10) -> None:
+    try:
+        for _ in range(max_batch):
+            worked = await delivery_worker.process_one(bot)
+            if not worked:
+                break
+    finally:
+        await sync_to_async(connections.close_all)()
+
+
 async def pending_admin_manual_input(message: Message):
     if not _own_private_chat(message, message.from_user):
         return False
@@ -1389,6 +1423,96 @@ async def admin_bulk_text_input(message: Message, bulk_input_target, menu_reader
     await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
 
 
+async def pending_buyer_c2c_receipt(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    if message.text and message.text.strip().startswith("/"):
+        return False
+    pending = cache.get(card_to_card_bot.pending_buyer_receipt_key(message.bot.id, message.chat.id))
+    return {"c2c_receipt_target": pending} if pending else False
+
+
+async def c2c_buyer_photo_input(message: Message, c2c_receipt_target):
+    if not await _enforce_private_join_gate_for_message(message, resume_key="home"):
+        return
+    if not message.photo:
+        return
+    target_message_id = c2c_receipt_target[0]
+    photo_file_id = message.photo[-1].file_id
+    caption = (message.caption or "").strip()
+    menu, submitted = await asyncio.to_thread(
+        card_to_card_bot.apply_buyer_c2c_receipt_sync,
+        pending_state=c2c_receipt_target,
+        user=message.from_user,
+        bot_id=message.bot.id,
+        chat_id=message.chat.id,
+        tracking_code=caption[:160],
+        photo_file_id=photo_file_id,
+        customer_note=caption,
+    )
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+    if submitted is not None:
+        await card_to_card_bot.notify_operators_of_c2c_submission(message.bot, submitted)
+
+
+async def c2c_buyer_text_input(message: Message, c2c_receipt_target):
+    if not await _enforce_private_join_gate_for_message(message, resume_key="home"):
+        return
+    target_message_id = c2c_receipt_target[0]
+    raw_text = (message.text or "").strip()
+    menu, submitted = await asyncio.to_thread(
+        card_to_card_bot.apply_buyer_c2c_receipt_sync,
+        pending_state=c2c_receipt_target,
+        user=message.from_user,
+        bot_id=message.bot.id,
+        chat_id=message.chat.id,
+        tracking_code=raw_text,
+        photo_file_id="",
+        customer_note="",
+    )
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+    if submitted is not None:
+        await card_to_card_bot.notify_operators_of_c2c_submission(message.bot, submitted)
+
+
+async def pending_admin_c2c_input(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    if message.text and message.text.strip().startswith("/"):
+        return False
+    pending = cache.get(card_to_card_bot.pending_admin_input_key(message.bot.id, message.chat.id))
+    return {"admin_c2c_target": pending} if pending else False
+
+
+async def admin_c2c_text_input(message: Message, admin_c2c_target):
+    if not await _is_bot_admin_async(message.from_user.id):
+        card_to_card_bot.clear_pending_admin_input(message.bot.id, message.chat.id)
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    outcome = await asyncio.to_thread(
+        card_to_card_bot.apply_typed_admin_c2c_input_sync,
+        message.text or "",
+        pending_state=admin_c2c_target,
+        telegram_id=message.from_user.id,
+        bot_id=message.bot.id,
+        chat_id=message.chat.id,
+    )
+    target_msg_id = outcome["target_msg_id"]
+    menu = outcome["menu"]
+    await _edit_menu(message.bot, message.chat.id, target_msg_id, menu)
+    source_photo_id = outcome.get("source_photo_msg_id") or 0
+    if source_photo_id > 0 and outcome.get("photo_rejected_caption"):
+        await _edit_caption(
+            message.bot,
+            message.chat.id,
+            source_photo_id,
+            outcome["photo_rejected_caption"],
+            InlineKeyboardMarkup(inline_keyboard=[]),
+        )
+    if outcome.get("flush_customer_notifs"):
+        await broadcast_worker.flush_customer_notifications(message.bot)
+
+
 def _button_in_message(message, data):
     return bool(message.reply_markup and any(
         button.callback_data == data for row in message.reply_markup.inline_keyboard for button in row
@@ -1416,11 +1540,15 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
     qty_page = data.startswith(quantity_checkout.PREFIX)
     cust_input_page = data.startswith(customer_input_checkout.PREFIX)
     gateway_page = data.startswith(gateway_checkout.PREFIX)
+    c2c_buyer_page = data.startswith(card_to_card_bot.C2C_PREFIX)
     topup_page = data.startswith(wallet_topup.PREFIX)
     support_page = data.startswith(support_tickets.PREFIX)
     join_page = data.startswith(forced_join.JOIN_PREFIX)
     topup_io_page = data.startswith((
-        wallet_topup.PAY_TOMAN_PREFIX, wallet_topup.PAY_STARS_PREFIX, wallet_topup.CHECK_PREFIX,
+        wallet_topup.PAY_TOMAN_PREFIX,
+        wallet_topup.PAY_STARS_PREFIX,
+        wallet_topup.PAY_C2C_PREFIX,
+        wallet_topup.CHECK_PREFIX,
     ))
     admin_page = data.startswith(admin_panel.PREFIX)
     notice = None
@@ -1434,6 +1562,8 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         notice = support_tickets.PRIVATE_NOTICE
     elif topup_page and not _own_private_chat(message, query.from_user):
         notice = wallet_topup.PRIVATE_NOTICE
+    elif c2c_buyer_page and not _own_private_chat(message, query.from_user):
+        notice = card_to_card_bot.PRIVATE_NOTICE
     elif gateway_page and not _own_private_chat(message, query.from_user):
         notice = gateway_checkout.PRIVATE_NOTICE
     elif discount_page and not _own_private_chat(message, query.from_user):
@@ -1452,8 +1582,17 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         notice = PRIVATE_SEARCH_NOTICE
 
     if notice is None and isinstance(message, Message) and _own_private_chat(message, query.from_user):
+        if data.startswith(card_to_card_bot.ADMIN_C2C_PREFIX):
+            await _handle_admin_c2c_callback(query, message, data)
+            return
+
         payment_status_inquiry = data.startswith(
-            (gateway_checkout.CHECK_PREFIX, wallet_topup.CHECK_PREFIX, zibal_checkout.PREFIX)
+            (
+                gateway_checkout.CHECK_PREFIX,
+                wallet_topup.CHECK_PREFIX,
+                card_to_card_bot.C2C_CHECK_PREFIX,
+                zibal_checkout.PREFIX,
+            )
         )
         if not admin_page and not payment_status_inquiry:
             ban_text = await _get_ban_notice_async(query.from_user.id)
@@ -1531,6 +1670,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         if data.startswith((
             zibal_checkout.PREFIX, wallet_checkout.PREFIX, discount_checkout.PREFIX,
             quantity_checkout.PREFIX, customer_input_checkout.PREFIX, gateway_checkout.PREFIX,
+            card_to_card_bot.C2C_PREFIX,
             wallet_topup.PREFIX, support_tickets.PREFIX, admin_panel.PREFIX, forced_join.JOIN_PREFIX,
         )):
             return
@@ -1565,7 +1705,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
     ):
         sandbox = zibal_checkout.SandboxMenu(query.bot.id, query.from_user.id, message.message_id, message.date)
         lock = sandbox_locks.setdefault(query.from_user.id, asyncio.Lock())
-    if (wallet_page or gateway_page or topup_page) and acknowledged and _own_private_chat(message, query.from_user) and not query.from_user.is_bot:
+    if (wallet_page or gateway_page or topup_page or c2c_buyer_page) and acknowledged and _own_private_chat(message, query.from_user) and not query.from_user.is_bot:
         lock = wallet_locks.setdefault(query.from_user.id, asyncio.Lock())
     # Keep Back/Home behind an in-flight checkout edit for this tester.
     async with lock if lock is not None else nullcontext():
@@ -1576,6 +1716,17 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
             return
         if gateway_page:
             await _handle_gateway_navigation(query, message, data)
+            return
+        if c2c_buyer_page:
+            menu = await asyncio.to_thread(
+                card_to_card_bot.handle_buyer_c2c_callback_sync,
+                data,
+                user=query.from_user,
+                bot_id=query.bot.id,
+                chat_id=message.chat.id,
+                message_id=message.message_id,
+            )
+            await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
             return
         if topup_io_page:
             await _handle_topup_payment_navigation(query, message, data)
@@ -1624,6 +1775,21 @@ async def _handle_gateway_navigation(query: CallbackQuery, message: Message, dat
             )
         else:
             await _edit_menu(query.bot, message.chat.id, message.message_id, outcome)
+        return
+
+    if data.startswith(gateway_checkout.C2C_ORDER_PREFIX):
+        saved_back = cache.get(gateway_checkout._back_key(query.bot.id, query.from_user.id, message.message_id))
+        back_cb = saved_back if isinstance(saved_back, str) and saved_back else HOME
+        menu = await asyncio.to_thread(
+            card_to_card_bot.prepare_order_c2c_checkout_sync,
+            data,
+            user=query.from_user,
+            bot_id=query.bot.id,
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            back_callback=back_cb,
+        )
+        await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
         return
 
     if data.startswith(gateway_checkout.CHECK_PREFIX):
@@ -1681,6 +1847,20 @@ async def _handle_topup_payment_navigation(query: CallbackQuery, message: Messag
             )
         else:
             await _edit_menu(query.bot, message.chat.id, message.message_id, outcome)
+        return
+
+    if data.startswith(wallet_topup.PAY_C2C_PREFIX):
+        back_cb = wallet_topup.get_return_target(query.bot.id, query.from_user.id, message.message_id)
+        menu = await asyncio.to_thread(
+            card_to_card_bot.prepare_topup_c2c_sync,
+            data,
+            user=query.from_user,
+            bot_id=query.bot.id,
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            back_callback=back_cb,
+        )
+        await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
         return
 
     if data.startswith(wallet_topup.CHECK_PREFIX):
@@ -1819,6 +1999,14 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
             (pending_bk and pending_bk[1] == message.message_id) or data.startswith(all_prompt_starters)
         ):
             admin_bulk.clear_pending_input(query.bot.id, message.chat.id)
+        pending_c2c_b = cache.get(card_to_card_bot.pending_buyer_receipt_key(query.bot.id, message.chat.id))
+        if not data.startswith(card_to_card_bot.C2C_ASK_PREFIX) and (
+            (pending_c2c_b and pending_c2c_b[0] == message.message_id) or data.startswith(all_prompt_starters)
+        ):
+            card_to_card_bot.clear_pending_buyer_receipt(query.bot.id, message.chat.id)
+        pending_c2c_a = cache.get(card_to_card_bot.pending_admin_input_key(query.bot.id, message.chat.id))
+        if (pending_c2c_a and pending_c2c_a[1] == message.message_id) or data.startswith(all_prompt_starters):
+            card_to_card_bot.clear_pending_admin_input(query.bot.id, message.chat.id)
     if data == SEARCH or data.startswith(SEARCH_FROM):
         _clear_all_pending_inputs_for_chat(query.bot.id, message.chat.id)
         back = search_back(data)
@@ -1894,6 +2082,99 @@ async def _prepare_summary(query, menu, sandbox):
     return summary
 
 
+async def _edit_caption(bot, chat_id, message_id, caption: str, markup: InlineKeyboardMarkup | None = None):
+    try:
+        await bot.edit_message_caption(
+            chat_id=chat_id,
+            message_id=message_id,
+            caption=caption[:1024],
+            reply_markup=markup,
+            parse_mode=None,
+        )
+    except TelegramBadRequest as exc:
+        detail = exc.message.lower()
+        if not any(reason in detail for reason in (
+            "message is not modified",
+            "message to edit not found",
+            "message can't be edited",
+        )):
+            raise
+
+
+async def _handle_admin_c2c_callback(query: CallbackQuery, message: Message, data: str):
+    if not await _is_bot_admin_async(query.from_user.id):
+        await _safe_answer_callback(query, text=admin_panel.DENIED_NOTICE, show_alert=True)
+        return
+
+    admin_panel._clear_admin_subpanel_inputs(query.bot.id, message.chat.id, keep="c2c")
+    is_photo = bool(getattr(message, "photo", None))
+    outcome = await asyncio.to_thread(
+        card_to_card_bot.handle_admin_c2c_callback_sync,
+        data,
+        telegram_id=query.from_user.id,
+        bot_id=query.bot.id,
+        chat_id=message.chat.id,
+        message_id=message.message_id,
+        is_photo_message=is_photo,
+    )
+
+    toast = outcome.get("toast")
+    show_alert = bool(outcome.get("alert", False))
+    await _safe_answer_callback(query, text=toast, show_alert=show_alert)
+
+    if outcome.get("send_photo"):
+        try:
+            await query.bot.send_photo(
+                chat_id=message.chat.id,
+                photo=outcome["send_photo"],
+                caption=outcome.get("photo_caption", "")[:1024],
+                reply_markup=outcome.get("photo_markup"),
+                parse_mode=None,
+            )
+        except TelegramBadRequest:
+            pass
+        return
+
+    if outcome.get("send_reject_prompt_for"):
+        sub_id = outcome["send_reject_prompt_for"]
+        cancel_mk = InlineKeyboardMarkup(
+            inline_keyboard=[[
+                InlineKeyboardButton(
+                    text="↩️ انصراف",
+                    callback_data=f"{card_to_card_bot.SUB_VIEW_PREFIX}{sub_id}",
+                )
+            ]]
+        )
+        sent = await query.bot.send_message(
+            chat_id=message.chat.id,
+            text=outcome["prompt_text"],
+            reply_markup=cancel_mk,
+            parse_mode=None,
+        )
+        cache.set(
+            card_to_card_bot.pending_admin_input_key(query.bot.id, message.chat.id),
+            ("reject_reason", sent.message_id, sub_id, outcome.get("source_photo_msg_id", 0)),
+            card_to_card_bot.STATE_TTL,
+        )
+        return
+
+    menu = outcome.get("menu")
+    if menu is not None:
+        if is_photo:
+            await _edit_caption(query.bot, message.chat.id, message.message_id, menu.text, menu.markup)
+        else:
+            await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+
+    if outcome.get("flush_delivery"):
+        await _flush_ready_deliveries_safe(query.bot)
+    if outcome.get("flush_supplier"):
+        await supplier_worker.flush_supplier_jobs(query.bot)
+    if outcome.get("flush_customer_notifs"):
+        await broadcast_worker.flush_customer_notifications(query.bot)
+    if outcome.get("flush_alerts"):
+        await alert_worker.flush_admin_alerts(query.bot)
+
+
 async def _edit_menu(bot, chat_id, message_id, menu):
     try:
         await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=menu.text,
@@ -1951,12 +2232,15 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(vip_admin_command, Command("vip"))
     dispatcher.message.register(users_admin_command, Command("users"))
     dispatcher.message.register(bulk_admin_command, Command("bulk"))
+    dispatcher.message.register(cards_admin_command, Command("cards", "c2c"))
     dispatcher.message.register(bind_alerts_command, Command("bind_alerts", "set_alert_group"))
+    dispatcher.message.register(c2c_buyer_photo_input, F.photo, pending_buyer_c2c_receipt)
     dispatcher.message.register(search_input, F.text, pending_search)
     dispatcher.message.register(coupon_input, F.text, pending_coupon)
     dispatcher.message.register(quantity_text_input, F.text, pending_quantity_input)
     dispatcher.message.register(customer_account_input, F.text, pending_customer_account_input)
     dispatcher.message.register(topup_amount_input, F.text, pending_topup_amount)
+    dispatcher.message.register(c2c_buyer_text_input, F.text, pending_buyer_c2c_receipt)
     dispatcher.message.register(ticket_text_input, F.text, pending_ticket_input)
     dispatcher.message.register(admin_alert_text_input, F.text, pending_admin_alert_input)
     dispatcher.message.register(admin_join_text_input, F.text, pending_admin_join_input)
@@ -1966,5 +2250,6 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(admin_supplier_text_input, F.text, pending_admin_supplier_input)
     dispatcher.message.register(admin_users_vip_text_input, F.text, pending_admin_users_vip_input)
     dispatcher.message.register(admin_bulk_text_input, F.text, pending_admin_bulk_input)
+    dispatcher.message.register(admin_c2c_text_input, F.text, pending_admin_c2c_input)
     dispatcher.callback_query.register(navigate, F.data.startswith(("catalog:", CATEGORY_SELECTION_PREFIX, SEARCH_SELECTION_PREFIX)))
     return dispatcher

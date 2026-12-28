@@ -37,7 +37,7 @@ from .gateways import (
     has_active_toman_gateway,
 )
 from .alerts import enqueue_wallet_topup_alert
-from .models import CreditEntry, Customer, PaymentAttempt, PaymentGatewaySettings, WalletTopUp
+from .models import CreditEntry, Customer, DestinationBankCard, PaymentAttempt, PaymentGatewaySettings, WalletTopUp
 from .payment_adapters import CreationRejected, CreationUncertain, quote_amount
 from .wallet import WalletDisabled, confirmed_toman_balance
 
@@ -59,6 +59,7 @@ _PROVIDER_FA = {
     "zibal": "درگاه زیبال",
     "zarinpal": "درگاه زرین‌پال",
     "telegram_stars": "Telegram Stars",
+    "card_to_card": "کارت‌به‌کارت بانکی",
 }
 
 
@@ -82,11 +83,27 @@ def can_topup_with_stars(cfg: GatewayRuntimeConfig | None = None) -> bool:
     return bool(cfg.stars_enabled and cfg.toman_per_star and cfg.toman_per_star >= 1)
 
 
+def can_topup_with_card_to_card(
+    credit_toman: int | Decimal = MIN_TOPUP_TOMAN,
+    cfg: GatewayRuntimeConfig | None = None,
+) -> bool:
+    cfg = get_gateway_runtime_config() if cfg is None else cfg
+    if not cfg.card_to_card_enabled:
+        return False
+    from .card_to_card import has_eligible_card_to_card_card
+
+    return has_eligible_card_to_card_card(credit_toman, cfg=cfg)
+
+
 def can_topup_wallet(cfg: GatewayRuntimeConfig | None = None) -> bool:
     if not get_storefront_config().store_credit_enabled:
         return False
     cfg = get_gateway_runtime_config() if cfg is None else cfg
-    return has_active_toman_gateway(cfg) or can_topup_with_stars(cfg)
+    return (
+        has_active_toman_gateway(cfg)
+        or can_topup_with_stars(cfg)
+        or (cfg.card_to_card_enabled and DestinationBankCard.objects.active().exists())
+    )
 
 
 def compute_topup_stars_amount(credit_toman: int | Decimal, cfg: GatewayRuntimeConfig | None = None) -> int | None:

@@ -12,6 +12,7 @@ from django.utils import timezone
 
 from catalog.models import TOMAN_UNIT
 from orders.discounts import DiscountQuote
+from orders.card_to_card import has_eligible_card_to_card_card
 from orders.gateways import (
     adapter_for_web_attempt,
     compute_plan_stars_price,
@@ -50,6 +51,7 @@ from .catalog import (
 PREFIX = "catalog:g:"
 TOMAN_PREFIX = PREFIX + "t:"
 STARS_PREFIX = PREFIX + "s:"
+C2C_ORDER_PREFIX = PREFIX + "c2c:"
 CHECK_PREFIX = PREFIX + "c:"
 PRIVATE_NOTICE = "پرداخت سفارش فقط در گفت‌وگوی خصوصی خودتان با ربات امکان‌پذیر است."
 STALE_NOTICE = "این دکمهٔ پرداخت منقضی شده است. پلن مورد نظر را دوباره از ویترین باز کنید."
@@ -142,6 +144,10 @@ def attach_gateway_options(
     if stars_amount is not None:
         stars_label = f"⭐ پرداخت با استارز ({_number(stars_amount)} ⭐)"
         gateway_rows.append([InlineKeyboardButton(text=stars_label, callback_data=f"{STARS_PREFIX}{packed}")])
+
+    if has_eligible_card_to_card_card(effective_price, cfg=cfg):
+        c2c_label = f"💳 پرداخت کارت‌به‌کارت ({_number(effective_price)} {TOMAN_UNIT})"
+        gateway_rows.append([InlineKeyboardButton(text=c2c_label, callback_data=f"{C2C_ORDER_PREFIX}{packed}")])
 
     if not gateway_rows:
         return menu

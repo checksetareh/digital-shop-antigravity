@@ -350,6 +350,7 @@ def build_financial_dashboard_report(window: ReportWindow) -> FinancialDashboard
 
     zibal_ord = receipt_by_provider.get("zibal")
     zarinpal_ord = receipt_by_provider.get("zarinpal")
+    c2c_ord = receipt_by_provider.get("card_to_card")
     stars_ord = receipt_by_provider.get("telegram_stars")
     unscoped_ord = receipt_by_provider.get("")
 
@@ -357,6 +358,8 @@ def build_financial_dashboard_report(window: ReportWindow) -> FinancialDashboard
     zibal_ord_toman = zibal_ord["order_toman"] if zibal_ord else _ZERO
     zarinpal_ord_cnt = zarinpal_ord["orders_count"] if zarinpal_ord else 0
     zarinpal_ord_toman = zarinpal_ord["order_toman"] if zarinpal_ord else _ZERO
+    c2c_ord_cnt = c2c_ord["orders_count"] if c2c_ord else 0
+    c2c_ord_toman = c2c_ord["order_toman"] if c2c_ord else _ZERO
     stars_ord_cnt = stars_ord["orders_count"] if stars_ord else 0
     stars_ord_toman = stars_ord["order_toman"] if stars_ord else _ZERO
     stars_ord_xtr = Decimal(int(stars_ord["settled_native"])) if stars_ord else _ZERO
@@ -367,13 +370,13 @@ def build_financial_dashboard_report(window: ReportWindow) -> FinancialDashboard
     # Legacy/simulated orders have provider="" without a wallet CreditEntry; avoid double-counting wallet orders!
     other_paid_toman = max(
         _ZERO,
-        billed_total - (zibal_ord_toman + zarinpal_ord_toman + stars_ord_toman + wallet_ord_toman),
+        billed_total - (zibal_ord_toman + zarinpal_ord_toman + c2c_ord_toman + stars_ord_toman + wallet_ord_toman),
     )
     free_cnt = sales_agg["free_count"]
     other_cnt = max(
         0,
         sales_agg["confirmed_toman_count"]
-        - (zibal_ord_cnt + zarinpal_ord_cnt + stars_ord_cnt + wallet_ord_cnt + free_cnt),
+        - (zibal_ord_cnt + zarinpal_ord_cnt + c2c_ord_cnt + stars_ord_cnt + wallet_ord_cnt + free_cnt),
     )
 
     sales_by_method = [
@@ -394,6 +397,15 @@ def build_financial_dashboard_report(window: ReportWindow) -> FinancialDashboard
             settled_native=Decimal(int(zarinpal_ord["settled_native"])) if zarinpal_ord else _ZERO,
             native_unit="ریال",
             share_percent=_pct(zarinpal_ord_toman, billed_total),
+        ),
+        SalesMethodRow(
+            key="card_to_card",
+            label="کارت‌به‌کارت بانکی (تأیید اپراتور)",
+            orders_count=c2c_ord_cnt,
+            order_toman=c2c_ord_toman,
+            settled_native=Decimal(int(c2c_ord["settled_native"])) if c2c_ord else _ZERO,
+            native_unit=TOMAN_UNIT,
+            share_percent=_pct(c2c_ord_toman, billed_total),
         ),
         SalesMethodRow(
             key="telegram_stars",
@@ -430,7 +442,7 @@ def build_financial_dashboard_report(window: ReportWindow) -> FinancialDashboard
         for row in PaymentReceipt.objects.filter(
             _range_q("settled_at", window),
             outcome=PaymentReceipt.Outcome.APPLIED,
-            provider__in=("zibal", "zarinpal", "telegram_stars"),
+            provider__in=("zibal", "zarinpal", "card_to_card", "telegram_stars"),
             unit=TOMAN_UNIT,
         )
         .values("provider")
@@ -448,7 +460,7 @@ def build_financial_dashboard_report(window: ReportWindow) -> FinancialDashboard
             _range_q("settled_at", window),
             status=WalletTopUp.Status.CONFIRMED,
             credit_unit=TOMAN_UNIT,
-            provider__in=("zibal", "zarinpal", "telegram_stars"),
+            provider__in=("zibal", "zarinpal", "card_to_card", "telegram_stars"),
         )
         .values("provider")
         .annotate(
@@ -483,12 +495,14 @@ def build_financial_dashboard_report(window: ReportWindow) -> FinancialDashboard
 
     raw_zibal = _build_inflow("zibal", "درگاه آنلاین زیبال", "ریال")
     raw_zarinpal = _build_inflow("zarinpal", "درگاه آنلاین زرین‌پال", "ریال")
+    raw_c2c = _build_inflow("card_to_card", "کارت‌به‌کارت بانکی (تأیید اپراتور)", TOMAN_UNIT)
     raw_stars = _build_inflow("telegram_stars", "تلگرام استارز (Telegram Stars)", "XTR")
 
-    online_toman_pool = raw_zibal["total_toman"] + raw_zarinpal["total_toman"]
+    online_toman_pool = raw_zibal["total_toman"] + raw_zarinpal["total_toman"] + raw_c2c["total_toman"]
     gateway_inflows = [
         GatewayInflowRow(**raw_zibal, toman_share_percent=_pct(raw_zibal["total_toman"], online_toman_pool)),
         GatewayInflowRow(**raw_zarinpal, toman_share_percent=_pct(raw_zarinpal["total_toman"], online_toman_pool)),
+        GatewayInflowRow(**raw_c2c, toman_share_percent=_pct(raw_c2c["total_toman"], online_toman_pool)),
         GatewayInflowRow(**raw_stars, toman_share_percent=0),
     ]
     total_external_toman_inflow = online_toman_pool

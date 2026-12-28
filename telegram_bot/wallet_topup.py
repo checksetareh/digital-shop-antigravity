@@ -20,6 +20,7 @@ from orders.wallet_topups import (
     MIN_TOPUP_TOMAN,
     PRESET_TOPUP_AMOUNTS,
     can_topup_wallet,
+    can_topup_with_card_to_card,
     can_topup_with_stars,
     clean_topup_toman_amount,
     compute_topup_stars_amount,
@@ -51,6 +52,7 @@ CUSTOM_CALLBACK = PREFIX + "custom"
 AMOUNT_PREFIX = PREFIX + "amt:"
 PAY_TOMAN_PREFIX = PREFIX + "payt:"
 PAY_STARS_PREFIX = PREFIX + "pays:"
+PAY_C2C_PREFIX = PREFIX + "payc:"
 CHECK_PREFIX = PREFIX + "chk:"
 
 PRIVATE_NOTICE = "شارژ کیف‌پول فقط در گفت‌وگوی خصوصی خودتان با ربات امکان‌پذیر است."
@@ -151,7 +153,8 @@ def render_topup_channel_menu(
     cfg = get_gateway_runtime_config()
     toman_ready = has_active_toman_gateway(cfg)
     stars_amount = compute_topup_stars_amount(amount, cfg)
-    if not get_storefront_config().store_credit_enabled or (not toman_ready and stars_amount is None):
+    c2c_ready = can_topup_with_card_to_card(amount, cfg)
+    if not get_storefront_config().store_credit_enabled or (not toman_ready and stars_amount is None and not c2c_ready):
         return render_zibal_notice("شارژ آنلاین کیف‌پول در حال حاضر فعال نیست.", back_callback)
 
     after_balance = balance + amount
@@ -177,6 +180,13 @@ def render_topup_channel_menu(
             InlineKeyboardButton(
                 text=f"⭐ پرداخت با استارز ({_number(stars_amount)} ⭐)",
                 callback_data=f"{PAY_STARS_PREFIX}{encoded_amt}",
+            )
+        ])
+    if c2c_ready:
+        rows.append([
+            InlineKeyboardButton(
+                text=f"💳 کارت‌به‌کارت بانکی ({_number(amount)} {TOMAN_UNIT})",
+                callback_data=f"{PAY_C2C_PREFIX}{encoded_amt}",
             )
         ])
     rows.append([InlineKeyboardButton(text="🔄 تغییر مبلغ شارژ", callback_data=CHANGE_AMOUNT_CALLBACK)])

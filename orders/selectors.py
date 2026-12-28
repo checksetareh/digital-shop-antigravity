@@ -7,7 +7,7 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from catalog.models import TOMAN_UNIT
-from .models import CreditEntry, Customer, Order, OrderSettlement, PaymentAttempt, PaymentReceipt
+from .models import CardToCardSubmission, CreditEntry, Customer, Order, OrderSettlement, PaymentAttempt, PaymentReceipt
 from .vip import customer_net_confirmed_spend_subquery
 
 
@@ -18,7 +18,11 @@ def due_reservations():
 
 
 def financial_review_order_ids():
-    unknown = Order.objects.filter(payment_unknown=True).values_list("pk", flat=True)
+    unknown = (
+        Order.objects.filter(payment_unknown=True)
+        .exclude(c2c_submissions__status=CardToCardSubmission.Status.PENDING_REVIEW)
+        .values_list("pk", flat=True)
+    )
     flagged = PaymentReceipt.objects.filter(outcome=PaymentReceipt.Outcome.REVIEW).values_list("order_id", flat=True)
     attempts = PaymentAttempt.objects.filter(
         status__in=[PaymentAttempt.Status.REVIEW, PaymentAttempt.Status.CONFIRMED],

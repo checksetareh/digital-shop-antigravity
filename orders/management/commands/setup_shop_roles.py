@@ -48,6 +48,8 @@ class Command(BaseCommand):
                 "orders.fulfill_manual_order",
                 "orders.view_supplierfulfillmentjob",
                 "orders.retry_supplier_order",
+                "orders.view_destinationbankcard",
+                "orders.view_cardtocardsubmission",
             },
             CATALOG: catalog_read | catalog_write | {
                 "catalog.delete_requiredjointarget",
@@ -82,6 +84,8 @@ class Command(BaseCommand):
                 "orders.view_paymentattempt", "orders.view_wallettopup", "orders.view_customer",
                 "orders.view_creditentry", "orders.add_creditentry", "orders.view_paymentgatewaysettings",
                 "orders.add_paymentgatewaysettings", "orders.change_paymentgatewaysettings",
+                "orders.view_destinationbankcard", "orders.add_destinationbankcard", "orders.change_destinationbankcard",
+                "orders.view_cardtocardsubmission", "orders.review_card_to_card",
             },
         }
         permissions = {

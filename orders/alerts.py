@@ -34,6 +34,7 @@ _PROVIDER_LABELS = {
     "zibal": "درگاه آنلاین زیبال",
     "zarinpal": "درگاه آنلاین زرین‌پال",
     "telegram_stars": "تلگرام استارز (Telegram Stars)",
+    "card_to_card": "کارت‌به‌کارت بانکی (تأیید اپراتور)",
 }
 
 

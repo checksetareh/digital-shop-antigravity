@@ -50,6 +50,9 @@ class GatewayRuntimeConfig:
     stars_enabled: bool
     toman_per_star: int
     public_base_url: str
+    card_to_card_enabled: bool = False
+    card_to_card_rotation_mode: str = PaymentGatewaySettings.CardRotationMode.ROUND_ROBIN
+    card_to_card_instructions: str = ""
 
 
 def get_gateway_runtime_config() -> GatewayRuntimeConfig:
@@ -63,6 +66,9 @@ def get_gateway_runtime_config() -> GatewayRuntimeConfig:
             stars_enabled=False,
             toman_per_star=0,
             public_base_url=settings.PAYMENT_PUBLIC_BASE_URL,
+            card_to_card_enabled=False,
+            card_to_card_rotation_mode=PaymentGatewaySettings.CardRotationMode.ROUND_ROBIN,
+            card_to_card_instructions="",
         )
     return GatewayRuntimeConfig(
         zibal_enabled=row.zibal_enabled,
@@ -72,12 +78,15 @@ def get_gateway_runtime_config() -> GatewayRuntimeConfig:
         stars_enabled=row.stars_enabled,
         toman_per_star=row.toman_per_star,
         public_base_url=(row.public_base_url or "").strip().rstrip("/") or settings.PAYMENT_PUBLIC_BASE_URL,
+        card_to_card_enabled=row.card_to_card_enabled,
+        card_to_card_rotation_mode=row.card_to_card_rotation_mode,
+        card_to_card_instructions=(row.card_to_card_instructions or "").strip(),
     )
 
 
 @transaction.atomic
 def toggle_gateway_flag(flag_name: str) -> PaymentGatewaySettings:
-    allowed = {"zibal_enabled", "zarinpal_enabled", "stars_enabled"}
+    allowed = {"zibal_enabled", "zarinpal_enabled", "stars_enabled", "card_to_card_enabled"}
     if flag_name not in allowed:
         raise ValidationError("گزینهٔ درگاه معتبر نیست.")
     obj, _ = PaymentGatewaySettings.objects.select_for_update().get_or_create(pk=1)
