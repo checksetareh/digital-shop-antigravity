@@ -41,7 +41,16 @@ def archive_categories(categories: CategoryQuerySet) -> int:
 
 def restore_categories(categories: CategoryQuerySet) -> int:
     """Restore categories while preserving each child's independent state."""
-    return categories.restore()
+    cat_ids = list(categories.values_list("pk", flat=True))
+    restored = categories.restore()
+    if restored and cat_ids:
+        from .models import ProductPlan
+        from orders.waitlist import dispatch_back_in_stock_alerts_for_plans
+
+        plan_ids = list(ProductPlan.objects.sellable().filter(product__category_id__in=cat_ids).values_list("pk", flat=True))
+        if plan_ids:
+            dispatch_back_in_stock_alerts_for_plans(plan_ids)
+    return restored
 
 
 def archive_products(products: ProductQuerySet) -> int:
@@ -50,7 +59,16 @@ def archive_products(products: ProductQuerySet) -> int:
 
 
 def restore_products(products: ProductQuerySet) -> int:
-    return products.restore()
+    prod_ids = list(products.values_list("pk", flat=True))
+    restored = products.restore()
+    if restored and prod_ids:
+        from .models import ProductPlan
+        from orders.waitlist import dispatch_back_in_stock_alerts_for_plans
+
+        plan_ids = list(ProductPlan.objects.sellable().filter(product_id__in=prod_ids).values_list("pk", flat=True))
+        if plan_ids:
+            dispatch_back_in_stock_alerts_for_plans(plan_ids)
+    return restored
 
 
 def archive_plans(plans: ProductPlanQuerySet) -> int:
@@ -58,7 +76,13 @@ def archive_plans(plans: ProductPlanQuerySet) -> int:
 
 
 def restore_plans(plans: ProductPlanQuerySet) -> int:
-    return plans.restore()
+    plan_ids = list(plans.values_list("pk", flat=True))
+    restored = plans.restore()
+    if restored and plan_ids:
+        from orders.waitlist import dispatch_back_in_stock_alerts_for_plans
+
+        dispatch_back_in_stock_alerts_for_plans(plan_ids)
+    return restored
 
 
 def archive_buttons(buttons: CatalogQuerySet) -> int:

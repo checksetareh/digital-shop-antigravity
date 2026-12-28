@@ -57,6 +57,7 @@ from .models import (
     PaymentAttempt,
     PaymentGatewaySettings,
     PaymentReceipt,
+    StockWaitlistEntry,
     SupplierFulfillmentJob,
     SupportMessage,
     SupportNotification,
@@ -83,6 +84,7 @@ from .vip import (
     unban_customer,
 )
 from .wallet import adjust_customer_credit, confirmed_toman_balance
+from .waitlist import dispatch_back_in_stock_alerts_for_plans
 
 
 def display_amount(value):
@@ -2538,4 +2540,92 @@ class CardToCardSubmissionAdmin(admin.ModelAdmin):
             self.message_user(request, " ".join(exc.messages), level=messages.ERROR)
 
         return redirect(detail_url)
+
+
+@admin.register(StockWaitlistEntry)
+class StockWaitlistEntryAdmin(admin.ModelAdmin):
+    list_display = ("id", "status_badge", "customer_link", "plan_display", "created_at", "notified_at")
+    list_filter = ("status", "plan__product")
+    list_select_related = ("customer", "plan__product")
+    search_fields = (
+        "customer__display_name",
+        "customer__username",
+        "customer__telegram_id__exact",
+        "plan__name",
+        "plan__product__name",
+    )
+    ordering = ("-created_at", "-pk")
+    list_per_page = 50
+    show_full_result_count = False
+    actions = ("notify_ready_waitlist_entries", "cancel_selected_waitlist_entries")
+    fields = readonly_fields = (
+        "id",
+        "status",
+        "customer_link",
+        "plan_display",
+        "created_at",
+        "notified_at",
+        "updated_at",
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        if request.method == "POST" and obj is not None:
+            return False
+        return super().has_change_permission(request, obj=obj)
+
+    @admin.display(description="وضعیت انتظار", ordering="status")
+    def status_badge(self, obj):
+        if obj.status == StockWaitlistEntry.Status.WAITING:
+            css = "shop-status shop-status--ticket-open"
+        elif obj.status == StockWaitlistEntry.Status.NOTIFIED:
+            css = "shop-status shop-status--active"
+        else:
+            css = "shop-status shop-status--archived"
+        return format_html('<span class="{}">{}</span>', css, obj.get_status_display())
+
+    @admin.display(description="مشتری")
+    def customer_link(self, obj):
+        url = reverse("admin:orders_customer_change", args=[obj.customer_id])
+        uname = f" (@{obj.customer.username})" if obj.customer.username else ""
+        return format_html('<a href="{}">{}{} [{}]</a>', url, obj.customer.display_name, uname, obj.customer.telegram_id)
+
+    @admin.display(description="محصول و پلن")
+    def plan_display(self, obj):
+        url = reverse("admin:catalog_productplan_change", args=[obj.plan_id])
+        return format_html('<a href="{}">{} — {}</a>', url, obj.plan.product.name, obj.plan.name)
+
+    @admin.action(description="🔔 ارسال اعلان موجودشدن برای پلن‌های انتخاب‌شده (در صورت موجود بودن)", permissions=["change"])
+    def notify_ready_waitlist_entries(self, request, queryset):
+        plan_ids = list(queryset.filter(status=StockWaitlistEntry.Status.WAITING).values_list("plan_id", flat=True).distinct())
+        sent = dispatch_back_in_stock_alerts_for_plans(plan_ids)
+        if sent > 0:
+            self.message_user(
+                request,
+                f"اعلان موجود شدن برای {display_amount(sent)} مشتری در صف ارسال تلگرام ثبت شد.",
+                level=messages.SUCCESS,
+            )
+        else:
+            self.message_user(
+                request,
+                "هیچ‌یک از پلن‌های انتخابی هم‌اکنون موجودی آزاد یا مشتری در انتظار ندارند.",
+                level=messages.WARNING,
+            )
+
+    @admin.action(description="❌ لغو درخواست‌های انتظار انتخاب‌شده", permissions=["change"])
+    def cancel_selected_waitlist_entries(self, request, queryset):
+        updated = queryset.filter(status=StockWaitlistEntry.Status.WAITING).update(
+            status=StockWaitlistEntry.Status.CANCELLED,
+            updated_at=timezone.now(),
+        )
+        self.message_user(
+            request,
+            f"{display_amount(updated)} درخواست انتظار لغو شد.",
+            level=messages.WARNING,
+        )
 

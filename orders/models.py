@@ -1355,6 +1355,7 @@ class CustomerNotification(models.Model):
         C2C_APPROVED = "c2c_approved", "تأیید پرداخت کارت‌به‌کارت"
         C2C_REJECTED = "c2c_rejected", "رد پرداخت کارت‌به‌کارت"
         C2C_OPERATOR_ALERT = "c2c_operator_alert", "اعلان رسید جدید کارت‌به‌کارت به اپراتور"
+        BACK_IN_STOCK = "back_in_stock", "اعلان موجود شدن محصول (خبرم کن)"
 
     Error = DeliveryError
     Status = DeliveryJob.Status
@@ -1376,6 +1377,14 @@ class CustomerNotification(models.Model):
         on_delete=models.PROTECT,
         related_name="customer_notifications",
         verbose_name="سفارش مرتبط",
+        null=True,
+        blank=True,
+    )
+    target_plan = models.ForeignKey(
+        "catalog.ProductPlan",
+        on_delete=models.SET_NULL,
+        related_name="customer_notifications",
+        verbose_name="پلن مقصد دکمهٔ خرید",
         null=True,
         blank=True,
     )
@@ -1417,6 +1426,7 @@ class CustomerNotification(models.Model):
                         "c2c_approved",
                         "c2c_rejected",
                         "c2c_operator_alert",
+                        "back_in_stock",
                     ],
                     status__in=["pending", "processing", "delivered", "failed"],
                     dedup_key__regex=r"\S",
@@ -2179,3 +2189,65 @@ class CardToCardSubmission(models.Model):
 
     def __str__(self):
         return f"{self.number} · {self.get_target_kind_display()} ({self.get_status_display()})"
+
+
+class StockWaitlistEntry(models.Model):
+    """Customer 'Notify me when back in stock' subscription for an out-of-stock ProductPlan."""
+
+    class Status(models.TextChoices):
+        WAITING = "waiting", "در انتظار موجود شدن"
+        NOTIFIED = "notified", "اطلاع‌رسانی‌شده"
+        CANCELLED = "cancelled", "لغوشده توسط مشتری"
+
+    customer = models.ForeignKey(
+        Customer,
+        on_delete=models.CASCADE,
+        related_name="stock_waitlist_entries",
+        verbose_name="مشتری",
+    )
+    plan = models.ForeignKey(
+        "catalog.ProductPlan",
+        on_delete=models.CASCADE,
+        related_name="waitlist_entries",
+        verbose_name="پلن مورد نظر",
+    )
+    status = models.CharField(
+        "وضعیت انتظار",
+        max_length=16,
+        choices=Status,
+        default=Status.WAITING,
+        db_default="waiting",
+    )
+    notified_at = models.DateTimeField("زمان ارسال اعلان موجودشدن", null=True, blank=True)
+    created_at = models.DateTimeField("زمان ثبت درخواست", auto_now_add=True)
+    updated_at = models.DateTimeField("آخرین تغییر", auto_now=True)
+
+    class Meta:
+        verbose_name = "درخواست خبرم کن (موجودی)"
+        verbose_name_plural = "لیست انتظار موجود شدن محصولات"
+        ordering = ("-created_at", "-pk")
+        indexes = [
+            models.Index(
+                fields=["plan", "created_at"],
+                condition=models.Q(status="waiting"),
+                name="orders_waitlist_plan_wait_idx",
+            ),
+            models.Index(
+                fields=["customer", "status"],
+                name="orders_waitlist_cust_st_idx",
+            ),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["customer", "plan"],
+                condition=models.Q(status="waiting"),
+                name="orders_unique_active_waitlist",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(status__in=["waiting", "notified", "cancelled"]),
+                name="orders_waitlist_status_valid",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.customer.display_name} -> پلن #{self.plan_id} ({self.get_status_display()})"

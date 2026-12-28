@@ -517,13 +517,21 @@ class StockUnitAdmin(admin.ModelAdmin):
                     with transaction.atomic():
                         insert_stock_codes(units)
                         LogEntry.objects.log_actions(request.user.pk, units, ADDITION, change_message="ثبت گروهی کد")
+                        from orders.waitlist import dispatch_back_in_stock_alerts_for_plan
+
+                        notified_waiters = dispatch_back_in_stock_alerts_for_plan(batch["plan"])
                 except ValidationError as exc:
                     context["errors"] = exc.messages
                 except IntegrityError:
                     context["errors"] = ["ثبت انجام نشد. پلن انتخاب‌شده را بررسی کنید."]
                 else:
                     cache.delete(prefix + token)
-                    self.message_user(request, f"{len(units)} واحد آزاد ثبت شد.", messages.SUCCESS)
+                    extra_msg = (
+                        f" و اعلان موجود شدن برای {notified_waiters} مشتری منتظر در صف ارسال قرار گرفت."
+                        if notified_waiters > 0
+                        else ""
+                    )
+                    self.message_user(request, f"{len(units)} واحد آزاد ثبت شد.{extra_msg}", messages.SUCCESS)
                     return redirect(reverse("admin:catalog_stockunit_changelist", query={"plan__id__exact": batch["plan"]}))
         elif request.method == "POST" and form.is_valid():
             plan = form.cleaned_data["plan"]
@@ -577,6 +585,9 @@ class StockUnitAdmin(admin.ModelAdmin):
 
     def save_model(self, request, obj, form, change):
         persist_stock_unit(obj)
+        from orders.waitlist import dispatch_back_in_stock_alerts_for_plan
+
+        dispatch_back_in_stock_alerts_for_plan(obj.plan_id)
 
     @method_decorator(sensitive_post_parameters("payload"))
     @private_stock_form
@@ -606,7 +617,12 @@ class StockUnitAdmin(admin.ModelAdmin):
 
     @admin.action(description="بازگردانی واحدهای بایگانی‌شده", permissions=["change"])
     def restore_selected(self, request, queryset):
+        plan_ids = list(queryset.filter(status=StockUnit.Status.ARCHIVED).values_list("plan_id", flat=True).distinct())
         self.update_units(request, queryset, StockUnit.Status.ARCHIVED, restore_units, "بازگردانی واحد بایگانی‌شده")
+        if plan_ids:
+            from orders.waitlist import dispatch_back_in_stock_alerts_for_plans
+
+            dispatch_back_in_stock_alerts_for_plans(plan_ids)
 
     def changelist_view(self, request, extra_context=None):
         response = super().changelist_view(request, extra_context)

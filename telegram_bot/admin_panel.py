@@ -3,7 +3,7 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
 from django.conf import settings
 
-from catalog.models import RequiredJoinTarget, SupplierProvider, TOMAN_UNIT
+from catalog.models import DiscountCode, RequiredJoinTarget, SupplierProvider, TOMAN_UNIT
 from catalog.selectors import get_storefront_config
 from orders.gateways import (
     get_gateway_runtime_config,
@@ -17,7 +17,14 @@ from orders.card_to_card import pending_c2c_submissions_queryset
 from orders.loyalty import get_loyalty_runtime_config
 from orders.manual_fulfillment import waiting_manual_orders
 from orders.suppliers import failed_or_fallback_supplier_orders
-from orders.models import BroadcastCampaign, Customer, DestinationBankCard, PaymentGatewaySettings, SupportTicket
+from orders.models import (
+    BroadcastCampaign,
+    Customer,
+    DestinationBankCard,
+    PaymentGatewaySettings,
+    StockWaitlistEntry,
+    SupportTicket,
+)
 from orders.reporting import build_financial_dashboard_report, resolve_report_window
 from orders.support import toggle_support_tickets_flag
 from orders.vip import active_banned_customers_q, get_vip_runtime_config, get_vip_tier_distribution_stats
@@ -28,6 +35,7 @@ from . import (
     admin_bulk,
     admin_joins,
     admin_manual_orders,
+    admin_stock_catalog,
     admin_suppliers,
     admin_users_vip,
     card_to_card_bot,
@@ -131,6 +139,8 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
     )
     active_c2c_cards_cnt = DestinationBankCard.objects.active().count()
     pending_c2c_cnt = pending_c2c_submissions_queryset().count()
+    waiting_stock_cnt = StockWaitlistEntry.objects.filter(status=StockWaitlistEntry.Status.WAITING).count()
+    active_coupons_cnt = DiscountCode.objects.usable_now().count()
     c2c_state = (
         f"🟢 فعال ({_number(active_c2c_cards_cnt)} کارت فعال)"
         if (cfg.card_to_card_enabled and active_c2c_cards_cnt > 0)
@@ -156,6 +166,8 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
         f"• سفارش‌های تحویل دستی منتظر اپراتور · {_number(waiting_manual_cnt)} مورد\n"
         f"• تأمین‌کنندگان API فروش مجدد · {_number(active_suppliers_cnt)} فعال"
         + (f" (⚠️ {_number(supplier_issues_cnt)} نیازمند تلاش مجدد)" if supplier_issues_cnt else "")
+        + f"\n• لیست انتظار موجود شدن (خبرم کن) · {_number(waiting_stock_cnt)} نفر"
+        + f"\n• کدهای تخفیف فعال · {_number(active_coupons_cnt)} کد"
     )
     hint = "با لمس هر دکمه، وضعیت فعال یا غیرفعال بودن آن گزینه بلافاصله در دیتابیس تغییر می‌کند."
     text = _message(title, notice, summary, hint)
@@ -176,6 +188,20 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
                 ),
                 callback_data=card_to_card_bot.OPEN_C2C_HUB,
             )
+        ],
+        [
+            InlineKeyboardButton(
+                text=(
+                    f"📥 انبار اکانت و قیمت‌ها (🔔 {_number(waiting_stock_cnt)} منتظر)"
+                    if waiting_stock_cnt
+                    else "📥 شارژ سریع انبار اکانت و قیمت‌ها"
+                ),
+                callback_data=admin_stock_catalog.OPEN_STOCK_HUB,
+            ),
+            InlineKeyboardButton(
+                text=f"🎟️ کدهای تخفیف ({_number(active_coupons_cnt)} فعال)",
+                callback_data=admin_stock_catalog.OPEN_COUPONS_HUB,
+            ),
         ],
         [
             InlineKeyboardButton(
@@ -385,6 +411,8 @@ def _clear_admin_subpanel_inputs(bot_id: int, chat_id: int, *, keep: str = "") -
         admin_bulk.clear_pending_input(bot_id, chat_id)
     if keep != "c2c":
         card_to_card_bot.clear_pending_admin_input(bot_id, chat_id)
+    if keep != "stock_catalog":
+        admin_stock_catalog.clear_pending_input(bot_id, chat_id)
 
 
 def handle_bot_admin_callback(
@@ -444,6 +472,15 @@ def handle_bot_admin_callback(
             chat_id=chat_id,
             message_id=message_id,
         )
+    if data.startswith((admin_stock_catalog.STOCK_ADMIN_PREFIX, admin_stock_catalog.COUPON_ADMIN_PREFIX)):
+        _clear_admin_subpanel_inputs(bot_id, chat_id, keep="stock_catalog")
+        menu, _flush_waiters = admin_stock_catalog.handle_admin_stock_or_coupon_callback(
+            data,
+            bot_id=bot_id,
+            chat_id=chat_id,
+            message_id=message_id,
+        )
+        return menu
     if data.startswith((admin_users_vip.VIP_ADMIN_PREFIX, admin_users_vip.USER_ADMIN_PREFIX)):
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="users_vip")
         menu, _flush_notif = admin_users_vip.handle_admin_users_vip_callback(

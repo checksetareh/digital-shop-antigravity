@@ -94,9 +94,22 @@ async def _deliver_customer_notification(bot: Bot, lease) -> str:
     if payload is None:
         return "stale"
 
-    markup = InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="👛 مشاهده کیف‌پول من", callback_data="catalog:account")]]
-    )
+    if payload.target_plan_id:
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🛒 مشاهده و خرید فوری این محصول",
+                        callback_data=f"catalog:plan:{payload.target_plan_id}",
+                    )
+                ],
+                [InlineKeyboardButton(text="🏠 صفحهٔ اول فروشگاه", callback_data="catalog:home")],
+            ]
+        )
+    else:
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="👛 مشاهده کیف‌پول من", callback_data="catalog:account")]]
+        )
     try:
         sent = await bot.send_message(
             chat_id=payload.chat_id,

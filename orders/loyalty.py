@@ -71,6 +71,8 @@ class CustomerNotifPayload:
     notif_id: int
     chat_id: int
     text: str
+    kind: str = ""
+    target_plan_id: int | None = None
 
 
 def get_loyalty_runtime_config() -> LoyaltyRuntimeConfig:
@@ -473,10 +475,16 @@ def _current_customer_notif_lease(lease: CustomerNotifLease):
 
 
 def load_customer_notification(lease: CustomerNotifLease) -> CustomerNotifPayload | None:
-    ev = _current_customer_notif_lease(lease).only("id", "chat_id", "text").first()
+    ev = _current_customer_notif_lease(lease).only("id", "chat_id", "text", "kind", "target_plan_id").first()
     if ev is None:
         return None
-    return CustomerNotifPayload(notif_id=ev.pk, chat_id=ev.chat_id, text=ev.text)
+    return CustomerNotifPayload(
+        notif_id=ev.pk,
+        chat_id=ev.chat_id,
+        text=ev.text,
+        kind=ev.kind,
+        target_plan_id=ev.target_plan_id,
+    )
 
 
 def finish_customer_notification(lease: CustomerNotifLease, telegram_message_id: int) -> bool:

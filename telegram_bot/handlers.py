@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import nullcontext
 from functools import partial
+from io import BytesIO
 from secrets import randbelow
 
 from dataclasses import replace
@@ -38,6 +39,7 @@ from . import (
     admin_joins,
     admin_manual_orders,
     admin_panel,
+    admin_stock_catalog,
     admin_suppliers,
     admin_users_vip,
     alert_worker,
@@ -53,6 +55,7 @@ from . import (
     supplier_worker,
     support_tickets,
     support_worker,
+    waitlist_bot,
     wallet_checkout,
     wallet_topup,
     zibal_checkout,
@@ -117,6 +120,15 @@ async def read_menu(
 
 
 def _decorate_private_summary(menu, *, user, bot_id, message_id, summary_callback, flash_notice=""):
+    if menu.selection is not None and not menu.selection.is_purchasable:
+        return waitlist_bot.decorate_out_of_stock_summary(
+            menu,
+            user=user,
+            bot_id=bot_id,
+            message_id=message_id,
+            summary_callback=summary_callback,
+            flash_notice=flash_notice,
+        )
     menu, quantity = quantity_checkout.decorate_summary_with_quantity(
         menu,
         user=user,
@@ -199,6 +211,14 @@ def _read_menu(
     try:
         if search is not None:
             return search_results(*search)
+        if data == "__bot_stock_command__" and owner is not None:
+            if not admin_panel.is_authorized_bot_admin(owner.id):
+                return None
+            return admin_stock_catalog.render_admin_stock_hub()
+        if data == "__bot_coupons_command__" and owner is not None:
+            if not admin_panel.is_authorized_bot_admin(owner.id):
+                return None
+            return admin_stock_catalog.render_admin_coupons_hub()
         if data == "__bot_cards_command__" and owner is not None:
             if not admin_panel.is_authorized_bot_admin(owner.id):
                 return None
@@ -541,6 +561,25 @@ def _read_menu(
                 message_id=message_id,
                 button_present=button_present,
             )
+        if data.startswith(waitlist_bot.PREFIX) and wallet_context is not None:
+            user, bot_id, message_id, _ = wallet_context
+            summary_cb, flash = waitlist_bot.handle_waitlist_callback(
+                data,
+                user=user,
+                bot_id=bot_id,
+                message_id=message_id,
+            )
+            base_menu = render_menu(summary_cb)
+            if base_menu.selection is not None:
+                return _decorate_private_summary(
+                    base_menu,
+                    user=user,
+                    bot_id=bot_id,
+                    message_id=message_id,
+                    summary_callback=summary_cb,
+                    flash_notice=flash,
+                )
+            return base_menu
         loaded_customer = None
         if owner is not None:
             loaded_customer = customer = get_or_update_customer(
@@ -617,6 +656,8 @@ async def _observe_handler(handler, event, data):
         users_admin_command,
         bulk_admin_command,
         cards_admin_command,
+        stock_admin_command,
+        coupons_admin_command,
         bind_alerts_command,
         admin_alert_text_input,
         admin_join_text_input,
@@ -627,6 +668,8 @@ async def _observe_handler(handler, event, data):
         admin_users_vip_text_input,
         admin_bulk_text_input,
         admin_c2c_text_input,
+        admin_stock_text_input,
+        admin_stock_document_input,
     ):
         operation = "bot.admin"
     elif data["handler"].callback is handle_successful_payment:
@@ -657,7 +700,7 @@ async def _observe_handler(handler, event, data):
             operation = "bot.c2c"
         elif callback.startswith(discount_checkout.PREFIX):
             operation = "bot.discount"
-        elif callback.startswith((customer_input_checkout.PREFIX, quantity_checkout.PREFIX)):
+        elif callback.startswith((customer_input_checkout.PREFIX, quantity_checkout.PREFIX, waitlist_bot.PREFIX)):
             operation = "bot.selection"
         elif callback.startswith(wallet_checkout.PREFIX):
             operation = "bot.wallet"
@@ -688,6 +731,7 @@ def _clear_all_pending_inputs_for_chat(bot_id: int, chat_id: int) -> None:
     admin_bulk.clear_pending_input(bot_id, chat_id)
     card_to_card_bot.clear_pending_buyer_receipt(bot_id, chat_id)
     card_to_card_bot.clear_pending_admin_input(bot_id, chat_id)
+    admin_stock_catalog.clear_pending_input(bot_id, chat_id)
 
 
 def _clear_all_pending_inputs(message: Message) -> None:
@@ -966,6 +1010,28 @@ async def cards_admin_command(message: Message, menu_reader):
         return
     _clear_all_pending_inputs(message)
     menu = await menu_reader("__bot_cards_command__", owner=message.from_user)
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
+async def stock_admin_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    _clear_all_pending_inputs(message)
+    menu = await menu_reader("__bot_stock_command__", owner=message.from_user)
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
+async def coupons_admin_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    _clear_all_pending_inputs(message)
+    menu = await menu_reader("__bot_coupons_command__", owner=message.from_user)
     if menu is None:
         await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
         return
@@ -1513,6 +1579,75 @@ async def admin_c2c_text_input(message: Message, admin_c2c_target):
         await broadcast_worker.flush_customer_notifications(message.bot)
 
 
+async def pending_admin_stock_input(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    if message.text and message.text.strip().startswith("/"):
+        return False
+    pending = cache.get(admin_stock_catalog.pending_input_key(message.bot.id, message.chat.id))
+    return {"stock_admin_target": pending} if pending else False
+
+
+async def admin_stock_text_input(message: Message, stock_admin_target):
+    if not await _is_bot_admin_async(message.from_user.id):
+        admin_stock_catalog.clear_pending_input(message.bot.id, message.chat.id)
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    target_message_id = stock_admin_target[1]
+    menu, flush_notifs = await asyncio.to_thread(
+        admin_stock_catalog.apply_typed_or_file_admin_stock_input_sync,
+        message.text or "",
+        pending_state=stock_admin_target,
+        bot_id=message.bot.id,
+        chat_id=message.chat.id,
+    )
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+    if flush_notifs:
+        await broadcast_worker.flush_customer_notifications(message.bot)
+
+
+async def admin_stock_document_input(message: Message, stock_admin_target):
+    if not await _is_bot_admin_async(message.from_user.id):
+        admin_stock_catalog.clear_pending_input(message.bot.id, message.chat.id)
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    doc = message.document
+    if doc is None:
+        return
+    mode, target_message_id, _target_id = stock_admin_target
+    if mode not in ("restock_code", "restock_link", "restock_single_text"):
+        await message.answer("در این مرحله لطفاً مقدار را به‌صورت متن ارسال کنید.", parse_mode=None)
+        return
+    if doc.file_size and doc.file_size > 512 * 1024:
+        await message.answer("حجم فایل متنی بیش از حد مجاز (۵۱۲ کیلوبایت) است.", parse_mode=None)
+        return
+    fname = (doc.file_name or "").lower()
+    if fname and not fname.endswith((".txt", ".csv", ".text")):
+        await message.answer("لطفاً فقط فایل متنی با پسوند .txt ارسال کنید.", parse_mode=None)
+        return
+    buf = BytesIO()
+    try:
+        await message.bot.download(doc, destination=buf)
+        raw_text = buf.getvalue().decode("utf-8")
+    except UnicodeDecodeError:
+        await message.answer("کدگذاری فایل باید UTF-8 باشد.", parse_mode=None)
+        return
+    except Exception:
+        await message.answer("خطا در دانلود فایل از سرور تلگرام. می‌توانید لیست را به‌صورت متن نیز بفرستید.", parse_mode=None)
+        return
+
+    menu, flush_notifs = await asyncio.to_thread(
+        admin_stock_catalog.apply_typed_or_file_admin_stock_input_sync,
+        raw_text,
+        pending_state=stock_admin_target,
+        bot_id=message.bot.id,
+        chat_id=message.chat.id,
+    )
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+    if flush_notifs:
+        await broadcast_worker.flush_customer_notifications(message.bot)
+
+
 def _button_in_message(message, data):
     return bool(message.reply_markup and any(
         button.callback_data == data for row in message.reply_markup.inline_keyboard for button in row
@@ -1538,6 +1673,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
     wallet_page = data.startswith(wallet_checkout.PREFIX)
     discount_page = data.startswith(discount_checkout.PREFIX)
     qty_page = data.startswith(quantity_checkout.PREFIX)
+    waitlist_page = data.startswith(waitlist_bot.PREFIX)
     cust_input_page = data.startswith(customer_input_checkout.PREFIX)
     gateway_page = data.startswith(gateway_checkout.PREFIX)
     c2c_buyer_page = data.startswith(card_to_card_bot.C2C_PREFIX)
@@ -1570,6 +1706,8 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         notice = discount_checkout.PRIVATE_NOTICE
     elif qty_page and not _own_private_chat(message, query.from_user):
         notice = quantity_checkout.PRIVATE_NOTICE
+    elif waitlist_page and not _own_private_chat(message, query.from_user):
+        notice = waitlist_bot.PRIVATE_NOTICE
     elif cust_input_page and not _own_private_chat(message, query.from_user):
         notice = customer_input_checkout.PRIVATE_NOTICE
     elif wallet_page and not _own_private_chat(message, query.from_user):
@@ -1669,7 +1807,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
             raise
         if data.startswith((
             zibal_checkout.PREFIX, wallet_checkout.PREFIX, discount_checkout.PREFIX,
-            quantity_checkout.PREFIX, customer_input_checkout.PREFIX, gateway_checkout.PREFIX,
+            quantity_checkout.PREFIX, waitlist_bot.PREFIX, customer_input_checkout.PREFIX, gateway_checkout.PREFIX,
             card_to_card_bot.C2C_PREFIX,
             wallet_topup.PREFIX, support_tickets.PREFIX, admin_panel.PREFIX, forced_join.JOIN_PREFIX,
         )):
@@ -1915,6 +2053,17 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         admin_users_vip.USER_BAN_ASK_PREFIX,
     )
     bulk_admin_prompt_prefixes = (admin_bulk.ASK_BULK_PRESETS, admin_bulk.ASK_BULK_MAX)
+    stock_admin_prompt_prefixes = (
+        admin_stock_catalog.ASK_NEW_AUTO_PLAN,
+        admin_stock_catalog.ASK_RESTOCK_CODE_PREFIX,
+        admin_stock_catalog.ASK_RESTOCK_SINGLE_PREFIX,
+        admin_stock_catalog.ASK_RESTOCK_LINK_PREFIX,
+        admin_stock_catalog.ASK_PRICE_PREFIX,
+        admin_stock_catalog.ASK_STARS_PREFIX,
+        admin_stock_catalog.ASK_DAYS_PREFIX,
+        admin_stock_catalog.ASK_GUIDE_PREFIX,
+        admin_stock_catalog.ASK_NEW_COUPON,
+    )
     all_prompt_starters = (
         discount_checkout.ASK_PREFIX,
         quantity_checkout.ASK_PREFIX,
@@ -1929,6 +2078,7 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         *supplier_prompt_prefixes,
         *usrvip_prompt_prefixes,
         *bulk_admin_prompt_prefixes,
+        *stock_admin_prompt_prefixes,
     )
     if _own_private_chat(message, query.from_user):
         pending = cache.get(_pending_key(message))
@@ -2007,6 +2157,11 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         pending_c2c_a = cache.get(card_to_card_bot.pending_admin_input_key(query.bot.id, message.chat.id))
         if (pending_c2c_a and pending_c2c_a[1] == message.message_id) or data.startswith(all_prompt_starters):
             card_to_card_bot.clear_pending_admin_input(query.bot.id, message.chat.id)
+        pending_stk = cache.get(admin_stock_catalog.pending_input_key(query.bot.id, message.chat.id))
+        if not data.startswith(stock_admin_prompt_prefixes) and (
+            (pending_stk and pending_stk[1] == message.message_id) or data.startswith(all_prompt_starters)
+        ):
+            admin_stock_catalog.clear_pending_input(query.bot.id, message.chat.id)
     if data == SEARCH or data.startswith(SEARCH_FROM):
         _clear_all_pending_inputs_for_chat(query.bot.id, message.chat.id)
         back = search_back(data)
@@ -2058,6 +2213,7 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         wallet_checkout.PAY_PREFIX,
         admin_users_vip.USER_SET_TIER_PREFIX,
         admin_users_vip.USER_UNBAN_PREFIX,
+        admin_stock_catalog.TOGGLE_PLAN_PREFIX,
     )):
         await broadcast_worker.flush_customer_notifications(query.bot)
     if data.startswith(wallet_checkout.PAY_PREFIX):
@@ -2233,8 +2389,11 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(users_admin_command, Command("users"))
     dispatcher.message.register(bulk_admin_command, Command("bulk"))
     dispatcher.message.register(cards_admin_command, Command("cards", "c2c"))
+    dispatcher.message.register(stock_admin_command, Command("stock", "catalog"))
+    dispatcher.message.register(coupons_admin_command, Command("coupons", "discounts"))
     dispatcher.message.register(bind_alerts_command, Command("bind_alerts", "set_alert_group"))
     dispatcher.message.register(c2c_buyer_photo_input, F.photo, pending_buyer_c2c_receipt)
+    dispatcher.message.register(admin_stock_document_input, F.document, pending_admin_stock_input)
     dispatcher.message.register(search_input, F.text, pending_search)
     dispatcher.message.register(coupon_input, F.text, pending_coupon)
     dispatcher.message.register(quantity_text_input, F.text, pending_quantity_input)
@@ -2251,5 +2410,6 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(admin_users_vip_text_input, F.text, pending_admin_users_vip_input)
     dispatcher.message.register(admin_bulk_text_input, F.text, pending_admin_bulk_input)
     dispatcher.message.register(admin_c2c_text_input, F.text, pending_admin_c2c_input)
+    dispatcher.message.register(admin_stock_text_input, F.text, pending_admin_stock_input)
     dispatcher.callback_query.register(navigate, F.data.startswith(("catalog:", CATEGORY_SELECTION_PREFIX, SEARCH_SELECTION_PREFIX)))
     return dispatcher
