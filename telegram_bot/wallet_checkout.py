@@ -18,7 +18,7 @@ from orders.services import get_or_update_customer
 from orders.vip import AutomaticVipQuote, evaluate_automatic_vip_discount
 from orders.wallet import InsufficientCredit, confirmed_toman_balance, purchase_with_wallet
 from orders.wallet_topups import can_topup_wallet
-from . import customer_input_checkout, discount_checkout, quantity_checkout, wallet_topup
+from . import customer_input_checkout, discount_checkout, quantity_checkout, terms_checkout, wallet_topup
 from .catalog import (
     CatalogMenu,
     HOME,
@@ -203,6 +203,16 @@ def handle_wallet_callback(
         saved_cust_input = customer_input_checkout.get_saved_customer_input(bot_id, user.id, plan.pk)
         if plan.requires_customer_input and not saved_cust_input:
             return render_zibal_notice("ابتدا مشخصات اکانت خود را در خلاصهٔ پلن ثبت کنید.", cancel_target)
+        if plan.product.requires_pre_purchase_terms and not terms_checkout.has_accepted_product_terms(
+            bot_id,
+            user.id,
+            product_id=plan.product_id,
+            terms_text=plan.product.effective_account_terms,
+        ):
+            return render_zibal_notice(
+                "پیش از خرید این محصول، ابتدا قوانین استفاده از اکانت را در خلاصهٔ پلن مطالعه و تأیید کنید.",
+                cancel_target,
+            )
 
         gross_price = plan.price * qty
         customer = get_or_update_customer(
@@ -339,6 +349,7 @@ def handle_wallet_callback(
             telegram_id=user.id, display_name=user.full_name, username=user.username,
         )
         saved_cust_input = customer_input_checkout.get_saved_customer_input(bot_id, user.id, plan_id)
+        terms_ok = terms_checkout.has_accepted_terms_for_plan(bot_id, user.id, plan_id)
         attempt_key = f"wallet:{bot_id}:{user.id}:{plan_id}:{nonce}"
         try:
             result = purchase_with_wallet(
@@ -349,6 +360,7 @@ def handle_wallet_callback(
                 quantity=qty,
                 discount_code=applied_code,
                 customer_input=saved_cust_input,
+                terms_accepted=terms_ok,
             )
         except InsufficientCredit as exc:
             shortage = max(Decimal(0), exc.required - exc.balance)
@@ -374,6 +386,7 @@ def handle_wallet_callback(
         discount_checkout.clear_active_coupon(bot_id, user.id, message_id)
         quantity_checkout.clear_selected_quantity(bot_id, user.id, message_id)
         customer_input_checkout.clear_saved_customer_input(bot_id, user.id, plan_id)
+        terms_checkout.clear_accepted_terms_for_plan(bot_id, user.id, plan_id)
         order = result.order
         if order.amount == 0 and order.vip_discount_amount > 0 and not order.discount_code_text:
             title = "✅ سفارش رایگان با تخفیف ویژه ثبت شد"

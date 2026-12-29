@@ -174,12 +174,87 @@ class Product(CatalogRecord):
         "شناسه متنی", max_length=220, unique=True, allow_unicode=True
     )
     description = models.TextField("توضیحات", blank=True)
+    banner_image = models.ImageField(
+        "تصویر / بنر اختصاصی محصول (آپلود فایل — اختیاری)",
+        upload_to="products/banners/%Y/%m/",
+        max_length=255,
+        blank=True,
+        null=True,
+        help_text="اختیاری؛ تصویر یا بنر اختصاصی محصول برای نمایش در ویترین ربات تلگرام (حداکثر ۸ مگابایت).",
+    )
+    banner_url = models.CharField(
+        "لینک مستقیم تصویر/بنر محصول (HTTPS — اختیاری)",
+        max_length=500,
+        blank=True,
+        default="",
+        db_default="",
+        help_text="اختیاری؛ در صورتی که فایل آپلود نکرده‌اید می‌توانید لینک مستقیم HTTPS تصویر محصول را وارد کنید.",
+    )
+    telegram_banner_file_id = models.CharField(
+        "شناسهٔ تصویر تلگرام (ثبت‌شده از ربات)",
+        max_length=255,
+        blank=True,
+        default="",
+        db_default="",
+        editable=False,
+    )
+    require_terms_acceptance = models.BooleanField(
+        "الزام تأیید قوانین اکانت پیش از خرید (اختیاری — ویژه اکانت‌های حساس)",
+        default=False,
+        db_default=False,
+        help_text=(
+            "فقط برای اکانت‌های حساس فعال کنید؛ در صورت فعال‌بودن، پیش از نمایش دکمه‌های پرداخت، "
+            "قوانین زیر به مشتری نمایش داده می‌شود و تا دکمهٔ تأیید را نزند درگاه پرداخت باز نمی‌شود."
+        ),
+    )
+    account_terms_text = models.TextField(
+        "متن قوانین مهم استفاده از اکانت (نمایش پیش از خرید)",
+        max_length=1200,
+        blank=True,
+        default="",
+        db_default="",
+        help_text="نمونه: «تغییر رمز، ایمیل یا پروفایل اکانت اشتراکی باعث ابطال فوری گارانتی می‌شود.»",
+    )
 
     objects = ProductQuerySet.as_manager()
 
     class Meta(CatalogRecord.Meta):
         verbose_name = "محصول"
         verbose_name_plural = "محصولات"
+
+    @property
+    def has_banner(self) -> bool:
+        return bool(
+            self.banner_image
+            or (self.telegram_banner_file_id or "").strip()
+            or (self.banner_url or "").strip()
+        )
+
+    @property
+    def effective_account_terms(self) -> str:
+        return (self.account_terms_text or "").strip()
+
+    @property
+    def requires_pre_purchase_terms(self) -> bool:
+        return bool(self.require_terms_acceptance and self.effective_account_terms)
+
+    def clean(self):
+        super().clean()
+        self.banner_url = (self.banner_url or "").strip()
+        self.telegram_banner_file_id = (self.telegram_banner_file_id or "").strip()
+        self.account_terms_text = (self.account_terms_text or "").strip()
+        if self.banner_url and not is_valid_https_url(self.banner_url):
+            raise ValidationError({"banner_url": "لینک تصویر بنر باید یک نشانی معتبر با پیشوند https:// باشد."})
+        if self.banner_image and getattr(self.banner_image, "size", 0) > 8 * 1024 * 1024:
+            raise ValidationError({"banner_image": "حجم تصویر بنر محصول نباید بیشتر از ۸ مگابایت باشد."})
+        if self.require_terms_acceptance and not self.account_terms_text:
+            raise ValidationError(
+                {
+                    "account_terms_text": (
+                        "هنگام فعال‌سازی «الزام تأیید قوانین اکانت پیش از خرید»، وارد کردن متن قوانین الزامی است."
+                    )
+                }
+            )
 
     def __str__(self):
         return self.name

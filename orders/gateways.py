@@ -574,11 +574,12 @@ def start_toman_gateway_checkout(
     quantity: int = 1,
     discount_code: str | None = None,
     customer_input: str = "",
+    terms_accepted: bool = False,
     selector=secret_choice,
 ) -> tuple[Order, PaymentAttempt, str]:
     """Reserve 1..N units and issue a Toman web payment link using random Zibal/Zarinpal switching + failover."""
     from .phone_verification import assert_customer_phone_verified_for_payment, estimate_plan_payable_toman
-    from .reservations import clean_order_quantity
+    from .reservations import clean_order_quantity, validate_pre_purchase_terms_acceptance
     from .vip import assert_customer_not_banned, evaluate_automatic_vip_discount
 
     qty = clean_order_quantity(quantity)
@@ -591,6 +592,12 @@ def start_toman_gateway_checkout(
         raise ValidationError("درگاه پرداخت آنلاین تومانی در حال حاضر فعال نیست.")
 
     plan = ProductPlan.objects.sellable().select_related("product").filter(pk=plan_id).first()
+    if plan is not None:
+        validate_pre_purchase_terms_acceptance(
+            required=plan.product.require_terms_acceptance,
+            terms_text=plan.product.account_terms_text,
+            terms_accepted=bool(terms_accepted),
+        )
     expected_vip_disc = (
         evaluate_automatic_vip_discount(customer=fresh_customer, base_price=plan.price * qty).discount_amount
         if plan is not None
@@ -648,6 +655,7 @@ def start_toman_gateway_checkout(
             quantity=qty,
             discount_code=discount_code,
             customer_input=cleaned_input,
+            terms_accepted=terms_accepted,
         )
 
     if order.amount <= 0:
@@ -772,10 +780,11 @@ def start_stars_checkout(
     quantity: int = 1,
     discount_code: str | None = None,
     customer_input: str = "",
+    terms_accepted: bool = False,
 ) -> tuple[Order, PaymentAttempt, str]:
     """Reserve 1..N units and create a pending Telegram Stars (XTR) invoice attempt."""
     from .phone_verification import assert_customer_phone_verified_for_payment, estimate_plan_payable_toman
-    from .reservations import clean_order_quantity
+    from .reservations import clean_order_quantity, validate_pre_purchase_terms_acceptance
     from .vip import assert_customer_not_banned, evaluate_automatic_vip_discount
 
     qty = clean_order_quantity(quantity)
@@ -791,6 +800,11 @@ def start_stars_checkout(
         raise ValidationError("این پلن در حال حاضر قابل خرید نیست.")
     if quoted_price is not None and plan.price != Decimal(quoted_price):
         raise ValidationError("قیمت پلن تغییر کرده است. خلاصهٔ پلن را دوباره باز کنید.")
+    validate_pre_purchase_terms_acceptance(
+        required=plan.product.require_terms_acceptance,
+        terms_text=plan.product.account_terms_text,
+        terms_accepted=bool(terms_accepted),
+    )
 
     gross_toman = plan.price * qty
     expected_vip = evaluate_automatic_vip_discount(customer=fresh_customer, base_price=gross_toman)
@@ -853,6 +867,7 @@ def start_stars_checkout(
         quantity=qty,
         discount_code=discount_code,
         customer_input=cleaned_input,
+        terms_accepted=terms_accepted,
     )
     stars_amount = compute_plan_stars_price(
         plan_stars_price=plan.stars_price,

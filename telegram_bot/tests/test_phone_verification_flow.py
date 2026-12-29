@@ -198,7 +198,7 @@ class TelegramPhoneVerificationFlowTests(TransactionTestCase):
             bot = Bot(token="12345678:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi", session=session)
             dp = handlers.create_dispatcher()
             async with AsyncExitStack() as stack:
-                stack.callback(session.close)
+                stack.push_async_callback(session.close)
                 await dp.emit_startup()
                 stack.push_async_callback(dp.emit_shutdown)
 
@@ -333,7 +333,7 @@ class TelegramPhoneVerificationFlowTests(TransactionTestCase):
             bot = Bot(token="12345678:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi", session=session)
             dp = handlers.create_dispatcher()
             async with AsyncExitStack() as stack:
-                stack.callback(session.close)
+                stack.push_async_callback(session.close)
                 await dp.emit_startup()
                 stack.push_async_callback(dp.emit_shutdown)
 

@@ -4,6 +4,7 @@ import asyncio
 from contextlib import nullcontext
 from functools import partial
 from io import BytesIO
+from pathlib import Path
 from secrets import randbelow
 
 from dataclasses import replace
@@ -13,10 +14,12 @@ from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    MessageEntity,
     PreCheckoutQuery,
     ReplyKeyboardRemove,
     User,
@@ -36,8 +39,8 @@ from orders.vip import get_customer_ban_notice_by_telegram_id
 
 from .catalog import (
     ACCOUNT, CATEGORY_SELECTION_PREFIX, CatalogMenu, HOME, MAX_OBJECT_ID, PURCHASES, RESEND_PREFIX,
-    RESULTS, SEARCH, SEARCH_FROM, SEARCH_SELECTION_PREFIX, expired_search, parse_redelivery,
-    render_account, render_menu, render_purchases, search_back, search_prompt, search_results,
+    RESULTS, SEARCH, SEARCH_FROM, SEARCH_SELECTION_PREFIX, _shorten, _text_length, expired_search,
+    parse_redelivery, render_account, render_menu, render_purchases, search_back, search_prompt, search_results,
 )
 from .menu_threads import MenuThreads
 from . import (
@@ -64,6 +67,7 @@ from . import (
     supplier_worker,
     support_tickets,
     support_worker,
+    terms_checkout,
     waitlist_bot,
     wallet_checkout,
     wallet_topup,
@@ -172,6 +176,15 @@ def _decorate_private_summary(menu, *, user, bot_id, message_id, summary_callbac
         summary_callback=summary_callback,
     )
     if not ready_for_payment:
+        return menu
+    menu, terms_ready = terms_checkout.decorate_summary_with_terms(
+        menu,
+        user=user,
+        bot_id=bot_id,
+        message_id=message_id,
+        summary_callback=summary_callback,
+    )
+    if not terms_ready:
         return menu
     menu = wallet_checkout.attach_wallet_option(
         menu,
@@ -546,6 +559,24 @@ def _read_menu(
                 chat_id=user.id,
                 message_id=message_id,
             )
+        if data.startswith(terms_checkout.PREFIX) and wallet_context is not None:
+            user, bot_id, message_id, _ = wallet_context
+            menu, redecorate_cb, flash = terms_checkout.handle_terms_callback(
+                data,
+                user=user,
+                bot_id=bot_id,
+                message_id=message_id,
+            )
+            if redecorate_cb is not None and menu.selection is not None:
+                return _decorate_private_summary(
+                    menu,
+                    user=user,
+                    bot_id=bot_id,
+                    message_id=message_id,
+                    summary_callback=redecorate_cb,
+                    flash_notice=flash,
+                )
+            return menu
         if data.startswith(discount_checkout.PREFIX) and wallet_context is not None:
             user, bot_id, message_id, _ = wallet_context
             menu, redecorate_cb = discount_checkout.handle_discount_callback(
@@ -686,6 +717,7 @@ async def _observe_handler(handler, event, data):
         admin_c2c_text_input,
         admin_stock_text_input,
         admin_stock_document_input,
+        admin_stock_photo_input,
         admin_phone_text_input,
     ):
         operation = "bot.admin"
@@ -719,7 +751,12 @@ async def _observe_handler(handler, event, data):
             operation = "bot.phone_verification"
         elif callback.startswith(discount_checkout.PREFIX):
             operation = "bot.discount"
-        elif callback.startswith((customer_input_checkout.PREFIX, quantity_checkout.PREFIX, waitlist_bot.PREFIX)):
+        elif callback.startswith((
+            customer_input_checkout.PREFIX,
+            quantity_checkout.PREFIX,
+            terms_checkout.PREFIX,
+            waitlist_bot.PREFIX,
+        )):
             operation = "bot.selection"
         elif callback.startswith(wallet_checkout.PREFIX):
             operation = "bot.wallet"
@@ -1680,6 +1717,28 @@ async def admin_stock_document_input(message: Message, stock_admin_target):
         await broadcast_worker.flush_customer_notifications(message.bot)
 
 
+async def admin_stock_photo_input(message: Message, stock_admin_target):
+    if not await _is_bot_admin_async(message.from_user.id):
+        admin_stock_catalog.clear_pending_input(message.bot.id, message.chat.id)
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    if not message.photo:
+        return
+    target_message_id = stock_admin_target[1]
+    photo_file_id = message.photo[-1].file_id
+    menu = await asyncio.to_thread(
+        admin_stock_catalog.apply_uploaded_admin_product_photo_sync,
+        photo_file_id,
+        pending_state=stock_admin_target,
+        bot_id=message.bot.id,
+        chat_id=message.chat.id,
+    )
+    if menu is None:
+        await message.answer("در این مرحله لطفاً مقدار را به‌صورت متن یا فایل .txt ارسال کنید.", parse_mode=None)
+        return
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+
+
 async def pending_buyer_phone_text(message: Message):
     if not _own_private_chat(message, message.from_user):
         return False
@@ -1808,6 +1867,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
     discount_page = data.startswith(discount_checkout.PREFIX)
     qty_page = data.startswith(quantity_checkout.PREFIX)
     waitlist_page = data.startswith(waitlist_bot.PREFIX)
+    terms_page = data.startswith(terms_checkout.PREFIX)
     cust_input_page = data.startswith(customer_input_checkout.PREFIX)
     gateway_page = data.startswith(gateway_checkout.PREFIX)
     c2c_buyer_page = data.startswith(card_to_card_bot.C2C_PREFIX)
@@ -1845,6 +1905,8 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         notice = quantity_checkout.PRIVATE_NOTICE
     elif waitlist_page and not _own_private_chat(message, query.from_user):
         notice = waitlist_bot.PRIVATE_NOTICE
+    elif terms_page and not _own_private_chat(message, query.from_user):
+        notice = terms_checkout.PRIVATE_NOTICE
     elif cust_input_page and not _own_private_chat(message, query.from_user):
         notice = customer_input_checkout.PRIVATE_NOTICE
     elif wallet_page and not _own_private_chat(message, query.from_user):
@@ -1944,7 +2006,8 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
             raise
         if data.startswith((
             zibal_checkout.PREFIX, wallet_checkout.PREFIX, discount_checkout.PREFIX,
-            quantity_checkout.PREFIX, waitlist_bot.PREFIX, customer_input_checkout.PREFIX, gateway_checkout.PREFIX,
+            quantity_checkout.PREFIX, waitlist_bot.PREFIX, terms_checkout.PREFIX,
+            customer_input_checkout.PREFIX, gateway_checkout.PREFIX,
             card_to_card_bot.C2C_PREFIX, phone_verification_bot.BUYER_PV_PREFIX,
             wallet_topup.PREFIX, support_tickets.PREFIX, admin_panel.PREFIX, forced_join.JOIN_PREFIX,
         )):
@@ -1967,6 +2030,15 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         if menu is not None:
             await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
         return
+
+    if isinstance(message, Message) and getattr(message, "photo", None):
+        existing_tok = cache.get(_photo_msg_key(query.bot.id, message.chat.id, message.message_id))
+        if not existing_tok:
+            cache.set(
+                _photo_msg_key(query.bot.id, message.chat.id, message.message_id),
+                f"live:{message.photo[-1].file_unique_id}",
+                7200,
+            )
 
     legacy_checkout = data.startswith(zibal_checkout.PREFIX)
     priced_button = data.startswith(("catalog:S", CATEGORY_SELECTION_PREFIX, SEARCH_SELECTION_PREFIX))
@@ -2218,6 +2290,8 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         admin_stock_catalog.ASK_STARS_PREFIX,
         admin_stock_catalog.ASK_DAYS_PREFIX,
         admin_stock_catalog.ASK_GUIDE_PREFIX,
+        admin_stock_catalog.ASK_PROD_BANNER_PREFIX,
+        admin_stock_catalog.ASK_PROD_TERMS_PREFIX,
         admin_stock_catalog.ASK_NEW_COUPON,
     )
     all_prompt_starters = (
@@ -2538,18 +2612,219 @@ async def _handle_admin_c2c_callback(query: CallbackQuery, message: Message, dat
         await alert_worker.flush_admin_alerts(query.bot)
 
 
-async def _edit_menu(bot, chat_id, message_id, menu):
+PHOTO_CAPTION_LIMIT = 1024
+PHOTO_STATE_TTL = 7200
+
+
+def _photo_msg_key(bot_id: int, chat_id: int, message_id: int) -> str:
+    return f"store-photo-msg:{bot_id}:{chat_id}:{message_id}"
+
+
+def _uploaded_banner_fid_key(bot_id: int, cache_token: str) -> str:
+    return f"store-banner-fid:{bot_id}:{cache_token}"
+
+
+def _prepare_photo_caption(
+    text: str,
+    entities: list[MessageEntity] | None,
+) -> tuple[str, list[MessageEntity] | None]:
+    caption = _shorten(text or "", PHOTO_CAPTION_LIMIT)
+    cap_len = _text_length(caption)
+    if not entities:
+        return caption, None
+    clamped: list[MessageEntity] = []
+    for ent in entities:
+        if ent.offset >= cap_len:
+            continue
+        rem = min(ent.length, cap_len - ent.offset)
+        if rem > 0:
+            clamped.append(ent.model_copy(update={"length": rem}))
+    return caption, (clamped or None)
+
+
+async def _resolve_banner_photo_input(bot_id: int, spec):
+    if spec.telegram_file_id:
+        return spec.telegram_file_id, False
+    if spec.local_path:
+        cached_fid = cache.get(_uploaded_banner_fid_key(bot_id, spec.cache_token))
+        if isinstance(cached_fid, str) and cached_fid:
+            return cached_fid, False
+        p = Path(spec.local_path)
+        raw_bytes = await asyncio.to_thread(p.read_bytes)
+        return BufferedInputFile(raw_bytes, filename=p.name), True
+    return spec.https_url, False
+
+
+def _migrate_message_bound_state(bot_id: int, chat_id: int, old_msg_id: int, new_msg_id: int) -> None:
+    if old_msg_id == new_msg_id:
+        return
+    per_msg_keys = (
+        gateway_checkout._back_key(bot_id, chat_id, old_msg_id),
+        wallet_checkout._back_key(bot_id, chat_id, old_msg_id),
+        wallet_topup._back_key(bot_id, chat_id, old_msg_id),
+        customer_input_checkout.summary_back_key(bot_id, chat_id, old_msg_id),
+        quantity_checkout.selected_qty_key(bot_id, chat_id, old_msg_id),
+        quantity_checkout.summary_back_key(bot_id, chat_id, old_msg_id),
+        discount_checkout.active_coupon_key(bot_id, chat_id, old_msg_id),
+        discount_checkout.summary_back_key(bot_id, chat_id, old_msg_id),
+        waitlist_bot._summary_back_key(bot_id, chat_id, old_msg_id),
+        terms_checkout.summary_back_key(bot_id, chat_id, old_msg_id),
+    )
+    new_msg_keys = (
+        gateway_checkout._back_key(bot_id, chat_id, new_msg_id),
+        wallet_checkout._back_key(bot_id, chat_id, new_msg_id),
+        wallet_topup._back_key(bot_id, chat_id, new_msg_id),
+        customer_input_checkout.summary_back_key(bot_id, chat_id, new_msg_id),
+        quantity_checkout.selected_qty_key(bot_id, chat_id, new_msg_id),
+        quantity_checkout.summary_back_key(bot_id, chat_id, new_msg_id),
+        discount_checkout.active_coupon_key(bot_id, chat_id, new_msg_id),
+        discount_checkout.summary_back_key(bot_id, chat_id, new_msg_id),
+        waitlist_bot._summary_back_key(bot_id, chat_id, new_msg_id),
+        terms_checkout.summary_back_key(bot_id, chat_id, new_msg_id),
+    )
+    for src_k, dst_k in zip(per_msg_keys, new_msg_keys):
+        val = cache.get(src_k)
+        if val is not None:
+            cache.set(dst_k, val, 3600)
+
+    # Also update any pending typed-input tuple whose first element points at old_msg_id
+    first_slot_pending_keys = (
+        f"store-search:{bot_id}:{chat_id}:input",
+        discount_checkout.pending_input_key(bot_id, chat_id),
+        quantity_checkout.pending_input_key(bot_id, chat_id),
+        customer_input_checkout.pending_input_key(bot_id, chat_id),
+        wallet_topup.pending_input_key(bot_id, chat_id),
+        card_to_card_bot.pending_buyer_receipt_key(bot_id, chat_id),
+        phone_verification_bot.pending_buyer_phone_key(bot_id, chat_id),
+    )
+    for pk in first_slot_pending_keys:
+        pending_val = cache.get(pk)
+        if isinstance(pending_val, tuple) and pending_val and pending_val[0] == old_msg_id:
+            cache.set(pk, (new_msg_id, *pending_val[1:]), 1800)
+
+
+async def _safe_delete_message(bot, chat_id: int, message_id: int) -> None:
     try:
-        await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=menu.text,
-                                    entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
-    except TelegramBadRequest as exc:
-        # Repeated taps and old, uneditable messages need no further Telegram request.
-        detail = exc.message.lower()
-        if not any(reason in detail for reason in (
-            "message is not modified", "message to edit not found",
-            "message can't be edited", "no text in the message to edit",
-        )):
-            raise
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except TelegramBadRequest:
+        pass
+
+
+async def _edit_menu(bot, chat_id, message_id, menu):
+    current_photo_tok = cache.get(_photo_msg_key(bot.id, chat_id, message_id))
+    target_photo = getattr(menu, "photo", None)
+
+    # 1. Text -> Text (standard fast path)
+    if not current_photo_tok and target_photo is None:
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=menu.text,
+                entities=menu.entities,
+                reply_markup=menu.markup,
+                parse_mode=None,
+            )
+            return
+        except TelegramBadRequest as exc:
+            detail = exc.message.lower()
+            if "no text in the message to edit" in detail:
+                sent = await bot.send_message(
+                    chat_id=chat_id,
+                    text=menu.text,
+                    entities=menu.entities,
+                    reply_markup=menu.markup,
+                    parse_mode=None,
+                )
+                _migrate_message_bound_state(bot.id, chat_id, message_id, sent.message_id)
+                await _safe_delete_message(bot, chat_id, message_id)
+                return
+            if not any(reason in detail for reason in (
+                "message is not modified",
+                "message to edit not found",
+                "message can't be edited",
+            )):
+                raise
+            return
+
+    # 2. Photo -> Photo on the exact same product banner (in-place caption edit, zero flicker!)
+    if current_photo_tok and target_photo is not None and current_photo_tok == target_photo.cache_token:
+        caption, cap_entities = _prepare_photo_caption(menu.text, menu.entities)
+        try:
+            await bot.edit_message_caption(
+                chat_id=chat_id,
+                message_id=message_id,
+                caption=caption,
+                caption_entities=cap_entities,
+                reply_markup=menu.markup,
+                parse_mode=None,
+            )
+            cache.set(_photo_msg_key(bot.id, chat_id, message_id), target_photo.cache_token, PHOTO_STATE_TTL)
+            return
+        except TelegramBadRequest as exc:
+            detail = exc.message.lower()
+            if not any(reason in detail for reason in (
+                "message is not modified",
+                "message to edit not found",
+                "message can't be edited",
+            )):
+                raise
+            return
+
+    # 3. Text -> Photo (or Banner A -> Banner B): send new photo card, migrate state, delete old message
+    if target_photo is not None:
+        caption, cap_entities = _prepare_photo_caption(menu.text, menu.entities)
+        try:
+            photo_arg, was_local_upload = await _resolve_banner_photo_input(bot.id, target_photo)
+            sent = await bot.send_photo(
+                chat_id=chat_id,
+                photo=photo_arg,
+                caption=caption,
+                caption_entities=cap_entities,
+                reply_markup=menu.markup,
+                parse_mode=None,
+            )
+        except (TelegramBadRequest, OSError):
+            # Graceful fallback if an external banner URL is unreachable: never block product sales!
+            logger.warning("event=bot.product_banner outcome=fallback_text product_id=%s", target_photo.product_id)
+            cache.delete(_photo_msg_key(bot.id, chat_id, message_id))
+            if current_photo_tok:
+                sent_txt = await bot.send_message(
+                    chat_id=chat_id,
+                    text=menu.text,
+                    entities=menu.entities,
+                    reply_markup=menu.markup,
+                    parse_mode=None,
+                )
+                _migrate_message_bound_state(bot.id, chat_id, message_id, sent_txt.message_id)
+                await _safe_delete_message(bot, chat_id, message_id)
+            else:
+                await _edit_menu(bot, chat_id, message_id, replace(menu, photo=None))
+            return
+
+        if was_local_upload and getattr(sent, "photo", None):
+            cache.set(
+                _uploaded_banner_fid_key(bot.id, target_photo.cache_token),
+                sent.photo[-1].file_id,
+                86400,
+            )
+        cache.delete(_photo_msg_key(bot.id, chat_id, message_id))
+        cache.set(_photo_msg_key(bot.id, chat_id, sent.message_id), target_photo.cache_token, PHOTO_STATE_TTL)
+        _migrate_message_bound_state(bot.id, chat_id, message_id, sent.message_id)
+        await _safe_delete_message(bot, chat_id, message_id)
+        return
+
+    # 4. Photo -> Text (e.g. Back to Home, Payment Invoice, or Coupon/Input prompt)
+    sent = await bot.send_message(
+        chat_id=chat_id,
+        text=menu.text,
+        entities=menu.entities,
+        reply_markup=menu.markup,
+        parse_mode=None,
+    )
+    cache.delete(_photo_msg_key(bot.id, chat_id, message_id))
+    _migrate_message_bound_state(bot.id, chat_id, message_id, sent.message_id)
+    await _safe_delete_message(bot, chat_id, message_id)
 
 
 def create_dispatcher() -> Dispatcher:
@@ -2602,6 +2877,7 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(bind_alerts_command, Command("bind_alerts", "set_alert_group"))
     dispatcher.message.register(buyer_contact_verification_input, F.contact)
     dispatcher.message.register(c2c_buyer_photo_input, F.photo, pending_buyer_c2c_receipt)
+    dispatcher.message.register(admin_stock_photo_input, F.photo, pending_admin_stock_input)
     dispatcher.message.register(admin_stock_document_input, F.document, pending_admin_stock_input)
     dispatcher.message.register(buyer_phone_text_guard_input, F.text, pending_buyer_phone_text)
     dispatcher.message.register(search_input, F.text, pending_search)

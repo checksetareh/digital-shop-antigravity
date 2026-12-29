@@ -256,6 +256,9 @@ def prepare_order_c2c_checkout_sync(
         )
         applied_code = quote.code if quote is not None else None
         saved_cust_input = customer_input_checkout.get_saved_customer_input(bot_id, user.id, plan_id)
+        from . import terms_checkout
+
+        terms_ok = terms_checkout.has_accepted_terms_for_plan(bot_id, user.id, plan_id)
         submission = start_order_card_to_card_checkout(
             customer=customer,
             plan_id=plan_id,
@@ -263,10 +266,12 @@ def prepare_order_c2c_checkout_sync(
             quantity=qty,
             discount_code=applied_code,
             customer_input=saved_cust_input,
+            terms_accepted=terms_ok,
         )
         discount_checkout.clear_active_coupon(bot_id, user.id, message_id)
         quantity_checkout.clear_selected_quantity(bot_id, user.id, message_id)
         customer_input_checkout.clear_saved_customer_input(bot_id, user.id, plan_id)
+        terms_checkout.clear_accepted_terms_for_plan(bot_id, user.id, plan_id)
 
         cache.set(
             pending_buyer_receipt_key(bot_id, chat_id),

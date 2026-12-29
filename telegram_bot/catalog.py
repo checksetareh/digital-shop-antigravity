@@ -5,6 +5,7 @@ from base64 import b64decode, urlsafe_b64encode
 from binascii import Error as Base64Error
 from dataclasses import dataclass
 from decimal import Decimal
+from pathlib import Path
 from struct import Struct
 
 import emoji
@@ -55,6 +56,48 @@ CUSTOM_BUTTON_PREFIX = "catalog:btn:"
 
 
 @dataclass(frozen=True, slots=True)
+class ProductBannerSpec:
+    product_id: int
+    local_path: str = ""
+    telegram_file_id: str = ""
+    https_url: str = ""
+    cache_token: str = ""
+
+
+def resolve_product_banner(product) -> ProductBannerSpec | None:
+    if product is None:
+        return None
+    banner_field = getattr(product, "banner_image", None)
+    if banner_field:
+        try:
+            local_p = banner_field.path
+            if local_p and Path(local_p).is_file():
+                ts = int(product.updated_at.timestamp()) if getattr(product, "updated_at", None) else 0
+                return ProductBannerSpec(
+                    product_id=product.pk,
+                    local_path=str(local_p),
+                    cache_token=f"local:{product.pk}:{banner_field.name}:{ts}",
+                )
+        except (ValueError, OSError, NotImplementedError):
+            pass
+    tg_id = (getattr(product, "telegram_banner_file_id", "") or "").strip()
+    if tg_id:
+        return ProductBannerSpec(
+            product_id=product.pk,
+            telegram_file_id=tg_id,
+            cache_token=f"tg:{product.pk}:{tg_id}",
+        )
+    url = (getattr(product, "banner_url", "") or "").strip()
+    if url and is_valid_https_url(url):
+        return ProductBannerSpec(
+            product_id=product.pk,
+            https_url=url,
+            cache_token=f"url:{product.pk}:{url}",
+        )
+    return None
+
+
+@dataclass(frozen=True, slots=True)
 class PlanSelection:
     plan_id: int
     price: Decimal
@@ -66,6 +109,9 @@ class PlanSelection:
     supplier_fulfillment: bool = False
     requires_customer_input: bool = False
     customer_input_prompt: str = ""
+    product_id: int = 0
+    require_terms_acceptance: bool = False
+    account_terms_text: str = ""
 
     @property
     def is_purchasable(self) -> bool:
@@ -78,6 +124,7 @@ class CatalogMenu:
     markup: InlineKeyboardMarkup
     entities: list[MessageEntity] | None = None
     selection: PlanSelection | None = None
+    photo: ProductBannerSpec | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -706,7 +753,11 @@ def _summary(plan, store_page, plan_page, quoted_price=None):
             supplier_fulfillment=is_supplier,
             requires_customer_input=req_input,
             customer_input_prompt=input_prompt,
+            product_id=plan.product_id,
+            require_terms_acceptance=bool(getattr(plan.product, "requires_pre_purchase_terms", False)),
+            account_terms_text=getattr(plan.product, "effective_account_terms", ""),
         ),
+        photo=resolve_product_banner(plan.product),
     )
 
 
@@ -783,7 +834,12 @@ def _product(product_id, store_page, plan_page=0, *, quoted_plan_id=None, quoted
         _delivery_methods(plans), guide, "\n\n".join(long_choices), _page_label(page),
     )
     bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
-    return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+    return CatalogMenu(
+        text,
+        InlineKeyboardMarkup(inline_keyboard=rows),
+        [bold],
+        photo=resolve_product_banner(product),
+    )
 
 
 def _plan(plan_id, store_page, plan_page, *, product_id=None, quoted_price=None):

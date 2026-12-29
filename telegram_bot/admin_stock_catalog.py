@@ -9,6 +9,7 @@ from django.views.decorators.debug import sensitive_variables
 
 from catalog.models import DiscountCode, Product, StockUnit, TOMAN_UNIT
 from orders.bot_catalog_admin import (
+    clear_product_banner,
     coupons_with_usage_summary,
     create_auto_stock_plan_from_spec,
     create_discount_code_from_spec,
@@ -16,9 +17,13 @@ from orders.bot_catalog_admin import (
     plans_with_stock_and_waitlist_summary,
     restock_plan_from_raw_input,
     set_discount_product_scope,
+    set_product_account_terms,
+    set_product_banner_url,
+    set_product_telegram_banner,
     toggle_discount_code_active,
     toggle_discount_first_purchase_only,
     toggle_plan_active_state,
+    toggle_product_terms_requirement,
     update_plan_activation_guide,
     update_plan_duration_days,
     update_plan_price_toman,
@@ -41,6 +46,11 @@ ASK_STARS_PREFIX = STOCK_ADMIN_PREFIX + "st:"
 ASK_DAYS_PREFIX = STOCK_ADMIN_PREFIX + "dy:"
 ASK_GUIDE_PREFIX = STOCK_ADMIN_PREFIX + "gd:"
 TOGGLE_PLAN_PREFIX = STOCK_ADMIN_PREFIX + "tg:"
+PROD_MEDIA_TERMS_PREFIX = STOCK_ADMIN_PREFIX + "pmt:"
+ASK_PROD_BANNER_PREFIX = STOCK_ADMIN_PREFIX + "pbn:"
+CLEAR_PROD_BANNER_PREFIX = STOCK_ADMIN_PREFIX + "pbc:"
+ASK_PROD_TERMS_PREFIX = STOCK_ADMIN_PREFIX + "ptr:"
+TOGGLE_PROD_TERMS_PREFIX = STOCK_ADMIN_PREFIX + "ptt:"
 
 COUPON_ADMIN_PREFIX = "catalog:adm:cpn:"
 OPEN_COUPONS_HUB = COUPON_ADMIN_PREFIX + "hub"
@@ -205,6 +215,16 @@ def render_admin_plan_detail(plan_id: int, *, notice: str = "") -> CatalogMenu:
             f"🧾 تعداد فروخته‌شده · {_number(plan.sold_stock_cnt)} عدد",
         ])
     lines.append(f"🔔 مشتریان منتظر در «خبرم کن» · {_number(plan.waiting_customers_cnt)} نفر")
+    banner_lbl = "ثبت‌شده ✅" if plan.product.has_banner else "بدون بنر (نمایش متنی)"
+    terms_lbl = (
+        "🟢 فعال (تأیید پیش از پرداخت الزامی است)"
+        if plan.product.requires_pre_purchase_terms
+        else "⚪ غیرفعال (خرید مستقیم بدون تیک قوانین)"
+    )
+    lines.extend([
+        f"🖼️ بنر محصول · {banner_lbl}",
+        f"📜 قوانین اکانت پیش از خرید · {terms_lbl}",
+    ])
     if plan.activation_guide:
         lines.append(f"📖 راهنمای فعال‌سازی · {_shorten(' '.join(plan.activation_guide.split()), 140)}")
 
@@ -237,6 +257,12 @@ def render_admin_plan_detail(plan_id: int, *, notice: str = "") -> CatalogMenu:
     ])
     rows.append([
         InlineKeyboardButton(
+            text="🖼️ تصویر بنر و قوانین اکانت محصول",
+            callback_data=f"{PROD_MEDIA_TERMS_PREFIX}{plan.pk}",
+        )
+    ])
+    rows.append([
+        InlineKeyboardButton(
             text=("🗄️ بایگانی کردن این پلن" if plan.is_active else "♻️ فعال‌سازی مجدد این پلن"),
             callback_data=f"{TOGGLE_PLAN_PREFIX}{plan.pk}",
         )
@@ -247,6 +273,79 @@ def render_admin_plan_detail(plan_id: int, *, notice: str = "") -> CatalogMenu:
     ])
     bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
     return CatalogMenu(_message(title, notice, "\n".join(lines)), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+
+
+def render_admin_product_media_terms(plan_id: int, *, notice: str = "") -> CatalogMenu:
+    plan = plans_with_stock_and_waitlist_summary(only_stock_plans=False, include_inactive=True).filter(pk=plan_id).first()
+    if plan is None:
+        return render_admin_stock_hub(notice="⚠️ پلن یا محصول مورد نظر یافت نشد.")
+    product = plan.product
+    title = f"🖼️ بنر و قوانین پیش از خرید · {_shorten(product.name, 26)}"
+
+    if product.banner_image:
+        banner_state = "🟢 فعال (فایل آپلودشده در پنل وب)"
+    elif product.telegram_banner_file_id:
+        banner_state = "🟢 فعال (تصویر ثبت‌شده مستقیم در ربات تلگرام)"
+    elif product.banner_url:
+        banner_state = f"🟢 فعال (لینک HTTPS: {_shorten(product.banner_url, 44)})"
+    else:
+        banner_state = "⚪ بدون بنر (نمایش متنی استاندارد)"
+
+    terms_state = (
+        "🟢 فعال — مشتری پیش از دیدن درگاه پرداخت باید تیک تأیید قوانین را بزند"
+        if product.requires_pre_purchase_terms
+        else "⚪ غیرفعال — مشتری بدون مرحلهٔ تأیید قوانین مستقیماً خرید می‌کند"
+    )
+    terms_preview = (
+        f"«{_shorten(product.effective_account_terms, 320)}»"
+        if product.effective_account_terms
+        else "ثبت نشده"
+    )
+
+    body = "\n".join([
+        f"محصول · {product.name} (تغییرات روی تمام پلن‌های این محصول اعمال می‌شود)",
+        f"• وضعیت تصویر/بنر · {banner_state}",
+        f"• وضعیت تأیید قوانین پیش از خرید · {terms_state}",
+        f"• متن قوانین اکانت · {terms_preview}",
+    ])
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="🖼️ ارسال عکس یا لینک بنر محصول",
+                callback_data=f"{ASK_PROD_BANNER_PREFIX}{plan.pk}",
+            )
+        ],
+    ]
+    if product.has_banner:
+        rows.append([
+            InlineKeyboardButton(
+                text="🗑️ حذف تصویر بنر محصول",
+                callback_data=f"{CLEAR_PROD_BANNER_PREFIX}{plan.pk}",
+            )
+        ])
+    rows.append([
+        InlineKeyboardButton(
+            text="📜 ثبت / ویرایش متن قوانین اکانت",
+            callback_data=f"{ASK_PROD_TERMS_PREFIX}{plan.pk}",
+        )
+    ])
+    rows.append([
+        InlineKeyboardButton(
+            text=(
+                "🟢 الزام تأیید قوانین پیش از خرید: فعال (لمس برای خاموش)"
+                if product.requires_pre_purchase_terms
+                else "⚪ الزام تأیید قوانین پیش از خرید: غیرفعال (لمس برای روشن)"
+            ),
+            callback_data=f"{TOGGLE_PROD_TERMS_PREFIX}{plan.pk}",
+        )
+    ])
+    rows.append([
+        InlineKeyboardButton(text="↩️ بازگشت به مدیریت پلن", callback_data=f"{PLAN_VIEW_PREFIX}{plan.pk}"),
+        _button(HOME_LABEL, HOME),
+    ])
+    bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+    return CatalogMenu(_message(title, notice, body), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
 
 
 # ==============================================================================
@@ -570,6 +669,72 @@ def handle_admin_stock_or_coupon_callback(
         extra = f" · 🔔 اعلان موجود شدن برای {_number(notified)} مشتری ارسال شد!" if notified > 0 else ""
         return render_admin_plan_detail(pid, notice=f"✅ پلن {word}{extra}"), notified > 0
 
+    if data.startswith(PROD_MEDIA_TERMS_PREFIX):
+        clear_pending_input(bot_id, chat_id)
+        pid = int(data[len(PROD_MEDIA_TERMS_PREFIX) :])
+        return render_admin_product_media_terms(pid), False
+
+    if data.startswith(ASK_PROD_BANNER_PREFIX):
+        pid = int(data[len(ASK_PROD_BANNER_PREFIX) :])
+        cache.set(pending_input_key(bot_id, chat_id), ("edit_prod_banner", message_id, pid), STATE_TTL)
+        return (
+            _render_prompt(
+                "🖼️ ارسال تصویر / بنر اختصاصی محصول",
+                "عکس مورد نظر خود را مستقیماً به‌صورت «تصویر (Photo)» در همین گفت‌وگو ارسال کنید، "
+                "یا لینک مستقیم HTTPS تصویر را بفرستید (برای حذف بنر، علامت - بفرستید):",
+                f"{PROD_MEDIA_TERMS_PREFIX}{pid}",
+            ),
+            False,
+        )
+
+    if data.startswith(CLEAR_PROD_BANNER_PREFIX):
+        clear_pending_input(bot_id, chat_id)
+        pid = int(data[len(CLEAR_PROD_BANNER_PREFIX) :])
+        plan = plans_with_stock_and_waitlist_summary(only_stock_plans=False, include_inactive=True).filter(pk=pid).first()
+        if plan is None:
+            return render_admin_stock_hub(notice="⚠️ پلن یافت نشد."), False
+        clear_product_banner(product_id=plan.product_id)
+        return render_admin_product_media_terms(pid, notice="🗑️ تصویر بنر محصول حذف شد."), False
+
+    if data.startswith(ASK_PROD_TERMS_PREFIX):
+        pid = int(data[len(ASK_PROD_TERMS_PREFIX) :])
+        cache.set(pending_input_key(bot_id, chat_id), ("edit_prod_terms", message_id, pid), STATE_TTL)
+        return (
+            _render_prompt(
+                "📜 ثبت / ویرایش قوانین مهم استفاده از اکانت",
+                "متن قوانین مهم این محصول را بنویسید (با ذخیرهٔ متن، تیک تأیید پیش از خرید برای این محصول فعال می‌شود؛ "
+                "برای حذف کامل قوانین، علامت - بفرستید):\n\n"
+                "نمونه: تغییر رمز یا پروفایل اکانت اشتراکی باعث ابطال فوری گارانتی می‌شود.",
+                f"{PROD_MEDIA_TERMS_PREFIX}{pid}",
+            ),
+            False,
+        )
+
+    if data.startswith(TOGGLE_PROD_TERMS_PREFIX):
+        clear_pending_input(bot_id, chat_id)
+        pid = int(data[len(TOGGLE_PROD_TERMS_PREFIX) :])
+        plan = plans_with_stock_and_waitlist_summary(only_stock_plans=False, include_inactive=True).filter(pk=pid).first()
+        if plan is None:
+            return render_admin_stock_hub(notice="⚠️ پلن یافت نشد."), False
+        try:
+            updated_prod = toggle_product_terms_requirement(product_id=plan.product_id)
+        except ValidationError:
+            cache.set(pending_input_key(bot_id, chat_id), ("edit_prod_terms", message_id, pid), STATE_TTL)
+            return (
+                _render_prompt(
+                    "📜 ثبت متن قوانین پیش از فعال‌سازی",
+                    "هنوز متنی برای قوانین این محصول ثبت نشده است. لطفاً متن قوانین استفاده از اکانت را ارسال کنید تا فعال شود:",
+                    f"{PROD_MEDIA_TERMS_PREFIX}{pid}",
+                ),
+                False,
+            )
+        state_word = (
+            "فعال شد 🟢 (مشتری پیش از پرداخت باید قوانین را تأیید کند)"
+            if updated_prod.require_terms_acceptance
+            else "غیرفعال شد ⚪ (مشتری بدون تیک قوانین مستقیماً خرید می‌کند)"
+        )
+        return render_admin_product_media_terms(pid, notice=f"✅ الزام تأیید قوانین {state_word}"), False
+
     # --- Coupon callbacks ---
     if data == OPEN_COUPONS_HUB:
         clear_pending_input(bot_id, chat_id)
@@ -755,6 +920,56 @@ def apply_typed_or_file_admin_stock_input_sync(
             clear_pending_input(bot_id, chat_id)
             return render_admin_plan_detail(p.pk, notice="✅ راهنمای فعال‌سازی پلن ذخیره شد."), False
 
+        if mode == "edit_prod_banner":
+            plan = plans_with_stock_and_waitlist_summary(only_stock_plans=False, include_inactive=True).filter(pk=target_id).first()
+            if plan is None:
+                clear_pending_input(bot_id, chat_id)
+                return render_admin_stock_hub(notice="⚠️ پلن یافت نشد."), False
+            try:
+                updated_prod = set_product_banner_url(product_id=plan.product_id, raw_url=raw_text)
+            except ValidationError as exc:
+                return (
+                    _render_prompt(
+                        "🖼️ ارسال تصویر / بنر اختصاصی محصول",
+                        "یک تصویر (Photo) ارسال کنید یا لینک مستقیم معتبر با پیشوند https:// بفرستید:",
+                        f"{PROD_MEDIA_TERMS_PREFIX}{target_id}",
+                        error_notice=" ".join(exc.messages),
+                    ),
+                    False,
+                )
+            clear_pending_input(bot_id, chat_id)
+            msg = "✅ لینک بنر محصول ذخیره شد." if updated_prod.has_banner else "🗑️ تصویر بنر محصول حذف شد."
+            return render_admin_product_media_terms(target_id, notice=msg), False
+
+        if mode == "edit_prod_terms":
+            plan = plans_with_stock_and_waitlist_summary(only_stock_plans=False, include_inactive=True).filter(pk=target_id).first()
+            if plan is None:
+                clear_pending_input(bot_id, chat_id)
+                return render_admin_stock_hub(notice="⚠️ پلن یافت نشد."), False
+            try:
+                updated_prod = set_product_account_terms(
+                    product_id=plan.product_id,
+                    raw_terms=raw_text,
+                    enable_requirement=True,
+                )
+            except ValidationError as exc:
+                return (
+                    _render_prompt(
+                        "📜 ثبت قوانین مهم استفاده از اکانت",
+                        "متن قوانین (حداکثر ۱٬۲۰۰ نویسه) را وارد کنید:",
+                        f"{PROD_MEDIA_TERMS_PREFIX}{target_id}",
+                        error_notice=" ".join(exc.messages),
+                    ),
+                    False,
+                )
+            clear_pending_input(bot_id, chat_id)
+            msg = (
+                "✅ قوانین اکانت ذخیره و تأیید پیش از خرید برای این محصول فعال شد."
+                if updated_prod.requires_pre_purchase_terms
+                else "🗑️ قوانین اکانت حذف و تأیید پیش از خرید غیرفعال شد."
+            )
+            return render_admin_product_media_terms(target_id, notice=msg), False
+
         if mode == "new_auto_plan":
             try:
                 p = create_auto_stock_plan_from_spec(raw_text)
@@ -797,5 +1012,31 @@ def apply_typed_or_file_admin_stock_input_sync(
 
         clear_pending_input(bot_id, chat_id)
         return render_admin_stock_hub(), False
+    finally:
+        connections.close_all()
+
+
+def apply_uploaded_admin_product_photo_sync(
+    photo_file_id: str,
+    *,
+    pending_state: tuple,
+    bot_id: int,
+    chat_id: int,
+) -> CatalogMenu | None:
+    """Save an uploaded Telegram Photo (`file_id`) as the product's custom banner when awaiting `edit_prod_banner`."""
+    try:
+        mode, _target_msg_id, target_id = pending_state
+        if mode != "edit_prod_banner":
+            return None
+        plan = plans_with_stock_and_waitlist_summary(only_stock_plans=False, include_inactive=True).filter(pk=target_id).first()
+        if plan is None:
+            clear_pending_input(bot_id, chat_id)
+            return render_admin_stock_hub(notice="⚠️ پلن مورد نظر یافت نشد.")
+        set_product_telegram_banner(product_id=plan.product_id, file_id=photo_file_id)
+        clear_pending_input(bot_id, chat_id)
+        return render_admin_product_media_terms(
+            target_id,
+            notice="✅ تصویر/بنر اختصاصی محصول با موفقیت در دیتابیس ذخیره شد!",
+        )
     finally:
         connections.close_all()

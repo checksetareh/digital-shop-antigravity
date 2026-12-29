@@ -32,7 +32,7 @@ from orders.wallet_topups import (
     has_applied_topup_credit,
     validate_stars_topup_pre_checkout,
 )
-from . import customer_input_checkout, discount_checkout, quantity_checkout
+from . import customer_input_checkout, discount_checkout, quantity_checkout, terms_checkout
 from .catalog import (
     ACCOUNT,
     CatalogMenu,
@@ -233,6 +233,7 @@ def prepare_toman_checkout_sync(
         )
         applied_code = quote.code if quote is not None else None
         saved_cust_input = customer_input_checkout.get_saved_customer_input(bot_id, user.id, plan_id)
+        terms_ok = terms_checkout.has_accepted_terms_for_plan(bot_id, user.id, plan_id)
         order, attempt, url = start_toman_gateway_checkout(
             customer=customer,
             plan_id=plan_id,
@@ -240,10 +241,12 @@ def prepare_toman_checkout_sync(
             quantity=qty,
             discount_code=applied_code,
             customer_input=saved_cust_input,
+            terms_accepted=terms_ok,
         )
         discount_checkout.clear_active_coupon(bot_id, user.id, message_id)
         quantity_checkout.clear_selected_quantity(bot_id, user.id, message_id)
         customer_input_checkout.clear_saved_customer_input(bot_id, user.id, plan_id)
+        terms_checkout.clear_accepted_terms_for_plan(bot_id, user.id, plan_id)
         return _render_toman_invoice_menu(order, attempt, url, back_cb)
     except PhoneVerificationRequired as exc:
         from . import phone_verification_bot
@@ -290,6 +293,7 @@ def prepare_stars_checkout_sync(
         )
         applied_code = quote.code if quote is not None else None
         saved_cust_input = customer_input_checkout.get_saved_customer_input(bot_id, user.id, plan_id)
+        terms_ok = terms_checkout.has_accepted_terms_for_plan(bot_id, user.id, plan_id)
         order, attempt, payload = start_stars_checkout(
             bot_id=bot_id,
             customer=customer,
@@ -298,10 +302,12 @@ def prepare_stars_checkout_sync(
             quantity=qty,
             discount_code=applied_code,
             customer_input=saved_cust_input,
+            terms_accepted=terms_ok,
         )
         discount_checkout.clear_active_coupon(bot_id, user.id, message_id)
         quantity_checkout.clear_selected_quantity(bot_id, user.id, message_id)
         customer_input_checkout.clear_saved_customer_input(bot_id, user.id, plan_id)
+        terms_checkout.clear_accepted_terms_for_plan(bot_id, user.id, plan_id)
 
         stars_amount = int(attempt.expected_amount)
         title = "⭐ صورتحساب Telegram Stars ارسال شد"

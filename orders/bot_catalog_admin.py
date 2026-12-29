@@ -25,6 +25,7 @@ from catalog.models import (
 )
 from catalog.services import archive_discount_codes, archive_plans, restore_discount_codes, restore_plans
 from catalog.stock import _build_stock_unit, insert_stock_codes
+from catalog.validators import is_valid_https_url
 from .models import Order, StockWaitlistEntry
 from .reporting import format_persian_amount
 from .waitlist import dispatch_back_in_stock_alerts_for_plan
@@ -245,6 +246,86 @@ def update_plan_activation_guide(*, plan_id: int, raw_guide: str) -> ProductPlan
     plan.activation_guide = cleaned
     plan.save(update_fields=["activation_guide", "updated_at"])
     return ProductPlan.objects.select_related("product__category").get(pk=plan.pk)
+
+
+@transaction.atomic
+def set_product_telegram_banner(*, product_id: int, file_id: str) -> Product:
+    product = Product.objects.select_for_update().filter(pk=product_id).first()
+    if product is None:
+        raise ValidationError("محصول مورد نظر یافت نشد.")
+    cleaned_id = (file_id or "").strip()
+    if not cleaned_id or len(cleaned_id) > 255:
+        raise ValidationError("شناسهٔ تصویر تلگرام معتبر نیست.")
+    product.telegram_banner_file_id = cleaned_id
+    product.banner_url = ""
+    if product.banner_image:
+        product.banner_image = None
+    product.save(update_fields=["telegram_banner_file_id", "banner_url", "banner_image", "updated_at"])
+    return Product.objects.select_related("category").get(pk=product.pk)
+
+
+@transaction.atomic
+def set_product_banner_url(*, product_id: int, raw_url: str) -> Product:
+    product = Product.objects.select_for_update().filter(pk=product_id).first()
+    if product is None:
+        raise ValidationError("محصول مورد نظر یافت نشد.")
+    cleaned = (raw_url or "").strip()
+    if cleaned in ("-", "حذف", "خالی", "clear"):
+        return clear_product_banner(product_id=product.pk)
+    if not is_valid_https_url(cleaned) or len(cleaned) > 500:
+        raise ValidationError("لینک تصویر باید یک آدرس معتبر با پیشوند https:// باشد.")
+    product.banner_url = cleaned
+    product.telegram_banner_file_id = ""
+    if product.banner_image:
+        product.banner_image = None
+    product.full_clean()
+    product.save(update_fields=["banner_url", "telegram_banner_file_id", "banner_image", "updated_at"])
+    return Product.objects.select_related("category").get(pk=product.pk)
+
+
+@transaction.atomic
+def clear_product_banner(*, product_id: int) -> Product:
+    product = Product.objects.select_for_update().filter(pk=product_id).first()
+    if product is None:
+        raise ValidationError("محصول مورد نظر یافت نشد.")
+    product.banner_image = None
+    product.banner_url = ""
+    product.telegram_banner_file_id = ""
+    product.save(update_fields=["banner_image", "banner_url", "telegram_banner_file_id", "updated_at"])
+    return Product.objects.select_related("category").get(pk=product.pk)
+
+
+@transaction.atomic
+def set_product_account_terms(*, product_id: int, raw_terms: str, enable_requirement: bool = True) -> Product:
+    product = Product.objects.select_for_update().filter(pk=product_id).first()
+    if product is None:
+        raise ValidationError("محصول مورد نظر یافت نشد.")
+    cleaned = (raw_terms or "").strip()
+    if cleaned in ("-", "حذف", "خالی", "clear"):
+        product.account_terms_text = ""
+        product.require_terms_acceptance = False
+    else:
+        if len(cleaned) > 1200:
+            raise ValidationError("متن قوانین اکانت حداکثر ۱٬۲۰۰ نویسه می‌تواند باشد.")
+        product.account_terms_text = cleaned
+        if enable_requirement:
+            product.require_terms_acceptance = True
+    product.full_clean()
+    product.save(update_fields=["account_terms_text", "require_terms_acceptance", "updated_at"])
+    return Product.objects.select_related("category").get(pk=product.pk)
+
+
+@transaction.atomic
+def toggle_product_terms_requirement(*, product_id: int) -> Product:
+    product = Product.objects.select_for_update().filter(pk=product_id).first()
+    if product is None:
+        raise ValidationError("محصول مورد نظر یافت نشد.")
+    if not product.require_terms_acceptance and not product.effective_account_terms:
+        raise ValidationError("برای فعال کردن الزام تأیید قوانین، ابتدا متن قوانین اکانت را ثبت کنید.")
+    product.require_terms_acceptance = not product.require_terms_acceptance
+    product.full_clean()
+    product.save(update_fields=["require_terms_acceptance", "updated_at"])
+    return Product.objects.select_related("category").get(pk=product.pk)
 
 
 @transaction.atomic

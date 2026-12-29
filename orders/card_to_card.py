@@ -358,6 +358,7 @@ def start_order_card_to_card_checkout(
     quantity: int = 1,
     discount_code: str | None = None,
     customer_input: str = "",
+    terms_accepted: bool = False,
     selector=secret_choice,
 ) -> CardToCardSubmission:
     """Atomically reserve inventory and assign an eligible destination card for Card-to-Card order payment."""
@@ -376,6 +377,13 @@ def start_order_card_to_card_checkout(
         raise ValidationError("قیمت این پلن تغییر کرده است. لطفاً دوباره جزئیات پلن را مشاهده کنید.")
 
     cleaned_input = clean_customer_account_input(customer_input, required=plan.requires_customer_input)
+    from .reservations import validate_pre_purchase_terms_acceptance
+
+    validate_pre_purchase_terms_acceptance(
+        required=plan.product.require_terms_acceptance,
+        terms_text=plan.product.account_terms_text,
+        terms_accepted=bool(terms_accepted),
+    )
     normalized_code = normalize_discount_code(discount_code) if discount_code else ""
     now = timezone.now()
 
@@ -432,6 +440,7 @@ def start_order_card_to_card_checkout(
         quantity=qty,
         discount_code=normalized_code or None,
         customer_input=cleaned_input,
+        terms_accepted=terms_accepted,
     )
     if order.amount <= 0:
         raise ValidationError("سفارش رایگان نیاز به کارت‌به‌کارت ندارد؛ از دکمهٔ دریافت رایگان استفاده کنید.")

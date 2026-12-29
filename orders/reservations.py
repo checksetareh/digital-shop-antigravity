@@ -76,6 +76,8 @@ def _plan_snapshot_full(plan):
         "supplier_provider_id",
         "supplier_service_id",
         "supplier_cost_price",
+        "product__require_terms_acceptance",
+        "product__account_terms_text",
     )
     sql, params = snapshot.query.sql_with_params()
     with connection.cursor() as cursor:
@@ -96,6 +98,8 @@ def _plan_snapshot_full(plan):
         supplier_provider_id,
         supplier_service_id,
         supplier_cost_price,
+        require_terms,
+        account_terms_text,
     ) = row
     supplier_provider_name = ""
     if supplier_provider_id is not None:
@@ -121,6 +125,8 @@ def _plan_snapshot_full(plan):
         supplier_provider_name,
         supplier_service_id,
         supplier_cost_price,
+        bool(require_terms),
+        account_terms_text or "",
     )
 
 
@@ -139,6 +145,24 @@ def clean_customer_account_input(raw_input: str | None, *, required: bool) -> st
     if len(cleaned) > 1500:
         raise ValidationError("طول مشخصات واردشده بیش از حد مجاز (۱٬۵۰۰ نویسه) است.")
     return cleaned
+
+
+def validate_pre_purchase_terms_acceptance(
+    *,
+    required: bool,
+    terms_text: str | None,
+    terms_accepted: bool,
+    now=None,
+) -> tuple:
+    """Enforce optional per-product pre-purchase terms checkbox and return immutable snapshot values."""
+    cleaned_terms = (terms_text or "").strip()
+    if not (required and cleaned_terms):
+        return None, ""
+    if not terms_accepted:
+        raise ValidationError(
+            "پیش از خرید این محصول، مطالعه و تأیید «قوانین مهم استفاده از اکانت» الزامی است."
+        )
+    return (timezone.now() if now is None else now), cleaned_terms[:1200]
 
 
 @contextmanager
@@ -172,6 +196,7 @@ def start_purchase(
     quantity: int = 1,
     discount_code: str | None = None,
     customer_input: str = "",
+    terms_accepted: bool = False,
 ):
     if not isinstance(attempt_key, str) or not attempt_key.strip() or len(attempt_key) > 128:
         raise ValidationError("کلید تلاش خرید نامعتبر است.")
@@ -199,12 +224,21 @@ def start_purchase(
         supplier_provider_name,
         supplier_service_id,
         supplier_cost_price,
+        require_terms,
+        account_terms_text,
     ) = _plan_snapshot_full(plan)
     is_supplier = supplier_provider_id is not None
     if is_supplier:
         is_manual = False
     cleaned_input = clean_customer_account_input(customer_input, required=bool(requires_input))
     prompt_snap = ((input_prompt or "").strip() or DEFAULT_CUSTOMER_INPUT_PROMPT) if requires_input else ""
+    now_ts = timezone.now()
+    terms_ts, terms_snap = validate_pre_purchase_terms_acceptance(
+        required=bool(require_terms),
+        terms_text=account_terms_text,
+        terms_accepted=bool(terms_accepted),
+        now=now_ts,
+    )
     gross_price = price * qty
     vip_quote = evaluate_automatic_vip_discount(customer=locked_customer, base_price=gross_price)
     final_amount = vip_quote.price_after_vip
@@ -245,8 +279,10 @@ def start_purchase(
         supplier_cost_amount_snapshot=total_supplier_cost,
         customer_input=cleaned_input,
         customer_input_prompt_snapshot=prompt_snap,
+        terms_accepted_at=terms_ts,
+        accepted_terms_snapshot=terms_snap,
         unit=ProductPlan.PRICE_UNIT,
-        reserved_until=timezone.now() + timedelta(minutes=settings.RESERVATION_TTL_MINUTES),
+        reserved_until=now_ts + timedelta(minutes=settings.RESERVATION_TTL_MINUTES),
     )
     if not is_manual and not is_supplier:
         free = StockUnit.objects.filter(plan=plan, status=StockUnit.Status.AVAILABLE)

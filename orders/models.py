@@ -349,6 +349,18 @@ class Order(models.Model):
         default="",
         db_default="",
     )
+    terms_accepted_at = models.DateTimeField(
+        "زمان تأیید قوانین اکانت پیش از خرید",
+        null=True,
+        blank=True,
+    )
+    accepted_terms_snapshot = models.TextField(
+        "متن قوانین تأییدشدهٔ محصول در زمان سفارش",
+        max_length=1200,
+        blank=True,
+        default="",
+        db_default="",
+    )
     manual_fulfillment_status = models.CharField(
         "وضعیت تحویل دستی",
         max_length=16,

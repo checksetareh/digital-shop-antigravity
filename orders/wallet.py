@@ -24,6 +24,7 @@ from .reservations import (
     _short_transaction,
     clean_customer_account_input,
     clean_order_quantity,
+    validate_pre_purchase_terms_acceptance,
 )
 from .vip import assert_customer_not_banned, evaluate_automatic_vip_discount, resolve_customer_vip_profile
 
@@ -117,6 +118,7 @@ def purchase_with_wallet(
     quantity: int = 1,
     discount_code: str | None = None,
     customer_input: str = "",
+    terms_accepted: bool = False,
 ) -> WalletPurchaseResult:
     """Atomically debit wallet credit, allocate 1..N stock units, settle the order, and enqueue delivery."""
     if not isinstance(attempt_key, str) or not 0 < len(attempt_key.strip()) <= 128 or attempt_key != attempt_key.strip():
@@ -165,12 +167,19 @@ def purchase_with_wallet(
         supplier_provider_name,
         supplier_service_id,
         supplier_cost_price,
+        require_terms,
+        account_terms_text,
     ) = _plan_snapshot_full(plan)
     is_supplier = supplier_provider_id is not None
     if is_supplier:
         is_manual = False
     cleaned_input = clean_customer_account_input(customer_input, required=bool(requires_input))
     prompt_snap = ((input_prompt or "").strip() or DEFAULT_CUSTOMER_INPUT_PROMPT) if requires_input else ""
+    terms_ts, terms_snap = validate_pre_purchase_terms_acceptance(
+        required=bool(require_terms),
+        terms_text=account_terms_text,
+        terms_accepted=bool(terms_accepted),
+    )
     if quoted_price is not None:
         cleaned_quote = Order._meta.get_field("amount").clean(quoted_price, None)
         if cleaned_quote != base_price:
@@ -250,6 +259,8 @@ def purchase_with_wallet(
         supplier_cost_amount_snapshot=total_supplier_cost,
         customer_input=cleaned_input,
         customer_input_prompt_snapshot=prompt_snap,
+        terms_accepted_at=terms_ts,
+        accepted_terms_snapshot=terms_snap,
         unit=TOMAN_UNIT,
         placed_at=now,
         reserved_until=now + timedelta(minutes=settings.RESERVATION_TTL_MINUTES),

@@ -264,7 +264,7 @@ class OrderAdmin(SalesReadOnlyAdmin):
     fieldsets = (
         ("سفارش", {"fields": ("number", "placed_at", "status", "product_name", "plan_name", "duration_days",
                               "quantity_detail_display", "order_amount", "discount_display", "fulfillment_kind_display",
-                              "customer_input_display")}),
+                              "customer_input_display", "accepted_terms_display")}),
         ("تأمین‌کنندهٔ API (فروش مجدد)", {"fields": ("supplier_info_display",)}),
         ("رزرو", {"fields": ("reservation_state", "reserved_until")}),
         ("پرداخت", {"fields": ("payment_state", "settlement_info", "review_info")}),
@@ -442,6 +442,13 @@ class OrderAdmin(SalesReadOnlyAdmin):
         if obj.customer_input_prompt_snapshot:
             return f"{obj.customer_input_prompt_snapshot}\n{obj.customer_input}"
         return obj.customer_input
+
+    @admin.display(description="تأیید قوانین اکانت پیش از خرید")
+    def accepted_terms_display(self, obj):
+        if not obj.accepted_terms_snapshot:
+            return "— (این محصول در زمان سفارش نیازمند تأیید قوانین نبود)"
+        stamp = f" در {local_datetime(obj.terms_accepted_at)}" if obj.terms_accepted_at else ""
+        return f"✅ تأییدشده توسط مشتری پیش از پرداخت{stamp}:\n«{obj.accepted_terms_snapshot}»"
 
     @admin.display(description="یادداشت/پیام اقدام اپراتور")
     def manual_operator_note_display(self, obj):

@@ -1,9 +1,14 @@
+from contextlib import closing
 from decimal import Decimal
 from functools import wraps
+from http.client import HTTPSConnection
 import json
+import mimetypes
+from pathlib import Path
 from secrets import token_hex
 
 from django import forms
+from django.conf import settings
 from django.contrib import admin, messages
 from django.contrib.admin.exceptions import DisallowedModelAdminToField
 from django.contrib.admin.models import ADDITION, CHANGE, LogEntry
@@ -16,7 +21,7 @@ from django.core.cache import cache
 from django.core.exceptions import PermissionDenied, SuspiciousOperation, ValidationError
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Q, prefetch_related_objects
-from django.http import Http404, HttpResponseBadRequest, HttpResponseNotAllowed, HttpResponseServerError
+from django.http import Http404, HttpResponse, HttpResponseBadRequest, HttpResponseNotAllowed, HttpResponseServerError
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import path, reverse
 from django.utils import formats, timezone
@@ -254,21 +259,172 @@ class ProductPlanInline(admin.StackedInline):
     ordering = ("sort_order", "pk")
 
 
+class ProductMediaAndTermsFilter(admin.SimpleListFilter):
+    title = "بنر و قوانین پیش از خرید"
+    parameter_name = "media_terms"
+
+    def lookups(self, request, model_admin):
+        return (
+            ("has_banner", "🖼️ دارای تصویر/بنر اختصاصی"),
+            ("requires_terms", "📜 دارای الزام تأیید قوانین پیش از خرید"),
+        )
+
+    def queryset(self, request, queryset):
+        val = self.value()
+        if val == "has_banner":
+            return queryset.filter(
+                (Q(banner_image__isnull=False) & ~Q(banner_image=""))
+                | ~Q(banner_url="")
+                | ~Q(telegram_banner_file_id="")
+            )
+        if val == "requires_terms":
+            return queryset.filter(require_terms_acceptance=True).exclude(account_terms_text="")
+        return queryset
+
+
+class ProductAdminForm(forms.ModelForm):
+    clear_telegram_banner = forms.BooleanField(
+        label="حذف تصویر ثبت‌شده از داخل ربات تلگرام",
+        required=False,
+        help_text="اگر برای این محصول از داخل ربات تلگرام (/stock) عکس آپلود کرده‌اید، با زدن این تیک حذف می‌شود.",
+    )
+
+    class Meta:
+        model = Product
+        fields = "__all__"
+        widgets = {
+            "account_terms_text": forms.Textarea(attrs={"rows": 4}),
+        }
+
+    def save(self, commit=True):
+        instance = super().save(commit=False)
+        if self.cleaned_data.get("clear_telegram_banner"):
+            instance.telegram_banner_file_id = ""
+        elif "banner_image" in self.changed_data and instance.banner_image:
+            instance.telegram_banner_file_id = ""
+        if commit:
+            instance.save()
+            self.save_m2m()
+        return instance
+
+
 @admin.register(Product)
 class ProductAdmin(CatalogAdmin):
-    list_display = ("name", "category", "status_badge", "sort_order", "updated_at")
-    search_fields = ("name", "slug", "description", "category__name")
-    list_filter = (ArchiveStatusFilter, "category")
+    form = ProductAdminForm
+    list_display = ("name", "category", "media_and_terms_badge", "status_badge", "sort_order", "updated_at")
+    search_fields = ("name", "slug", "description", "account_terms_text", "category__name")
+    list_filter = (ArchiveStatusFilter, ProductMediaAndTermsFilter, "category")
     list_select_related = ("category",)
     ordering = ("sort_order", "pk")
     prepopulated_fields = {"slug": ("name",)}
     autocomplete_fields = ("category",)
-    fields = (
-        "category", "name", "slug", "description", "is_active", "sort_order",
-        "created_at", "updated_at",
+    readonly_fields = ("banner_preview", "created_at", "updated_at")
+    fieldsets = (
+        ("اطلاعات اصلی محصول", {
+            "fields": ("category", "name", "slug", "description", "is_active", "sort_order"),
+        }),
+        ("تصویر / بنر اختصاصی محصول در ویترین ربات (اختیاری)", {
+            "fields": ("banner_preview", "banner_image", "banner_url", "clear_telegram_banner"),
+            "description": (
+                "افزودن تصویر کاملاً اختیاری است. می‌توانید فایل تصویر را آپلود کنید، لینک HTTPS بدهید "
+                "یا مستقیم از داخل ربات تلگرام (/stock) عکس بفرستید."
+            ),
+        }),
+        ("قوانین مهم استفاده از اکانت و تأیید پیش از خرید (اختیاری — ویژه اکانت‌های حساس)", {
+            "fields": ("require_terms_acceptance", "account_terms_text"),
+            "description": (
+                "اگر «الزام تأیید قوانین اکانت پیش از خرید» را روشن نکنید، مشتری بدون هیچ مرحلهٔ اضافی خرید می‌کند. "
+                "تنها برای محصولات حساسی که تشخیص می‌دهید آن را فعال نمایید."
+            ),
+        }),
+        ("زمان‌بندی ثبت", {
+            "fields": ("created_at", "updated_at"),
+        }),
     )
     inlines = (ProductPlanInline,)
     actions = ("archive_selected", "restore_selected")
+
+    def get_urls(self):
+        return [
+            path(
+                "<int:object_id>/banner-preview/",
+                self.admin_site.admin_view(self.banner_preview_view),
+                name="catalog_product_banner_preview",
+            ),
+        ] + super().get_urls()
+
+    @admin.display(description="بنر / قوانین")
+    def media_and_terms_badge(self, obj):
+        tags = []
+        if obj.has_banner:
+            tags.append("🖼️ بنر")
+        if obj.requires_pre_purchase_terms:
+            tags.append("📜 تأیید قوانین")
+        return " · ".join(tags) or "—"
+
+    @admin.display(description="پیش‌نمایش بنر فعلی")
+    def banner_preview(self, obj):
+        if not obj or not obj.pk or not obj.has_banner:
+            return "بدون تصویر بنر (نمایش متنی استاندارد)"
+        if obj.banner_image or obj.telegram_banner_file_id:
+            preview_url = reverse("admin:catalog_product_banner_preview", args=[obj.pk])
+            src_note = (
+                f"فایل آپلودشده ({Path(obj.banner_image.name).name})"
+                if obj.banner_image
+                else "تصویر ثبت‌شده از داخل ربات تلگرام"
+            )
+            return format_html(
+                '<div><img src="{}" alt="بنر محصول" style="max-height: 160px; max-width: 340px; border-radius: 8px; border: 1px solid #ddd;"><div class="help">{}</div></div>',
+                preview_url,
+                src_note,
+            )
+        return format_html(
+            '<div><a href="{}" target="_blank" rel="noopener noreferrer">مشاهدهٔ لینک بنر HTTPS</a></div>',
+            obj.banner_url,
+        )
+
+    def banner_preview_view(self, request, object_id: int):
+        if not self.has_view_or_change_permission(request):
+            raise PermissionDenied
+        product = get_object_or_404(Product, pk=object_id)
+        if product.banner_image:
+            try:
+                with product.banner_image.open("rb") as fh:
+                    raw_bytes = fh.read(8 * 1024 * 1024 + 1)
+            except OSError as exc:
+                raise Http404("فایل تصویر یافت نشد.") from exc
+            mime_type, _ = mimetypes.guess_type(product.banner_image.name)
+            if mime_type not in ("image/jpeg", "image/png", "image/webp", "image/gif"):
+                mime_type = "image/jpeg"
+            resp = HttpResponse(raw_bytes[: 8 * 1024 * 1024], content_type=mime_type)
+            resp["X-Content-Type-Options"] = "nosniff"
+            resp["Cache-Control"] = "private, max-age=120"
+            return resp
+
+        if product.telegram_banner_file_id and settings.TELEGRAM_BOT_TOKEN:
+            token = settings.TELEGRAM_BOT_TOKEN
+            try:
+                with closing(HTTPSConnection("api.telegram.org", timeout=8)) as conn:
+                    conn.request("GET", f"/bot{token}/getFile?file_id={product.telegram_banner_file_id}")
+                    meta_resp = conn.getresponse()
+                    meta = json.loads(meta_resp.read(32768).decode("utf-8"))
+                file_path = (meta.get("result") or {}).get("file_path") or ""
+                if not meta.get("ok") or not file_path:
+                    raise Http404("تصویر تلگرام در دسترس نیست.")
+                with closing(HTTPSConnection("api.telegram.org", timeout=10)) as conn:
+                    conn.request("GET", f"/file/bot{token}/{file_path}")
+                    img_resp = conn.getresponse()
+                    if img_resp.status != 200:
+                        raise Http404("دانلود تصویر تلگرام ناموفق بود.")
+                    img_bytes = img_resp.read(8 * 1024 * 1024)
+            except (OSError, ValueError) as exc:
+                raise Http404("خطا در بازیابی تصویر از تلگرام.") from exc
+            resp = HttpResponse(img_bytes, content_type="image/jpeg")
+            resp["X-Content-Type-Options"] = "nosniff"
+            resp["Cache-Control"] = "private, max-age=300"
+            return resp
+
+        raise Http404("تصویری برای این محصول ثبت نشده است.")
 
     @admin.action(description="بایگانی محصولات انتخاب‌شده", permissions=["change"])
     def archive_selected(self, request, queryset):
