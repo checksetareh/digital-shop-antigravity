@@ -293,6 +293,15 @@ def start_toman_wallet_topup(
     if not ordered_adapters:
         raise ValidationError("درگاه پرداخت آنلاین تومانی در حال حاضر فعال نیست.")
 
+    from .phone_verification import assert_customer_phone_verified_for_payment
+
+    assert_customer_phone_verified_for_payment(
+        customer=fresh_customer,
+        channel_kind="toman_gateway",
+        amount_toman=credit_amount,
+        cfg=cfg,
+    )
+
     active_providers = {adapter.provider for adapter in ordered_adapters}
     recent_cutoff = timezone.now() - TOPUP_REUSE_TTL
     reusable = (
@@ -696,6 +705,15 @@ def start_stars_wallet_topup(
     if not stars_amount:
         raise ValidationError("شارژ کیف‌پول با Telegram Stars در حال حاضر فعال نیست یا نرخ تبدیل تنظیم نشده است.")
 
+    from .phone_verification import assert_customer_phone_verified_for_payment
+
+    assert_customer_phone_verified_for_payment(
+        customer=fresh_customer,
+        channel_kind="stars",
+        amount_toman=credit_amount,
+        cfg=cfg,
+    )
+
     environment = "live" if settings.SHOP_ENVIRONMENT == "production" else "sandbox"
     merchant_account = f"bot:{bot_id}"
     recent_cutoff = timezone.now() - TOPUP_REUSE_TTL
@@ -755,6 +773,14 @@ def validate_stars_topup_pre_checkout(
         from .vip import format_customer_ban_message
 
         return False, format_customer_ban_message(topup.customer)
+    from .phone_verification import does_payment_require_phone_verification
+
+    if does_payment_require_phone_verification(
+        customer=topup.customer,
+        channel_kind="stars",
+        amount_toman=topup.credit_amount,
+    ):
+        return False, "پیش از پرداخت، ابتدا شماره موبایل خود را در ربات تأیید کنید."
     if not get_storefront_config().store_credit_enabled:
         return False, "کیف‌پول فروشگاه در حال حاضر غیرفعال است."
     if currency != "XTR" or total_amount != int(topup.expected_amount):

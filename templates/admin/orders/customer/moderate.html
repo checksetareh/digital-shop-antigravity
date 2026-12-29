@@ -40,6 +40,16 @@
           {% else %}
             <span style="color: #1b7e3c; font-weight: bold;">✅ آزاد و فعال</span>
           {% endif %}
+          · <strong>احراز شماره موبایل:</strong>
+          {% if customer.verified_phone_number %}
+            <span style="color: #1b7e3c; font-weight: bold;"><bdi>📱 {{ customer.verified_phone_number }}</bdi></span>
+            {% if phone_verified_at_str %}({{ phone_verified_at_str }}){% endif %}
+          {% else %}
+            <span>ثبت نشده</span>
+          {% endif %}
+          {% if customer.phone_verification_exempt %}
+            <span style="color: #0d6efd; font-weight: bold;"> · 🛡️ معافیت دستی فعال</span>
+          {% endif %}
         </div>
       </div>
     </fieldset>
@@ -181,5 +191,51 @@
         </div>
       {% endif %}
     </form>
+
+    <!-- 4. Anti-Fraud Phone Verification Moderation -->
+    <fieldset class="module aligned" style="margin-top: 24px;">
+      <h2>۴. احراز هویت شماره موبایل (ضدتقلب پرداخت)</h2>
+      <div class="form-row">
+        <div>
+          <strong>شماره موبایل تأییدشدهٔ فعلی:</strong>
+          {% if customer.verified_phone_number %}
+            <bdi>{{ customer.verified_phone_number }}</bdi>
+            {% if phone_verified_at_str %} · زمان تأیید: {{ phone_verified_at_str }}{% endif %}
+          {% else %}
+            — (هنوز شماره‌ای تأیید نشده است)
+          {% endif %}
+          <br>
+          <strong>وضعیت معافیت دستی مدیریت:</strong>
+          {% if customer.phone_verification_exempt %}
+            <span style="color: #1b7e3c; font-weight: bold;">🛡️ فعال (می‌تواند بدون شمارهٔ موبایل ایران پرداخت کند)</span>
+          {% else %}
+            استاندارد (تابع قوانین ضدتقلب فروشگاه)
+          {% endif %}
+          <div class="help">
+            از گزینهٔ «معافیت دستی» برای مشتریان معتبر خارج از کشور یا همکاران ویژه که سیم‌کارت ایران (+989...) ندارند استفاده کنید.
+          </div>
+        </div>
+      </div>
+    </fieldset>
+    <div class="submit-row" style="display: flex; gap: 10px; flex-wrap: wrap;">
+      <form method="post" novalidate style="margin: 0;">
+        {% csrf_token %}
+        <input type="hidden" name="token" value="{{ token }}">
+        <input type="hidden" name="action" value="toggle_phone_exempt">
+        {% if customer.phone_verification_exempt %}
+          <input type="submit" value="لغو معافیت احراز موبایل">
+        {% else %}
+          <input type="submit" class="default" value="🛡️ اعطای معافیت دستی از احراز موبایل">
+        {% endif %}
+      </form>
+      {% if customer.verified_phone_number %}
+        <form method="post" novalidate style="margin: 0;">
+          {% csrf_token %}
+          <input type="hidden" name="token" value="{{ token }}">
+          <input type="hidden" name="action" value="clear_verified_phone">
+          <input type="submit" value="🗑️ بازنشانی (حذف) شماره موبایل ثبت‌شده" style="background: #ba2121; color: #fff;">
+        </form>
+      {% endif %}
+    </div>
   </div>
 {% endblock %}

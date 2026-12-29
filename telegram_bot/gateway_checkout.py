@@ -24,6 +24,7 @@ from orders.gateways import (
     validate_stars_pre_checkout,
 )
 from orders.models import Order, PaymentAttempt, WalletTopUp
+from orders.phone_verification import PhoneVerificationRequired
 from orders.services import get_or_update_customer
 from orders.vip import AutomaticVipQuote
 from orders.wallet_topups import (
@@ -244,6 +245,16 @@ def prepare_toman_checkout_sync(
         quantity_checkout.clear_selected_quantity(bot_id, user.id, message_id)
         customer_input_checkout.clear_saved_customer_input(bot_id, user.id, plan_id)
         return _render_toman_invoice_menu(order, attempt, url, back_cb)
+    except PhoneVerificationRequired as exc:
+        from . import phone_verification_bot
+
+        return phone_verification_bot.build_phone_verification_prompt_envelope(
+            bot_id=bot_id,
+            chat_id=user.id,
+            target_message_id=message_id,
+            resume_callback=locals().get("back_cb", HOME),
+            reason_text=" ".join(exc.messages),
+        )
     except ValidationError as exc:
         return render_zibal_notice(" ".join(exc.messages), HOME)
     except ImproperlyConfigured:
@@ -322,6 +333,16 @@ def prepare_stars_checkout_sync(
             payload=payload,
             stars_amount=stars_amount,
             price_label=price_label,
+        )
+    except PhoneVerificationRequired as exc:
+        from . import phone_verification_bot
+
+        return phone_verification_bot.build_phone_verification_prompt_envelope(
+            bot_id=bot_id,
+            chat_id=user.id,
+            target_message_id=message_id,
+            resume_callback=locals().get("back_cb", HOME),
+            reason_text=" ".join(exc.messages),
         )
     except ValidationError as exc:
         return render_zibal_notice(" ".join(exc.messages), HOME)

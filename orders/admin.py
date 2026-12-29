@@ -1,4 +1,5 @@
 from contextlib import closing
+from decimal import Decimal
 from http.client import HTTPSConnection
 import json
 from secrets import token_hex
@@ -40,6 +41,12 @@ from .delivery import delayed_deliveries, request_redelivery
 from .gateways import get_gateway_runtime_config, toman_routing_status_label
 from .loyalty import get_global_loyalty_stats, get_loyalty_runtime_config
 from .manual_fulfillment import complete_manual_order_delivery, refund_manual_order_to_wallet
+from .phone_verification import (
+    clear_customer_verified_phone,
+    phone_scope_label,
+    phone_verification_summary_stats,
+    toggle_customer_phone_exempt,
+)
 from .suppliers import retry_supplier_fulfillment
 from .models import (
     AdminAlertEvent,
@@ -775,11 +782,46 @@ class PersonalDiscountFilter(admin.SimpleListFilter):
         return queryset
 
 
+class PhoneVerificationCustomerFilter(admin.SimpleListFilter):
+    title = "احراز شماره موبایل"
+    parameter_name = "phone_verif"
+
+    def lookups(self, request, model_admin):
+        return (
+            ("verified", "📱 دارای شماره موبایل تأییدشده"),
+            ("unverified", "⚠️ بدون شماره موبایل تأییدشده"),
+            ("exempt", "🛡️ دارای معافیت دستی احراز موبایل"),
+        )
+
+    def queryset(self, request, queryset):
+        val = self.value()
+        if val == "verified":
+            return queryset.filter(verified_phone_number__isnull=False)
+        if val == "unverified":
+            return queryset.filter(verified_phone_number__isnull=True, phone_verification_exempt=False)
+        if val == "exempt":
+            return queryset.filter(phone_verification_exempt=True)
+        return queryset
+
+
 @admin.register(Customer)
 class CustomerAdmin(SalesReadOnlyAdmin):
     list_display = ("display_name", "telegram_username", "telegram_id", "confirmed_orders", "joined_at")
-    list_filter = (BannedCustomerFilter, ManualVipTierFilter, PersonalDiscountFilter, "is_bot_admin")
-    search_fields = ("display_name", "username", "telegram_id__exact", "ban_reason", "personal_discount_note")
+    list_filter = (
+        BannedCustomerFilter,
+        ManualVipTierFilter,
+        PersonalDiscountFilter,
+        PhoneVerificationCustomerFilter,
+        "is_bot_admin",
+    )
+    search_fields = (
+        "display_name",
+        "username",
+        "telegram_id__exact",
+        "verified_phone_number",
+        "ban_reason",
+        "personal_discount_note",
+    )
     ordering = ("-joined_at", "-pk")
     list_per_page = 50
     show_full_result_count = False
@@ -789,6 +831,12 @@ class CustomerAdmin(SalesReadOnlyAdmin):
 
     def get_queryset(self, request):
         return customers_with_wallet_summary(super().get_queryset(request))
+
+    def get_search_results(self, request, queryset, search_term):
+        cleaned_term = (search_term or "").strip()
+        if cleaned_term.startswith("09") and cleaned_term[1:].isdigit():
+            search_term = "+98" + cleaned_term[1:]
+        return super().get_search_results(request, queryset, search_term)
 
     def get_urls(self):
         return [
@@ -834,6 +882,7 @@ class CustomerAdmin(SalesReadOnlyAdmin):
             "display_name",
             "telegram_username",
             "telegram_id",
+            "phone_status_badge",
             "moderation_status_badge",
             "vip_status_display",
         ]
@@ -848,7 +897,7 @@ class CustomerAdmin(SalesReadOnlyAdmin):
 
     def get_fields(self, request, obj=None):
         fields = [
-            "display_name", "telegram_username", "telegram_id", "is_bot_admin",
+            "display_name", "telegram_username", "telegram_id", "phone_status_detail", "is_bot_admin",
             "moderation_status_detail", "vip_status_detail",
             "referral_code_display", "referred_by_link",
             "joined_at", "confirmed_orders", "net_spent_display",
@@ -897,6 +946,27 @@ class CustomerAdmin(SalesReadOnlyAdmin):
     def net_spent_display(self, obj):
         val = getattr(obj, "net_spent_toman", 0) or 0
         return f"{display_amount(val)} {TOMAN_UNIT}"
+
+    @admin.display(description="شماره موبایل تأییدشده", ordering="verified_phone_number")
+    def phone_status_badge(self, obj):
+        if obj.verified_phone_number:
+            suffix = " (🛡️ معاف)" if obj.phone_verification_exempt else ""
+            return format_html("<bdi>{}</bdi>{}", f"📱 {obj.verified_phone_number}", suffix)
+        if obj.phone_verification_exempt:
+            return "🛡️ معافیت دستی"
+        return "—"
+
+    @admin.display(description="وضعیت احراز هویت شماره موبایل")
+    def phone_status_detail(self, obj):
+        parts = []
+        if obj.verified_phone_number:
+            ts = f" (تأییدشده در {local_datetime(obj.phone_verified_at)})" if obj.phone_verified_at else ""
+            parts.append(f"📱 {obj.verified_phone_number}{ts}")
+        else:
+            parts.append("بدون شماره موبایل تأییدشده")
+        if obj.phone_verification_exempt:
+            parts.append("🛡️ دارای معافیت دستی مدیریت از شرط احراز موبایل")
+        return " · ".join(parts)
 
     @admin.display(description="وضعیت دسترسی")
     def moderation_status_badge(self, obj):
@@ -1047,6 +1117,28 @@ class CustomerAdmin(SalesReadOnlyAdmin):
                     self.message_user(request, "تخفیف اختصاصی کاربر ذخیره شد.", messages.SUCCESS)
                     return redirect(moderate_url)
 
+                if act == "toggle_phone_exempt":
+                    updated = toggle_customer_phone_exempt(customer.pk)
+                    lbl = (
+                        "فعال‌سازی معافیت دستی از احراز شماره موبایل"
+                        if updated.phone_verification_exempt
+                        else "لغو معافیت دستی از احراز شماره موبایل"
+                    )
+                    self.log_change(request, updated, f"{lbl} توسط {request.user.get_username()}")
+                    self.message_user(request, f"{lbl} با موفقیت انجام شد.", messages.SUCCESS)
+                    return redirect(moderate_url)
+
+                if act == "clear_verified_phone":
+                    prev_phone = customer.verified_phone_number or "—"
+                    updated = clear_customer_verified_phone(customer.pk)
+                    self.log_change(
+                        request,
+                        updated,
+                        f"بازنشانی شماره موبایل تأییدشده ({prev_phone}) توسط {request.user.get_username()}",
+                    )
+                    self.message_user(request, "شماره موبایل تأییدشدهٔ مشتری بازنشانی (پاک) شد.", messages.WARNING)
+                    return redirect(moderate_url)
+
                 return HttpResponseBadRequest("عملیات درخواستی معتبر نیست.")
             except ValidationError as exc:
                 self.message_user(request, " ".join(exc.messages), messages.ERROR)
@@ -1074,6 +1166,9 @@ class CustomerAdmin(SalesReadOnlyAdmin):
                     else ""
                 ),
                 "tier_choices": Customer.ManualVipTier.choices,
+                "phone_verified_at_str": (
+                    local_datetime(customer.phone_verified_at) if customer.phone_verified_at else ""
+                ),
                 "token": token,
                 "detail": detail,
             },
@@ -1278,11 +1373,19 @@ class PaymentGatewaySettingsAdminForm(forms.ModelForm):
     class Meta:
         model = PaymentGatewaySettings
         fields = "__all__"
+        widgets = {
+            "phone_verification_min_toman": PriceInput,
+        }
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        if "card_to_card_rotation_mode" in self.fields:
-            self.fields["card_to_card_rotation_mode"].required = False
+        for optional_field in (
+            "card_to_card_rotation_mode",
+            "phone_verification_scope",
+            "phone_verification_min_toman",
+        ):
+            if optional_field in self.fields:
+                self.fields[optional_field].required = False
 
     def clean_card_to_card_rotation_mode(self):
         val = self.cleaned_data.get("card_to_card_rotation_mode")
@@ -1292,11 +1395,27 @@ class PaymentGatewaySettingsAdminForm(forms.ModelForm):
             return PaymentGatewaySettings.CardRotationMode.ROUND_ROBIN
         return val
 
+    def clean_phone_verification_scope(self):
+        val = self.cleaned_data.get("phone_verification_scope")
+        if not val:
+            if self.instance and self.instance.pk and self.instance.phone_verification_scope:
+                return self.instance.phone_verification_scope
+            return PaymentGatewaySettings.PhoneVerificationScope.FIAT_IRR
+        return val
+
+    def clean_phone_verification_min_toman(self):
+        val = self.cleaned_data.get("phone_verification_min_toman")
+        if val is None or val == "":
+            if self.instance and self.instance.pk and self.instance.phone_verification_min_toman is not None:
+                return self.instance.phone_verification_min_toman
+            return Decimal(0)
+        return val
+
 
 @admin.register(PaymentGatewaySettings)
 class PaymentGatewaySettingsAdmin(admin.ModelAdmin):
     form = PaymentGatewaySettingsAdminForm
-    readonly_fields = ("routing_status", "c2c_status_overview", "updated_at")
+    readonly_fields = ("routing_status", "c2c_status_overview", "phone_verif_status_overview", "updated_at")
     fieldsets = (
         ("درگاه آنلاین تومانی (چرخش تصادفی هوشمند بین زیبال و زرین‌پال)", {
             "fields": (
@@ -1318,6 +1437,19 @@ class PaymentGatewaySettingsAdmin(admin.ModelAdmin):
             "description": (
                 "در زمان اختلال درگاه‌های شاپرک یا بنا به سیاست فروشگاه، مشتریان می‌توانند خرید سفارش و شارژ کیف‌پول را "
                 "به‌صورت کارت‌به‌کارت انجام دهند و عکس رسید یا کد پیگیری را در ربات بفرستند تا اپراتور با یک کلیک تأیید یا رد کند."
+            ),
+        }),
+        ("احراز هویت ضدتقلب شماره موبایل (با دکمهٔ رسمی تلگرام پیش از پرداخت)", {
+            "fields": (
+                "phone_verif_status_overview",
+                "phone_verification_enabled",
+                "phone_verification_iran_only",
+                "phone_verification_scope",
+                "phone_verification_min_toman",
+            ),
+            "description": (
+                "با فعال‌سازی این بخش، پیش از صدور لینک درگاه یا کارت‌به‌کارت، کاربر باید شماره موبایل واقعی اکانت تلگرام خود را "
+                "یک‌بار از طریق دکمهٔ رسمی Share Contact تلگرام تأیید کند (تایپ دستی یا فوروارد مخاطب دیگران غیرقابل جعل و مسدود است)."
             ),
         }),
         ("پرداخت داخل تلگرام با Stars (XTR)", {
@@ -1349,6 +1481,31 @@ class PaymentGatewaySettingsAdmin(admin.ModelAdmin):
             display_amount(pending_cnt),
             cards_url,
             subs_url,
+        )
+
+    @admin.display(description="وضعیت احراز هویت شماره موبایل")
+    def phone_verif_status_overview(self, obj=None):
+        cfg = get_gateway_runtime_config()
+        stats = phone_verification_summary_stats()
+        state = "🟢 فعال" if cfg.phone_verification_enabled else "🔴 غیرفعال"
+        iran_lbl = "فقط موبایل ایران (+989...)" if cfg.phone_verification_iran_only else "همهٔ پیش‌شماره‌های معتبر"
+        scope_lbl = phone_scope_label(cfg.phone_verification_scope)
+        min_lbl = (
+            f"از {display_amount(cfg.phone_verification_min_toman)} {TOMAN_UNIT} به بالا"
+            if cfg.phone_verification_min_toman and cfg.phone_verification_min_toman > 0
+            else "همهٔ مبالغ"
+        )
+        verified_url = reverse("admin:orders_customer_changelist") + "?phone_verif=verified"
+        return format_html(
+            "{} · دامنه: {} · شرط شماره: {} · حداقل مبلغ: {} | "
+            'مشتریان تأییدشده: <a href="{}">{} نفر</a> (معافیت دستی: {} نفر)',
+            state,
+            scope_lbl,
+            iran_lbl,
+            min_lbl,
+            verified_url,
+            display_amount(stats["verified_count"]),
+            display_amount(stats["exempt_count"]),
         )
 
     def has_add_permission(self, request):

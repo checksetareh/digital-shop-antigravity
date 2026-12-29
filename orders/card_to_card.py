@@ -400,7 +400,30 @@ def start_order_card_to_card_checkout(
         .first()
     )
     if reusable is not None:
+        from .phone_verification import assert_customer_phone_verified_for_payment
+
+        assert_customer_phone_verified_for_payment(
+            customer=fresh_customer,
+            channel_kind="card_to_card",
+            amount_toman=reusable.amount_toman,
+            cfg=cfg,
+        )
         return reusable
+
+    from .phone_verification import assert_customer_phone_verified_for_payment, estimate_plan_payable_toman
+
+    payable_toman = estimate_plan_payable_toman(
+        customer=fresh_customer,
+        plan=plan,
+        quantity=qty,
+        discount_code=normalized_code or None,
+    )
+    assert_customer_phone_verified_for_payment(
+        customer=fresh_customer,
+        channel_kind="card_to_card",
+        amount_toman=payable_toman,
+        cfg=cfg,
+    )
 
     order = start_purchase(
         customer=fresh_customer,
@@ -456,6 +479,14 @@ def start_topup_card_to_card_checkout(
         raise ValidationError("شارژ کیف‌پول از طریق کارت‌به‌کارت در حال حاضر غیرفعال است.")
 
     credit_amount = clean_topup_toman_amount(amount)
+    from .phone_verification import assert_customer_phone_verified_for_payment
+
+    assert_customer_phone_verified_for_payment(
+        customer=fresh_customer,
+        channel_kind="card_to_card",
+        amount_toman=credit_amount,
+        cfg=cfg,
+    )
     recent_cutoff = timezone.now() - TOPUP_REUSE_TTL
 
     reusable = (

@@ -275,6 +275,19 @@ def prepare_order_c2c_checkout_sync(
         )
         return render_buyer_c2c_invoice(submission, back_callback=back_callback)
     except ValidationError as exc:
+        from orders.phone_verification import PhoneVerificationRequired
+
+        if isinstance(exc, PhoneVerificationRequired):
+            from . import phone_verification_bot
+
+            fallback_resume = back_callback or (f"catalog:plan:{plan_id}" if "plan_id" in locals() else HOME)
+            return phone_verification_bot.build_phone_verification_prompt_envelope(
+                bot_id=bot_id,
+                chat_id=chat_id,
+                target_message_id=message_id,
+                resume_callback=fallback_resume,
+                reason_text=" ".join(exc.messages),
+            )
         return render_zibal_notice(" ".join(exc.messages), back_callback or HOME)
     finally:
         connections.close_all()
@@ -308,6 +321,23 @@ def prepare_topup_c2c_sync(
     except WalletDisabled:
         return render_zibal_notice("کیف‌پول فروشگاه در حال حاضر غیرفعال است.", ACCOUNT)
     except ValidationError as exc:
+        from orders.phone_verification import PhoneVerificationRequired
+
+        if isinstance(exc, PhoneVerificationRequired):
+            from . import phone_verification_bot
+
+            resume_cb = (
+                f"catalog:wt:amt:{b62_encode(int(amount))}"
+                if ("amount" in locals() and amount is not None)
+                else (back_callback or ACCOUNT)
+            )
+            return phone_verification_bot.build_phone_verification_prompt_envelope(
+                bot_id=bot_id,
+                chat_id=chat_id,
+                target_message_id=message_id,
+                resume_callback=resume_cb,
+                reason_text=" ".join(exc.messages),
+            )
         return render_zibal_notice(" ".join(exc.messages), back_callback or ACCOUNT)
     finally:
         connections.close_all()

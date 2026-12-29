@@ -53,6 +53,10 @@ class GatewayRuntimeConfig:
     card_to_card_enabled: bool = False
     card_to_card_rotation_mode: str = PaymentGatewaySettings.CardRotationMode.ROUND_ROBIN
     card_to_card_instructions: str = ""
+    phone_verification_enabled: bool = False
+    phone_verification_iran_only: bool = True
+    phone_verification_scope: str = PaymentGatewaySettings.PhoneVerificationScope.FIAT_IRR
+    phone_verification_min_toman: Decimal = Decimal(0)
 
 
 def get_gateway_runtime_config() -> GatewayRuntimeConfig:
@@ -69,6 +73,10 @@ def get_gateway_runtime_config() -> GatewayRuntimeConfig:
             card_to_card_enabled=False,
             card_to_card_rotation_mode=PaymentGatewaySettings.CardRotationMode.ROUND_ROBIN,
             card_to_card_instructions="",
+            phone_verification_enabled=False,
+            phone_verification_iran_only=True,
+            phone_verification_scope=PaymentGatewaySettings.PhoneVerificationScope.FIAT_IRR,
+            phone_verification_min_toman=Decimal(0),
         )
     return GatewayRuntimeConfig(
         zibal_enabled=row.zibal_enabled,
@@ -81,12 +89,23 @@ def get_gateway_runtime_config() -> GatewayRuntimeConfig:
         card_to_card_enabled=row.card_to_card_enabled,
         card_to_card_rotation_mode=row.card_to_card_rotation_mode,
         card_to_card_instructions=(row.card_to_card_instructions or "").strip(),
+        phone_verification_enabled=row.phone_verification_enabled,
+        phone_verification_iran_only=row.phone_verification_iran_only,
+        phone_verification_scope=row.phone_verification_scope,
+        phone_verification_min_toman=row.phone_verification_min_toman,
     )
 
 
 @transaction.atomic
 def toggle_gateway_flag(flag_name: str) -> PaymentGatewaySettings:
-    allowed = {"zibal_enabled", "zarinpal_enabled", "stars_enabled", "card_to_card_enabled"}
+    allowed = {
+        "zibal_enabled",
+        "zarinpal_enabled",
+        "stars_enabled",
+        "card_to_card_enabled",
+        "phone_verification_enabled",
+        "phone_verification_iran_only",
+    }
     if flag_name not in allowed:
         raise ValidationError("گزینهٔ درگاه معتبر نیست.")
     obj, _ = PaymentGatewaySettings.objects.select_for_update().get_or_create(pk=1)
@@ -558,6 +577,7 @@ def start_toman_gateway_checkout(
     selector=secret_choice,
 ) -> tuple[Order, PaymentAttempt, str]:
     """Reserve 1..N units and issue a Toman web payment link using random Zibal/Zarinpal switching + failover."""
+    from .phone_verification import assert_customer_phone_verified_for_payment, estimate_plan_payable_toman
     from .reservations import clean_order_quantity
     from .vip import assert_customer_not_banned, evaluate_automatic_vip_discount
 
@@ -570,7 +590,7 @@ def start_toman_gateway_checkout(
     if not ordered_adapters:
         raise ValidationError("درگاه پرداخت آنلاین تومانی در حال حاضر فعال نیست.")
 
-    plan = ProductPlan.objects.sellable().filter(pk=plan_id).first()
+    plan = ProductPlan.objects.sellable().select_related("product").filter(pk=plan_id).first()
     expected_vip_disc = (
         evaluate_automatic_vip_discount(customer=fresh_customer, base_price=plan.price * qty).discount_amount
         if plan is not None
@@ -588,15 +608,39 @@ def start_toman_gateway_checkout(
         expected_quantity=qty,
     )
     if reused is not None and reused[1] is not None:
+        assert_customer_phone_verified_for_payment(
+            customer=fresh_customer,
+            channel_kind="toman_gateway",
+            amount_toman=reused[0].amount,
+            cfg=cfg,
+        )
         return reused
 
     if reused is not None and reused[1] is None:
         order = reused[0]
+        assert_customer_phone_verified_for_payment(
+            customer=fresh_customer,
+            channel_kind="toman_gateway",
+            amount_toman=order.amount,
+            cfg=cfg,
+        )
     else:
         if plan is None:
             raise ValidationError("این پلن در حال حاضر قابل خرید نیست.")
         if quoted_price is not None and plan.price != Decimal(quoted_price):
             raise ValidationError("قیمت پلن تغییر کرده است. خلاصهٔ پلن را دوباره باز کنید.")
+        payable_toman = estimate_plan_payable_toman(
+            customer=fresh_customer,
+            plan=plan,
+            quantity=qty,
+            discount_code=discount_code,
+        )
+        assert_customer_phone_verified_for_payment(
+            customer=fresh_customer,
+            channel_kind="toman_gateway",
+            amount_toman=payable_toman,
+            cfg=cfg,
+        )
         order = start_purchase(
             customer=fresh_customer,
             plan=plan,
@@ -730,6 +774,7 @@ def start_stars_checkout(
     customer_input: str = "",
 ) -> tuple[Order, PaymentAttempt, str]:
     """Reserve 1..N units and create a pending Telegram Stars (XTR) invoice attempt."""
+    from .phone_verification import assert_customer_phone_verified_for_payment, estimate_plan_payable_toman
     from .reservations import clean_order_quantity
     from .vip import assert_customer_not_banned, evaluate_automatic_vip_discount
 
@@ -741,7 +786,7 @@ def start_stars_checkout(
     if not cfg.stars_enabled:
         raise ValidationError("پرداخت با Telegram Stars در حال حاضر فعال نیست.")
 
-    plan = ProductPlan.objects.sellable().filter(pk=plan_id).first()
+    plan = ProductPlan.objects.sellable().select_related("product").filter(pk=plan_id).first()
     if plan is None:
         raise ValidationError("این پلن در حال حاضر قابل خرید نیست.")
     if quoted_price is not None and plan.price != Decimal(quoted_price):
@@ -780,7 +825,26 @@ def start_stars_checkout(
             .first()
         )
         if existing_attempt is not None:
+            assert_customer_phone_verified_for_payment(
+                customer=fresh_customer,
+                channel_kind="stars",
+                amount_toman=existing_order.amount,
+                cfg=cfg,
+            )
             return existing_order, existing_attempt, stars_invoice_payload(bot_id, existing_attempt)
+
+    payable_toman = estimate_plan_payable_toman(
+        customer=fresh_customer,
+        plan=plan,
+        quantity=qty,
+        discount_code=discount_code,
+    )
+    assert_customer_phone_verified_for_payment(
+        customer=fresh_customer,
+        channel_kind="stars",
+        amount_toman=payable_toman,
+        cfg=cfg,
+    )
 
     order = start_purchase(
         customer=fresh_customer,
@@ -828,6 +892,14 @@ def validate_stars_pre_checkout(
         from .vip import format_customer_ban_message
 
         return False, format_customer_ban_message(order.customer)
+    from .phone_verification import does_payment_require_phone_verification
+
+    if does_payment_require_phone_verification(
+        customer=order.customer,
+        channel_kind="stars",
+        amount_toman=order.amount,
+    ):
+        return False, "پیش از پرداخت، ابتدا شماره موبایل خود را در ربات تأیید کنید."
     if currency != "XTR" or total_amount != int(attempt.expected_amount):
         return False, "مبلغ صورتحساب تغییر کرده است. دوباره تلاش کنید."
     if order.status == Order.Status.CONFIRMED:

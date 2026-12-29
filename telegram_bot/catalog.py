@@ -16,8 +16,10 @@ from django.utils import formats, timezone
 from catalog import selectors
 from catalog.models import StockUnit, StorefrontButton
 from catalog.validators import is_valid_https_url, is_valid_telegram_support_url
+from orders.gateways import get_gateway_runtime_config
 from orders.loyalty import get_loyalty_runtime_config
 from orders.models import CreditEntry, Customer, DeliveryJob, Order
+from orders.phone_verification import customer_satisfies_phone_policy
 from orders.selectors import confirmed_purchases
 from orders.vip import TIER_METADATA, get_vip_runtime_config, resolve_customer_vip_profile
 from orders.wallet_topups import can_topup_wallet
@@ -205,6 +207,13 @@ def render_account(customer: Customer, balance: Decimal | None) -> CatalogMenu:
         else f"اعتبار فروشگاه · {_number(balance)} {CreditEntry.TOMAN}"
     )
     text = f"{ACCOUNT_LABEL}\n\nنام · {name}\nعضو از · {joined}\n{credit}"
+    gw_cfg = get_gateway_runtime_config()
+    if customer.verified_phone_number:
+        text += f"\nشماره موبایل · تأییدشده ({customer.masked_verified_phone}) ✅"
+    elif customer.phone_verification_exempt:
+        text += "\nاحراز شماره موبایل · معافیت ویژه ✅"
+    elif gw_cfg.phone_verification_enabled:
+        text += "\nشماره موبایل · تأییدنشده (پیش از پرداخت الزامی است)"
     vip_cfg = get_vip_runtime_config()
     if (
         vip_cfg.vip_tiers_enabled
@@ -234,6 +243,8 @@ def render_account(customer: Customer, balance: Decimal | None) -> CatalogMenu:
                     )
             text = f"{text}\n\n" + "\n".join(vip_lines)
     rows: list[list[InlineKeyboardButton]] = []
+    if gw_cfg.phone_verification_enabled and not customer_satisfies_phone_policy(customer, cfg=gw_cfg):
+        rows.append([InlineKeyboardButton(text="📱 تأیید شماره موبایل حساب", callback_data="catalog:pv:open")])
     if balance is not None and can_topup_wallet():
         rows.append([InlineKeyboardButton(text="➕ شارژ کیف‌پول", callback_data="catalog:wt:open")])
     loyalty_cfg = get_loyalty_runtime_config()

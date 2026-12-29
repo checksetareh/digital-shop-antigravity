@@ -13,6 +13,7 @@ from django.core.signing import b62_decode, b62_encode
 from catalog import selectors
 from catalog.models import TOMAN_UNIT
 from orders.discounts import DiscountQuote
+from orders.phone_verification import PhoneVerificationRequired, assert_customer_phone_verified_for_payment
 from orders.services import get_or_update_customer
 from orders.vip import AutomaticVipQuote, evaluate_automatic_vip_discount
 from orders.wallet import InsufficientCredit, confirmed_toman_balance, purchase_with_wallet
@@ -220,6 +221,23 @@ def handle_wallet_callback(
         wallet_enabled = selectors.get_storefront_config().store_credit_enabled
         if effective_price > 0 and not wallet_enabled:
             return render_zibal_notice("پرداخت با اعتبار کیف‌پول در حال حاضر فعال نیست.", cancel_target)
+        if effective_price > 0:
+            try:
+                assert_customer_phone_verified_for_payment(
+                    customer=customer,
+                    channel_kind="wallet",
+                    amount_toman=effective_price,
+                )
+            except PhoneVerificationRequired as exc:
+                from . import phone_verification_bot
+
+                return phone_verification_bot.build_phone_verification_prompt_envelope(
+                    bot_id=bot_id,
+                    chat_id=user.id,
+                    target_message_id=message_id,
+                    resume_callback=cancel_target,
+                    reason_text=" ".join(exc.messages),
+                )
 
         balance = confirmed_toman_balance(customer.pk)
         if effective_price > 0 and balance < effective_price:
@@ -339,6 +357,16 @@ def handle_wallet_callback(
                 f"اعتبار فعلی · {_number(exc.balance)} {TOMAN_UNIT}\n"
                 f"کمبود اعتبار · {_number(shortage)} {TOMAN_UNIT}",
                 cancel_target,
+            )
+        except PhoneVerificationRequired as exc:
+            from . import phone_verification_bot
+
+            return phone_verification_bot.build_phone_verification_prompt_envelope(
+                bot_id=bot_id,
+                chat_id=user.id,
+                target_message_id=message_id,
+                resume_callback=cancel_target,
+                reason_text=" ".join(exc.messages),
             )
         except ValidationError as exc:
             return render_zibal_notice(" ".join(exc.messages), cancel_target)

@@ -201,6 +201,14 @@ def purchase_with_wallet(
 
     if final_price > 0 and not wallet_enabled:
         raise WalletDisabled()
+    if final_price > 0:
+        from .phone_verification import assert_customer_phone_verified_for_payment
+
+        assert_customer_phone_verified_for_payment(
+            customer=locked_customer,
+            channel_kind="wallet",
+            amount_toman=final_price,
+        )
 
     current_balance = confirmed_toman_balance(locked_customer.pk)
     if current_balance < final_price:

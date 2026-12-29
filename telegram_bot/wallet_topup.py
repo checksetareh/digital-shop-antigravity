@@ -13,6 +13,7 @@ from catalog.models import TOMAN_UNIT
 from catalog.selectors import get_storefront_config
 from orders.gateways import get_gateway_runtime_config, has_active_toman_gateway
 from orders.models import WalletTopUp
+from orders.phone_verification import PhoneVerificationRequired
 from orders.services import get_or_update_customer
 from orders.wallet import confirmed_toman_balance
 from orders.wallet_topups import (
@@ -329,6 +330,21 @@ def prepare_toman_topup_sync(
         )
         topup, url = start_toman_wallet_topup(customer=customer, amount=Decimal(raw_amount))
         return _render_toman_topup_invoice_menu(topup, url, back_cb)
+    except PhoneVerificationRequired as exc:
+        from . import phone_verification_bot
+
+        resume_cb = (
+            f"{AMOUNT_PREFIX}{b62_encode(int(raw_amount))}"
+            if ("raw_amount" in locals() and raw_amount is not None)
+            else get_return_target(bot_id, user.id, message_id)
+        )
+        return phone_verification_bot.build_phone_verification_prompt_envelope(
+            bot_id=bot_id,
+            chat_id=user.id,
+            target_message_id=message_id,
+            resume_callback=resume_cb,
+            reason_text=" ".join(exc.messages),
+        )
     except ValidationError as exc:
         return render_zibal_notice(" ".join(exc.messages), get_return_target(bot_id, user.id, message_id))
     except ImproperlyConfigured:
@@ -379,6 +395,21 @@ def prepare_stars_topup_sync(
             payload=payload,
             stars_amount=stars_amount,
             price_label=f"شارژ {_number(topup.credit_amount)} {topup.credit_unit}",
+        )
+    except PhoneVerificationRequired as exc:
+        from . import phone_verification_bot
+
+        resume_cb = (
+            f"{AMOUNT_PREFIX}{b62_encode(int(raw_amount))}"
+            if ("raw_amount" in locals() and raw_amount is not None)
+            else get_return_target(bot_id, user.id, message_id)
+        )
+        return phone_verification_bot.build_phone_verification_prompt_envelope(
+            bot_id=bot_id,
+            chat_id=user.id,
+            target_message_id=message_id,
+            resume_callback=resume_cb,
+            reason_text=" ".join(exc.messages),
         )
     except ValidationError as exc:
         return render_zibal_notice(" ".join(exc.messages), get_return_target(bot_id, user.id, message_id))

@@ -15,6 +15,12 @@ from django.utils import formats, timezone
 
 from catalog.models import TOMAN_UNIT
 from orders.models import Customer
+from orders.phone_verification import (
+    clear_customer_verified_phone,
+    normalize_e164_phone,
+    phone_verification_summary_stats,
+    toggle_customer_phone_exempt,
+)
 from orders.selectors import customers_with_wallet_summary
 from orders.vip import (
     TIER_METADATA,
@@ -51,6 +57,8 @@ USER_PDISC_CLEAR_PREFIX = USER_ADMIN_PREFIX + "pc:"
 USER_BAN_MENU_PREFIX = USER_ADMIN_PREFIX + "bm:"
 USER_BAN_ASK_PREFIX = USER_ADMIN_PREFIX + "ba:"
 USER_UNBAN_PREFIX = USER_ADMIN_PREFIX + "ub:"
+USER_TOGGLE_PHONE_EXEMPT_PREFIX = USER_ADMIN_PREFIX + "pe:"
+USER_CLEAR_PHONE_PREFIX = USER_ADMIN_PREFIX + "cp:"
 
 ADMIN_PANEL_CALLBACK = "catalog:adm:open"
 INPUT_TTL = 1800
@@ -195,6 +203,7 @@ def _render_vip_tier_prompt(tier_key: str, *, error_message: str = "") -> Catalo
 def render_users_admin_hub(*, notice: str = "") -> CatalogMenu:
     cfg = get_vip_runtime_config()
     stats = get_vip_tier_distribution_stats(cfg)
+    pv_stats = phone_verification_summary_stats()
     total_users = Customer.objects.count()
     vip_special_total = (
         stats["bronze"]
@@ -212,10 +221,11 @@ def render_users_admin_hub(*, notice: str = "") -> CatalogMenu:
         f"• همکاران / نمایندگان فروش · {_number(stats['partner'])} نفر",
         f"• دارای تخفیف اختصاصی فعال · {_number(stats['personal'])} نفر",
         f"• سطوح پلکانی (برنزی تا الماسی) · {_number(stats['bronze'] + stats['silver'] + stats['gold'] + stats['diamond'])} نفر",
+        f"• شماره موبایل تأییدشده · {_number(pv_stats['verified_count'])} نفر (معافیت دستی: {_number(pv_stats['exempt_count'])})",
     ])
-    hint = "می‌توانید کاربر را با آیدی عددی تلگرام، @یوزرنیم یا نام جست‌وجو کنید یا از فهرست‌های زیر انتخاب نمایید."
+    hint = "می‌توانید کاربر را با آیدی عددی تلگرام، شماره موبایل (0912...)، @یوزرنیم یا نام جست‌وجو کنید یا از فهرست‌های زیر انتخاب نمایید."
     rows = [
-        [InlineKeyboardButton(text="🔎 جست‌وجوی کاربر (آیدی / @یوزرنیم / نام)", callback_data=USER_SEARCH_ASK)],
+        [InlineKeyboardButton(text="🔎 جست‌وجوی کاربر (آیدی / موبایل / @یوزرنیم / نام)", callback_data=USER_SEARCH_ASK)],
         [
             InlineKeyboardButton(
                 text=f"🚫 مسدودشده‌ها ({_number(stats['banned'])})",
@@ -238,9 +248,10 @@ def render_users_admin_hub(*, notice: str = "") -> CatalogMenu:
 
 
 def _render_user_search_prompt(*, error_message: str = "") -> CatalogMenu:
-    title = "🔎 جست‌وجوی کاربر برای مدیریت VIP / تخفیف خاص / Ban"
+    title = "🔎 جست‌وجوی کاربر برای مدیریت VIP / موبایل / Ban"
     body = (
-        "شناسهٔ عددی تلگرام (مثلاً 123456789)، نام کاربری (مثلاً @ali) یا بخشی از نام کاربر را ارسال کنید."
+        "شناسهٔ عددی تلگرام (مثلاً 123456789)، شماره موبایل (مثلاً 09123456789 یا +98912...)، "
+        "نام کاربری (مثلاً @ali) یا بخشی از نام کاربر را ارسال کنید."
     )
     err = f"❌ {error_message}" if error_message else ""
     rows = [[_button("↩️ انصراف", OPEN_USERS_HUB), _button(HOME_LABEL, HOME)]]
@@ -347,8 +358,17 @@ def render_admin_user_detail(customer_id: int, *, notice: str = "") -> CatalogMe
     else:
         pdisc_line = "ندارد"
 
+    if customer.verified_phone_number:
+        pv_ts = f" ({_local_dt(customer.phone_verified_at)})" if customer.phone_verified_at else ""
+        phone_line = f"📱 {customer.verified_phone_number}{pv_ts}"
+    else:
+        phone_line = "ثبت نشده"
+    if customer.phone_verification_exempt:
+        phone_line += " · 🛡️ معافیت دستی فعال"
+
     details = "\n".join([
         f"• شناسهٔ تلگرام · {customer.telegram_id} | نام کاربری · {uname_line}",
+        f"• شماره موبایل تأییدشده · {phone_line}",
         f"• تاریخ عضویت · {_date(customer.joined_at)}",
         f"• وضعیت دسترسی · {ban_line}",
         f"• موجودی کیف‌پول · {_number(balance)} {TOMAN_UNIT}",
@@ -357,6 +377,24 @@ def render_admin_user_detail(customer_id: int, *, notice: str = "") -> CatalogMe
         f"• تخفیف اختصاصی فردی · {pdisc_line}",
         f"• تخفیف خودکار مؤثر روی خریدها · {_number(prof.effective_discount_percent)}٪",
     ])
+
+    phone_buttons = [
+        InlineKeyboardButton(
+            text=(
+                "🛡️ لغو معافیت احراز موبایل"
+                if customer.phone_verification_exempt
+                else "🛡️ اعطای معافیت احراز موبایل"
+            ),
+            callback_data=f"{USER_TOGGLE_PHONE_EXEMPT_PREFIX}{customer.pk}",
+        )
+    ]
+    if customer.verified_phone_number:
+        phone_buttons.append(
+            InlineKeyboardButton(
+                text="🗑️ بازنشانی موبایل",
+                callback_data=f"{USER_CLEAR_PHONE_PREFIX}{customer.pk}",
+            )
+        )
 
     rows: list[list[InlineKeyboardButton]] = [
         [
@@ -371,6 +409,7 @@ def render_admin_user_detail(customer_id: int, *, notice: str = "") -> CatalogMe
                 callback_data=f"{USER_PDISC_MENU_PREFIX}{customer.pk}",
             )
         ],
+        phone_buttons,
     ]
     if banned_now:
         rows.append([
@@ -691,6 +730,33 @@ def handle_admin_users_vip_callback(
             return render_admin_user_detail(cid, notice=f"❌ {' '.join(exc.messages)}"), False
         return render_admin_user_detail(cid, notice="✅ مسدودیت کاربر برطرف شد."), True
 
+    if data.startswith(USER_TOGGLE_PHONE_EXEMPT_PREFIX):
+        clear_pending_input(bot_id, chat_id)
+        cid = _parse_pos_int(data[len(USER_TOGGLE_PHONE_EXEMPT_PREFIX):])
+        if cid is None:
+            return render_users_admin_hub(), False
+        try:
+            updated = toggle_customer_phone_exempt(cid)
+        except ValidationError as exc:
+            return render_admin_user_detail(cid, notice=f"❌ {' '.join(exc.messages)}"), False
+        msg = (
+            "🛡️ معافیت دستی از شرط احراز موبایل برای این کاربر فعال شد."
+            if updated.phone_verification_exempt
+            else "✅ معافیت احراز موبایل این کاربر لغو شد."
+        )
+        return render_admin_user_detail(cid, notice=msg), False
+
+    if data.startswith(USER_CLEAR_PHONE_PREFIX):
+        clear_pending_input(bot_id, chat_id)
+        cid = _parse_pos_int(data[len(USER_CLEAR_PHONE_PREFIX):])
+        if cid is None:
+            return render_users_admin_hub(), False
+        try:
+            clear_customer_verified_phone(cid)
+        except ValidationError as exc:
+            return render_admin_user_detail(cid, notice=f"❌ {' '.join(exc.messages)}"), False
+        return render_admin_user_detail(cid, notice="🗑️ شماره موبایل تأییدشدهٔ کاربر پاک (بازنشانی) شد."), False
+
     return render_users_admin_hub(), False
 
 
@@ -757,6 +823,15 @@ def apply_typed_admin_users_vip_input(
         if not query_norm:
             return _render_user_search_prompt(error_message="عبارت جست‌وجو خالی است."), False
         base = customers_with_wallet_summary()
+        try:
+            norm_phone = normalize_e164_phone(query_norm)
+        except ValidationError:
+            norm_phone = ""
+        if norm_phone:
+            exact_p = base.filter(verified_phone_number=norm_phone).first()
+            if exact_p is not None:
+                clear_pending_input(bot_id, chat_id)
+                return render_admin_user_detail(exact_p.pk), False
         if query_norm.isdecimal():
             exact = base.filter(telegram_id=int(query_norm)).first()
             if exact is not None:
@@ -769,12 +844,12 @@ def apply_typed_admin_users_vip_input(
                 clear_pending_input(bot_id, chat_id)
                 return render_admin_user_detail(exact_u.pk), False
 
-        matches = list(
-            base.filter(
-                Q(display_name__icontains=text_clean)
-                | Q(username__icontains=uname_q)
-            ).order_by("-joined_at", "-pk")[:10]
-        )
+        search_q = Q(display_name__icontains=text_clean) | Q(username__icontains=uname_q)
+        digits_only = re.sub(r"\D", "", query_norm)
+        if len(digits_only) >= 4:
+            phone_tail = digits_only[1:] if digits_only.startswith("09") else digits_only
+            search_q |= Q(verified_phone_number__icontains=phone_tail)
+        matches = list(base.filter(search_q).order_by("-joined_at", "-pk")[:10])
         if not matches:
             return _render_user_search_prompt(error_message="هیچ کاربری با این مشخصات یافت نشد."), False
         clear_pending_input(bot_id, chat_id)

@@ -16,6 +16,7 @@ from orders.alerts import get_alert_runtime_config
 from orders.card_to_card import pending_c2c_submissions_queryset
 from orders.loyalty import get_loyalty_runtime_config
 from orders.manual_fulfillment import waiting_manual_orders
+from orders.phone_verification import phone_scope_label, phone_verification_summary_stats
 from orders.suppliers import failed_or_fallback_supplier_orders
 from orders.models import (
     BroadcastCampaign,
@@ -40,6 +41,7 @@ from . import (
     admin_users_vip,
     card_to_card_bot,
     loyalty_bot,
+    phone_verification_bot,
     support_tickets,
 )
 from .catalog import CatalogMenu, HOME, HOME_LABEL, _button, _message, _number, _shorten, _text_length
@@ -141,6 +143,12 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
     pending_c2c_cnt = pending_c2c_submissions_queryset().count()
     waiting_stock_cnt = StockWaitlistEntry.objects.filter(status=StockWaitlistEntry.Status.WAITING).count()
     active_coupons_cnt = DiscountCode.objects.usable_now().count()
+    pv_stats = phone_verification_summary_stats()
+    pv_state = (
+        f"🟢 فعال ({'ایران +989' if cfg.phone_verification_iran_only else 'بین‌المللی'} · {_number(pv_stats['verified_count'])} تأییدشده)"
+        if cfg.phone_verification_enabled
+        else f"🔴 غیرفعال ({_number(pv_stats['verified_count'])} تأییدشده)"
+    )
     c2c_state = (
         f"🟢 فعال ({_number(active_c2c_cards_cnt)} کارت فعال)"
         if (cfg.card_to_card_enabled and active_c2c_cards_cnt > 0)
@@ -168,6 +176,7 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
         + (f" (⚠️ {_number(supplier_issues_cnt)} نیازمند تلاش مجدد)" if supplier_issues_cnt else "")
         + f"\n• لیست انتظار موجود شدن (خبرم کن) · {_number(waiting_stock_cnt)} نفر"
         + f"\n• کدهای تخفیف فعال · {_number(active_coupons_cnt)} کد"
+        + f"\n• احراز هویت شماره موبایل · {pv_state}"
     )
     hint = "با لمس هر دکمه، وضعیت فعال یا غیرفعال بودن آن گزینه بلافاصله در دیتابیس تغییر می‌کند."
     text = _message(title, notice, summary, hint)
@@ -229,6 +238,16 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
             InlineKeyboardButton(
                 text=f"📦 تنظیمات خرید تعدادی ({bulk_presets_str})",
                 callback_data=admin_bulk.OPEN_BULK_ADMIN,
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=(
+                    f"📱 احراز موبایل ضدتقلب: فعال ({_number(pv_stats['verified_count'])} تأییدشده)"
+                    if cfg.phone_verification_enabled
+                    else "📱 تنظیمات احراز موبایل ضدتقلب (غیرفعال)"
+                ),
+                callback_data=phone_verification_bot.OPEN_ADMIN_PV_HUB,
             )
         ],
         [
@@ -413,6 +432,8 @@ def _clear_admin_subpanel_inputs(bot_id: int, chat_id: int, *, keep: str = "") -
         card_to_card_bot.clear_pending_admin_input(bot_id, chat_id)
     if keep != "stock_catalog":
         admin_stock_catalog.clear_pending_input(bot_id, chat_id)
+    if keep != "phone_verif":
+        phone_verification_bot.clear_pending_admin_phone_input(bot_id, chat_id)
 
 
 def handle_bot_admin_callback(
@@ -467,6 +488,14 @@ def handle_bot_admin_callback(
     if data.startswith(admin_bulk.BULK_ADMIN_PREFIX):
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="bulk")
         return admin_bulk.handle_admin_bulk_callback(
+            data,
+            bot_id=bot_id,
+            chat_id=chat_id,
+            message_id=message_id,
+        )
+    if data.startswith(phone_verification_bot.ADMIN_PV_PREFIX):
+        _clear_admin_subpanel_inputs(bot_id, chat_id, keep="phone_verif")
+        return phone_verification_bot.handle_admin_phone_verification_callback(
             data,
             bot_id=bot_id,
             chat_id=chat_id,

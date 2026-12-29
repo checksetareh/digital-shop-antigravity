@@ -12,7 +12,15 @@ from aiogram import Dispatcher, F
 from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, PreCheckoutQuery, User
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    PreCheckoutQuery,
+    ReplyKeyboardRemove,
+    User,
+)
 from aiogram.types.update import UpdateTypeLookupError
 from asgiref.sync import sync_to_async
 from django.conf import settings
@@ -51,6 +59,7 @@ from . import (
     forced_join,
     gateway_checkout,
     loyalty_bot,
+    phone_verification_bot,
     quantity_checkout,
     supplier_worker,
     support_tickets,
@@ -219,6 +228,10 @@ def _read_menu(
             if not admin_panel.is_authorized_bot_admin(owner.id):
                 return None
             return admin_stock_catalog.render_admin_coupons_hub()
+        if data == "__bot_phone_command__" and owner is not None:
+            if not admin_panel.is_authorized_bot_admin(owner.id):
+                return None
+            return phone_verification_bot.render_admin_phone_verification_hub()
         if data == "__bot_cards_command__" and owner is not None:
             if not admin_panel.is_authorized_bot_admin(owner.id):
                 return None
@@ -636,6 +649,8 @@ async def _observe_handler(handler, event, data):
         operation = "bot.selection"
     elif data["handler"].callback in (c2c_buyer_photo_input, c2c_buyer_text_input):
         operation = "bot.c2c_receipt"
+    elif data["handler"].callback in (buyer_contact_verification_input, buyer_phone_text_guard_input):
+        operation = "bot.phone_verification"
     elif data["handler"].callback is topup_amount_input:
         operation = "bot.wallet_topup"
     elif data["handler"].callback in (ticket_text_input, support_command):
@@ -658,6 +673,7 @@ async def _observe_handler(handler, event, data):
         cards_admin_command,
         stock_admin_command,
         coupons_admin_command,
+        phone_admin_command,
         bind_alerts_command,
         admin_alert_text_input,
         admin_join_text_input,
@@ -670,6 +686,7 @@ async def _observe_handler(handler, event, data):
         admin_c2c_text_input,
         admin_stock_text_input,
         admin_stock_document_input,
+        admin_phone_text_input,
     ):
         operation = "bot.admin"
     elif data["handler"].callback is handle_successful_payment:
@@ -698,6 +715,8 @@ async def _observe_handler(handler, event, data):
             operation = "bot.gateway"
         elif callback.startswith(card_to_card_bot.C2C_PREFIX):
             operation = "bot.c2c"
+        elif callback.startswith(phone_verification_bot.BUYER_PV_PREFIX):
+            operation = "bot.phone_verification"
         elif callback.startswith(discount_checkout.PREFIX):
             operation = "bot.discount"
         elif callback.startswith((customer_input_checkout.PREFIX, quantity_checkout.PREFIX, waitlist_bot.PREFIX)):
@@ -732,6 +751,8 @@ def _clear_all_pending_inputs_for_chat(bot_id: int, chat_id: int) -> None:
     card_to_card_bot.clear_pending_buyer_receipt(bot_id, chat_id)
     card_to_card_bot.clear_pending_admin_input(bot_id, chat_id)
     admin_stock_catalog.clear_pending_input(bot_id, chat_id)
+    phone_verification_bot.clear_pending_buyer_phone(bot_id, chat_id)
+    phone_verification_bot.clear_pending_admin_phone_input(bot_id, chat_id)
 
 
 def _clear_all_pending_inputs(message: Message) -> None:
@@ -1032,6 +1053,17 @@ async def coupons_admin_command(message: Message, menu_reader):
         return
     _clear_all_pending_inputs(message)
     menu = await menu_reader("__bot_coupons_command__", owner=message.from_user)
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
+async def phone_admin_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    _clear_all_pending_inputs(message)
+    menu = await menu_reader("__bot_phone_command__", owner=message.from_user)
     if menu is None:
         await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
         return
@@ -1648,6 +1680,108 @@ async def admin_stock_document_input(message: Message, stock_admin_target):
         await broadcast_worker.flush_customer_notifications(message.bot)
 
 
+async def pending_buyer_phone_text(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    if message.text and message.text.strip().startswith("/"):
+        return False
+    pending = cache.get(phone_verification_bot.pending_buyer_phone_key(message.bot.id, message.chat.id))
+    return {"phone_verif_target": pending} if pending else False
+
+
+async def buyer_phone_text_guard_input(message: Message, phone_verif_target):
+    if not await _enforce_private_join_gate_for_message(message, resume_key="home"):
+        return
+    await message.answer(
+        phone_verification_bot.build_manual_typed_phone_rejection_text(),
+        reply_markup=phone_verification_bot.build_share_contact_reply_keyboard(),
+        parse_mode=None,
+    )
+
+
+async def buyer_contact_verification_input(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user) or message.contact is None:
+        return
+    if not await _enforce_private_join_gate_for_message(message, resume_key="home"):
+        return
+    is_fwd = phone_verification_bot.is_forwarded_telegram_message(message)
+    outcome = await asyncio.to_thread(
+        phone_verification_bot.process_buyer_shared_contact_sync,
+        user=message.from_user,
+        bot_id=message.bot.id,
+        chat_id=message.chat.id,
+        contact_user_id=message.contact.user_id,
+        raw_phone_number=message.contact.phone_number,
+        is_forwarded=is_fwd,
+    )
+    await message.answer(
+        outcome.reply_text,
+        reply_markup=outcome.reply_markup,
+        parse_mode=None,
+    )
+    if not outcome.verified:
+        return
+    resume_cb = outcome.resume_callback or ACCOUNT
+    target_msg_id = outcome.target_message_id
+    if resume_cb == ACCOUNT:
+        resumed_menu = await menu_reader(ACCOUNT, owner=message.from_user)
+    else:
+        ctx_msg_id = target_msg_id or message.message_id
+        resumed_menu = await menu_reader(
+            resume_cb,
+            wallet_context=(message.from_user, message.bot.id, ctx_msg_id, True),
+        )
+    if target_msg_id:
+        await _edit_menu(message.bot, message.chat.id, target_msg_id, resumed_menu)
+    else:
+        await message.answer(
+            resumed_menu.text,
+            entities=resumed_menu.entities,
+            reply_markup=resumed_menu.markup,
+            parse_mode=None,
+        )
+
+
+async def pending_admin_phone_input(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    if message.text and message.text.strip().startswith("/"):
+        return False
+    pending = cache.get(phone_verification_bot.pending_admin_phone_input_key(message.bot.id, message.chat.id))
+    return {"admin_phone_target": pending} if pending else False
+
+
+async def admin_phone_text_input(message: Message, admin_phone_target):
+    if not await _is_bot_admin_async(message.from_user.id):
+        phone_verification_bot.clear_pending_admin_phone_input(message.bot.id, message.chat.id)
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    target_message_id = admin_phone_target[1]
+    menu = await asyncio.to_thread(
+        phone_verification_bot.apply_typed_admin_phone_input,
+        message.text or "",
+        pending_state=admin_phone_target,
+        bot_id=message.bot.id,
+        chat_id=message.chat.id,
+    )
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+
+
+async def _present_phone_verification_prompt(
+    bot,
+    chat_id: int,
+    message_id: int,
+    envelope: phone_verification_bot.PhoneVerificationPromptEnvelope,
+) -> None:
+    await _edit_menu(bot, chat_id, message_id, envelope.inline_menu)
+    await bot.send_message(
+        chat_id=chat_id,
+        text=envelope.reply_keyboard_text,
+        reply_markup=envelope.reply_keyboard_markup,
+        parse_mode=None,
+    )
+
+
 def _button_in_message(message, data):
     return bool(message.reply_markup and any(
         button.callback_data == data for row in message.reply_markup.inline_keyboard for button in row
@@ -1677,6 +1811,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
     cust_input_page = data.startswith(customer_input_checkout.PREFIX)
     gateway_page = data.startswith(gateway_checkout.PREFIX)
     c2c_buyer_page = data.startswith(card_to_card_bot.C2C_PREFIX)
+    pv_buyer_page = data.startswith(phone_verification_bot.BUYER_PV_PREFIX)
     topup_page = data.startswith(wallet_topup.PREFIX)
     support_page = data.startswith(support_tickets.PREFIX)
     join_page = data.startswith(forced_join.JOIN_PREFIX)
@@ -1700,6 +1835,8 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         notice = wallet_topup.PRIVATE_NOTICE
     elif c2c_buyer_page and not _own_private_chat(message, query.from_user):
         notice = card_to_card_bot.PRIVATE_NOTICE
+    elif pv_buyer_page and not _own_private_chat(message, query.from_user):
+        notice = phone_verification_bot.PRIVATE_PV_NOTICE
     elif gateway_page and not _own_private_chat(message, query.from_user):
         notice = gateway_checkout.PRIVATE_NOTICE
     elif discount_page and not _own_private_chat(message, query.from_user):
@@ -1808,7 +1945,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         if data.startswith((
             zibal_checkout.PREFIX, wallet_checkout.PREFIX, discount_checkout.PREFIX,
             quantity_checkout.PREFIX, waitlist_bot.PREFIX, customer_input_checkout.PREFIX, gateway_checkout.PREFIX,
-            card_to_card_bot.C2C_PREFIX,
+            card_to_card_bot.C2C_PREFIX, phone_verification_bot.BUYER_PV_PREFIX,
             wallet_topup.PREFIX, support_tickets.PREFIX, admin_panel.PREFIX, forced_join.JOIN_PREFIX,
         )):
             return
@@ -1889,6 +2026,9 @@ async def _handle_gateway_navigation(query: CallbackQuery, message: Message, dat
             progress = zibal_checkout.render_zibal_notice("در حال اتصال به درگاه پرداخت…")
             await _edit_menu(query.bot, message.chat.id, message.message_id, progress)
         menu = await task
+        if isinstance(menu, phone_verification_bot.PhoneVerificationPromptEnvelope):
+            await _present_phone_verification_prompt(query.bot, message.chat.id, message.message_id, menu)
+            return
         await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
         return
 
@@ -1900,6 +2040,9 @@ async def _handle_gateway_navigation(query: CallbackQuery, message: Message, dat
             bot_id=query.bot.id,
             message_id=message.message_id,
         )
+        if isinstance(outcome, phone_verification_bot.PhoneVerificationPromptEnvelope):
+            await _present_phone_verification_prompt(query.bot, message.chat.id, message.message_id, outcome)
+            return
         if isinstance(outcome, gateway_checkout.StarsInvoiceEnvelope):
             await _edit_menu(query.bot, message.chat.id, message.message_id, outcome.menu)
             await query.bot.send_invoice(
@@ -1927,6 +2070,9 @@ async def _handle_gateway_navigation(query: CallbackQuery, message: Message, dat
             message_id=message.message_id,
             back_callback=back_cb,
         )
+        if isinstance(menu, phone_verification_bot.PhoneVerificationPromptEnvelope):
+            await _present_phone_verification_prompt(query.bot, message.chat.id, message.message_id, menu)
+            return
         await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
         return
 
@@ -1961,6 +2107,9 @@ async def _handle_topup_payment_navigation(query: CallbackQuery, message: Messag
             progress = zibal_checkout.render_zibal_notice("در حال اتصال به درگاه پرداخت…")
             await _edit_menu(query.bot, message.chat.id, message.message_id, progress)
         menu = await task
+        if isinstance(menu, phone_verification_bot.PhoneVerificationPromptEnvelope):
+            await _present_phone_verification_prompt(query.bot, message.chat.id, message.message_id, menu)
+            return
         await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
         return
 
@@ -1972,6 +2121,9 @@ async def _handle_topup_payment_navigation(query: CallbackQuery, message: Messag
             bot_id=query.bot.id,
             message_id=message.message_id,
         )
+        if isinstance(outcome, phone_verification_bot.PhoneVerificationPromptEnvelope):
+            await _present_phone_verification_prompt(query.bot, message.chat.id, message.message_id, outcome)
+            return
         if isinstance(outcome, gateway_checkout.StarsInvoiceEnvelope):
             await _edit_menu(query.bot, message.chat.id, message.message_id, outcome.menu)
             await query.bot.send_invoice(
@@ -1998,6 +2150,9 @@ async def _handle_topup_payment_navigation(query: CallbackQuery, message: Messag
             message_id=message.message_id,
             back_callback=back_cb,
         )
+        if isinstance(menu, phone_verification_bot.PhoneVerificationPromptEnvelope):
+            await _present_phone_verification_prompt(query.bot, message.chat.id, message.message_id, menu)
+            return
         await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
         return
 
@@ -2053,6 +2208,7 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         admin_users_vip.USER_BAN_ASK_PREFIX,
     )
     bulk_admin_prompt_prefixes = (admin_bulk.ASK_BULK_PRESETS, admin_bulk.ASK_BULK_MAX)
+    phone_admin_prompt_prefixes = (phone_verification_bot.ADMIN_PV_ASK_MIN,)
     stock_admin_prompt_prefixes = (
         admin_stock_catalog.ASK_NEW_AUTO_PLAN,
         admin_stock_catalog.ASK_RESTOCK_CODE_PREFIX,
@@ -2078,6 +2234,7 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         *supplier_prompt_prefixes,
         *usrvip_prompt_prefixes,
         *bulk_admin_prompt_prefixes,
+        *phone_admin_prompt_prefixes,
         *stock_admin_prompt_prefixes,
     )
     if _own_private_chat(message, query.from_user):
@@ -2162,6 +2319,53 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
             (pending_stk and pending_stk[1] == message.message_id) or data.startswith(all_prompt_starters)
         ):
             admin_stock_catalog.clear_pending_input(query.bot.id, message.chat.id)
+        pending_pv_adm = cache.get(phone_verification_bot.pending_admin_phone_input_key(query.bot.id, message.chat.id))
+        if not data.startswith(phone_admin_prompt_prefixes) and (
+            (pending_pv_adm and pending_pv_adm[1] == message.message_id) or data.startswith(all_prompt_starters)
+        ):
+            phone_verification_bot.clear_pending_admin_phone_input(query.bot.id, message.chat.id)
+
+        if data == phone_verification_bot.BUYER_PV_CANCEL:
+            had_pending_pv = bool(
+                cache.get(phone_verification_bot.pending_buyer_phone_key(query.bot.id, message.chat.id))
+            )
+            data = phone_verification_bot.pop_cancelled_buyer_phone_resume(query.bot.id, message.chat.id)
+            if had_pending_pv:
+                await query.bot.send_message(
+                    chat_id=message.chat.id,
+                    text="↩️ فرایند تأیید شماره موبایل لغو شد.",
+                    reply_markup=ReplyKeyboardRemove(remove_keyboard=True),
+                    parse_mode=None,
+                )
+        elif data == phone_verification_bot.BUYER_PV_OPEN:
+            _clear_all_pending_inputs_for_chat(query.bot.id, message.chat.id)
+            already_ok, _ = await asyncio.to_thread(
+                phone_verification_bot.check_already_verified_for_account_sync,
+                user=query.from_user,
+            )
+            if already_ok:
+                menu = await menu_reader(ACCOUNT, owner=query.from_user)
+                await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+                return
+            envelope = await asyncio.to_thread(
+                phone_verification_bot.build_phone_verification_prompt_envelope,
+                bot_id=query.bot.id,
+                chat_id=message.chat.id,
+                target_message_id=message.message_id,
+                resume_callback=ACCOUNT,
+            )
+            await _present_phone_verification_prompt(query.bot, message.chat.id, message.message_id, envelope)
+            return
+        else:
+            pending_pv_b = cache.get(phone_verification_bot.pending_buyer_phone_key(query.bot.id, message.chat.id))
+            if pending_pv_b:
+                phone_verification_bot.clear_pending_buyer_phone(query.bot.id, message.chat.id)
+                await query.bot.send_message(
+                    chat_id=message.chat.id,
+                    text="↩️ کیبورد تأیید شماره موبایل بسته شد.",
+                    reply_markup=ReplyKeyboardRemove(remove_keyboard=True),
+                    parse_mode=None,
+                )
     if data == SEARCH or data.startswith(SEARCH_FROM):
         _clear_all_pending_inputs_for_chat(query.bot.id, message.chat.id)
         back = search_back(data)
@@ -2203,6 +2407,9 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         if menu is None and data.startswith(admin_panel.PREFIX):
             await query.bot.send_message(chat_id=message.chat.id, text=admin_panel.DENIED_NOTICE, parse_mode=None)
             return
+    if isinstance(menu, phone_verification_bot.PhoneVerificationPromptEnvelope):
+        await _present_phone_verification_prompt(query.bot, message.chat.id, message.message_id, menu)
+        return
     if (sandbox and menu.selection and menu.selection.quoted_price is not None
             and menu.selection.plan_id == settings.ZIBAL_SANDBOX_PLAN_ID):
         menu = await _prepare_summary(query, menu, sandbox)
@@ -2391,9 +2598,12 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(cards_admin_command, Command("cards", "c2c"))
     dispatcher.message.register(stock_admin_command, Command("stock", "catalog"))
     dispatcher.message.register(coupons_admin_command, Command("coupons", "discounts"))
+    dispatcher.message.register(phone_admin_command, Command("phone", "antifraud"))
     dispatcher.message.register(bind_alerts_command, Command("bind_alerts", "set_alert_group"))
+    dispatcher.message.register(buyer_contact_verification_input, F.contact)
     dispatcher.message.register(c2c_buyer_photo_input, F.photo, pending_buyer_c2c_receipt)
     dispatcher.message.register(admin_stock_document_input, F.document, pending_admin_stock_input)
+    dispatcher.message.register(buyer_phone_text_guard_input, F.text, pending_buyer_phone_text)
     dispatcher.message.register(search_input, F.text, pending_search)
     dispatcher.message.register(coupon_input, F.text, pending_coupon)
     dispatcher.message.register(quantity_text_input, F.text, pending_quantity_input)
@@ -2411,5 +2621,6 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(admin_bulk_text_input, F.text, pending_admin_bulk_input)
     dispatcher.message.register(admin_c2c_text_input, F.text, pending_admin_c2c_input)
     dispatcher.message.register(admin_stock_text_input, F.text, pending_admin_stock_input)
+    dispatcher.message.register(admin_phone_text_input, F.text, pending_admin_phone_input)
     dispatcher.callback_query.register(navigate, F.data.startswith(("catalog:", CATEGORY_SELECTION_PREFIX, SEARCH_SELECTION_PREFIX)))
     return dispatcher

@@ -100,6 +100,25 @@ class Customer(models.Model):
         null=True,
         blank=True,
     )
+    verified_phone_number = models.CharField(
+        "شماره موبایل تأییدشده (تلگرام)",
+        max_length=20,
+        unique=True,
+        null=True,
+        blank=True,
+        help_text="شماره موبایل تأییدشده از طریق دکمهٔ رسمی Share Contact تلگرام (به فرم استاندارد +989...).",
+    )
+    phone_verified_at = models.DateTimeField(
+        "زمان تأیید شماره موبایل",
+        null=True,
+        blank=True,
+    )
+    phone_verification_exempt = models.BooleanField(
+        "معاف از شرط احراز شماره موبایل (تأیید دستی مدیریت)",
+        default=False,
+        db_default=False,
+        help_text="در صورت فعال‌بودن، این مشتری بدون نیاز به ارسال شماره موبایل ایرانی می‌تواند از درگاه‌ها خرید کند.",
+    )
     joined_at = models.DateTimeField("زمان اولین عضویت", auto_now_add=True)
 
     class Meta:
@@ -123,7 +142,21 @@ class Customer(models.Model):
                 ),
                 name="orders_customer_vip_tier_valid",
             ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(verified_phone_number__isnull=True)
+                    | models.Q(verified_phone_number__regex=r"^\+[1-9][0-9]{7,15}$")
+                ),
+                name="orders_customer_verified_phone_e164",
+            ),
         ]
+
+    @property
+    def masked_verified_phone(self) -> str:
+        p = self.verified_phone_number or ""
+        if len(p) >= 10:
+            return f"{p[:6]}•••{p[-4:]}"
+        return p
 
     def is_currently_banned(self, *, now=None) -> bool:
         if not self.is_banned or self.telegram_id in settings.BOT_ADMIN_IDS:
@@ -712,6 +745,12 @@ class PaymentGatewaySettings(models.Model):
         PRIORITY = "priority", "بر اساس ترتیب اولویت و سرریز سقف روزانه"
         RANDOM = "random", "انتخاب تصادفی بین کارت‌های مجاز"
 
+    class PhoneVerificationScope(models.TextChoices):
+        FIAT_IRR = "fiat_irr", "پرداخت‌های بانکی ریالی/تومانی (درگاه آنلاین + کارت‌به‌کارت — پیشنهادی ضدتقلب)"
+        ALL_PAYMENTS = "all_payments", "همهٔ روش‌های پرداخت (درگاه تومانی، کارت‌به‌کارت، کیف‌پول و استارز)"
+        GATEWAY_ONLY = "gateway_only", "فقط درگاه آنلاین شاپرک (زیبال و زرین‌پال)"
+        C2C_ONLY = "c2c_only", "فقط پرداخت کارت‌به‌کارت"
+
     zibal_enabled = models.BooleanField(
         "فعال‌بودن درگاه زیبال",
         default=False,
@@ -766,6 +805,33 @@ class PaymentGatewaySettings(models.Model):
         db_default="",
         help_text="متن اختیاری که زیر مشخصات کارت مقصد به مشتری نمایش داده می‌شود.",
     )
+    phone_verification_enabled = models.BooleanField(
+        "فعال‌بودن احراز هویت شماره موبایل با دکمهٔ رسمی تلگرام پیش از پرداخت",
+        default=False,
+        db_default=False,
+        help_text="جلوگیری از خرید با اکانت‌های جعلی و کارت‌های سرقتی/فیشینگ از طریق دریافت یک‌بارهٔ شمارهٔ واقعی اکانت تلگرام کاربر.",
+    )
+    phone_verification_iran_only = models.BooleanField(
+        "الزام شماره موبایل ایران (+989...) و مسدودسازی شماره‌های مجازی خارجی",
+        default=True,
+        db_default=True,
+        help_text="در صورت فعال‌بودن، فقط شماره‌های موبایل اپراتورهای ایران (+989...) پذیرفته می‌شوند.",
+    )
+    phone_verification_scope = models.CharField(
+        "روش‌های پرداخت مشمول احراز شماره موبایل",
+        max_length=24,
+        choices=PhoneVerificationScope,
+        default=PhoneVerificationScope.FIAT_IRR,
+        db_default="fiat_irr",
+    )
+    phone_verification_min_toman = WholeAmountField(
+        f"حداقل مبلغ تراکنش برای الزام احراز موبایل ({TOMAN_UNIT})",
+        max_digits=15,
+        decimal_places=0,
+        default=0,
+        validators=[MinValueValidator(Decimal("0"))],
+        help_text="۰ یعنی برای همهٔ مبالغ؛ در صورت تعیین عدد (مثلاً ۲۰۰٬۰۰۰ تومان)، فقط تراکنش‌های مساوی یا بیشتر از آن مبلغ مشمول می‌شوند.",
+    )
     public_base_url = models.CharField(
         "نشانی پایهٔ HTTPS بازگشت از درگاه",
         max_length=500,
@@ -789,6 +855,13 @@ class PaymentGatewaySettings(models.Model):
             models.CheckConstraint(
                 condition=models.Q(card_to_card_rotation_mode__in=["round_robin", "priority", "random"]),
                 name="orders_gateway_c2c_rotation_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    phone_verification_scope__in=["fiat_irr", "all_payments", "gateway_only", "c2c_only"],
+                    phone_verification_min_toman__gte=0,
+                ),
+                name="orders_gateway_phone_verif_valid",
             ),
         ]
 
