@@ -474,6 +474,28 @@ def _purchase_detail(order, page_number, notice=""):
         lines.append(f"مبلغ پرداخت‌شده · {_number(settlement.amount)} {order.unit}")
         if settlement.refunded_amount:
             lines.append(f"مبلغ بازگشتی · {_number(settlement.refunded_amount)} {order.unit}")
+    storefront_cfg = selectors.get_storefront_config()
+    from orders.renewals import compute_order_subscription_window
+
+    sub_win = compute_order_subscription_window(
+        order,
+        days_before=storefront_cfg.renewal_days_before,
+    )
+    if storefront_cfg.renewal_purchase_button_enabled and sub_win is not None:
+        if sub_win.is_expired:
+            lines.append(f"اعتبار اشتراک · ⌛ پایان‌یافته در {_date(sub_win.expires_at)}")
+        else:
+            lines.append(
+                f"اعتبار اشتراک · ⏳ فعال تا {_date(sub_win.expires_at)} ({_number(sub_win.remaining_days)} روز باقی‌مانده)"
+            )
+    under_warranty = bool(
+        storefront_cfg.support_tickets_enabled
+        and storefront_cfg.warranty_claims_enabled
+        and sub_win is not None
+        and not sub_win.is_expired
+    )
+    if under_warranty:
+        lines.append(f"وضعیت گارانتی · 🛡️ تحت پوشش گارانتی ({_number(sub_win.remaining_days)} روز باقی‌مانده)")
     if notice:
         lines.extend(["", notice])
     rows = []
@@ -482,9 +504,28 @@ def _purchase_detail(order, page_number, notice=""):
         # The attempt number makes a button from an earlier delivery single-use.
         values = ".".join(b62_encode(n) for n in (order.pk, page_number, job.attempts))
         rows.append([_button("📦 دریافت دوباره", RESEND_PREFIX + values)])
+    if storefront_cfg.renewal_purchase_button_enabled and sub_win is not None and order.plan_id:
+        disc_badge = (
+            f" (🎁 {_number(storefront_cfg.renewal_discount_percent)}٪ تخفیف)"
+            if storefront_cfg.renewal_discount_percent > 0
+            else ""
+        )
+        rows.append([
+            InlineKeyboardButton(
+                text=f"🔄 تمدید سریع این اشتراک{disc_badge}",
+                callback_data=f"catalog:ren:ord:{b62_encode(order.pk)}",
+            )
+        ])
     if _needs_support(order) and (support := _support_button()):
         rows.append([support])
-    if selectors.get_storefront_config().support_tickets_enabled:
+    if under_warranty:
+        rows.append([
+            InlineKeyboardButton(
+                text="🛡️ گزارش خرابی / درخواست گارانتی اکانت",
+                callback_data=f"catalog:t:war:{b62_encode(order.pk)}",
+            )
+        ])
+    if storefront_cfg.support_tickets_enabled:
         rows.append([
             InlineKeyboardButton(
                 text="🎫 ثبت تیکت برای این سفارش",

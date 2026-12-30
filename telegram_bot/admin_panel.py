@@ -34,6 +34,7 @@ from . import (
     admin_alerts,
     admin_broadcast,
     admin_bulk,
+    admin_features,
     admin_joins,
     admin_manual_orders,
     admin_stock_catalog,
@@ -42,6 +43,7 @@ from . import (
     card_to_card_bot,
     loyalty_bot,
     phone_verification_bot,
+    renewals_bot,
     support_tickets,
 )
 from .catalog import CatalogMenu, HOME, HOME_LABEL, _button, _message, _number, _shorten, _text_length
@@ -177,6 +179,10 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
         + f"\n• لیست انتظار موجود شدن (خبرم کن) · {_number(waiting_stock_cnt)} نفر"
         + f"\n• کدهای تخفیف فعال · {_number(active_coupons_cnt)} کد"
         + f"\n• احراز هویت شماره موبایل · {pv_state}"
+        + f"\n• استعلام خودکار تراکنش شاپرک · {'🟢 فعال' if cfg.auto_reconcile_enabled else '🔴 غیرفعال'}"
+        + f"\n• یادآور انقضا / دکمهٔ تمدید خریدها · {'🟢 فعال' if storefront_cfg.renewal_reminders_enabled else '🔴 غیرفعال'} / {'🟢 نمایش' if storefront_cfg.renewal_purchase_button_enabled else '🔴 پنهان'}"
+        + f"\n• کیبورد ثابت پایین ربات · {'🟢 فعال' if storefront_cfg.persistent_menu_keyboard_enabled else '🔴 غیرفعال'}"
+        + f"\n• بکاپ خودکار تلگرام · {'🟢 فعال' if alert_cfg.auto_backup_enabled else '⚪ دستی'}"
     )
     hint = "با لمس هر دکمه، وضعیت فعال یا غیرفعال بودن آن گزینه بلافاصله در دیتابیس تغییر می‌کند."
     text = _message(title, notice, summary, hint)
@@ -186,7 +192,21 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
             InlineKeyboardButton(
                 text="📊 گزارش مالی و آمار فروش",
                 callback_data=f"{REPORT_PREFIX}30d",
-            )
+            ),
+            InlineKeyboardButton(
+                text="🎛️ کلیدهای امکانات ربات",
+                callback_data=admin_features.OPEN_FEATURES_HUB,
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text="⏰ یادآور انقضا و تمدید اشتراک",
+                callback_data=renewals_bot.OPEN_ADMIN_RENEWALS_HUB,
+            ),
+            InlineKeyboardButton(
+                text="💾 بکاپ فوری و سلامت فروشگاه",
+                callback_data=admin_features.OPEN_BACKUP_HUB,
+            ),
         ],
         [
             InlineKeyboardButton(
@@ -434,6 +454,10 @@ def _clear_admin_subpanel_inputs(bot_id: int, chat_id: int, *, keep: str = "") -
         admin_stock_catalog.clear_pending_input(bot_id, chat_id)
     if keep != "phone_verif":
         phone_verification_bot.clear_pending_admin_phone_input(bot_id, chat_id)
+    if keep != "renewals":
+        renewals_bot.clear_pending_admin_renewal_input(bot_id, chat_id)
+    if keep != "backup":
+        admin_features.clear_pending_admin_backup_input(bot_id, chat_id)
 
 
 def handle_bot_admin_callback(
@@ -528,16 +552,41 @@ def handle_bot_admin_callback(
             message_id=message_id,
         )
         return menu
+    if data.startswith(admin_features.FEAT_PREFIX):
+        _clear_admin_subpanel_inputs(bot_id, chat_id)
+        return admin_features.handle_admin_features_callback(data)
+    if data.startswith(admin_features.BACKUP_PREFIX):
+        _clear_admin_subpanel_inputs(bot_id, chat_id, keep="backup")
+        return admin_features.handle_admin_backup_callback(
+            data,
+            bot_id=bot_id,
+            chat_id=chat_id,
+            message_id=message_id,
+        )
+    if data.startswith(renewals_bot.ADMIN_REN_PREFIX):
+        _clear_admin_subpanel_inputs(bot_id, chat_id, keep="renewals")
+        return renewals_bot.handle_admin_renewals_callback(
+            data,
+            bot_id=bot_id,
+            chat_id=chat_id,
+            message_id=message_id,
+        )
     if data.startswith((
         support_tickets.ADMIN_LIST_PREFIX,
         support_tickets.ADMIN_VIEW_PREFIX,
         support_tickets.ADMIN_REPLY_PREFIX,
         support_tickets.ADMIN_CLOSE_PREFIX,
         support_tickets.ADMIN_REOPEN_PREFIX,
+        support_tickets.ADMIN_WARRANTY_ASK_PREFIX,
+        support_tickets.ADMIN_WARRANTY_CONFIRM_PREFIX,
     )):
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="tickets")
         return support_tickets.handle_admin_ticket_callback(
-            data, bot_id=bot_id, chat_id=chat_id, message_id=message_id,
+            data,
+            bot_id=bot_id,
+            chat_id=chat_id,
+            message_id=message_id,
+            actor_telegram_id=telegram_id,
         )
     if data.startswith(TOGGLE_PREFIX):
         _clear_admin_subpanel_inputs(bot_id, chat_id)

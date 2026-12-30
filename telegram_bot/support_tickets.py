@@ -41,6 +41,7 @@ LIST_PREFIX = PREFIX + "list:"
 NEW_CALLBACK = PREFIX + "new"
 CATEGORY_PREFIX = PREFIX + "cat:"
 ORDER_PREFIX = PREFIX + "ord:"
+WARRANTY_PREFIX = PREFIX + "war:"
 VIEW_PREFIX = PREFIX + "view:"
 REPLY_PREFIX = PREFIX + "rep:"
 CLOSE_PREFIX = PREFIX + "cls:"
@@ -50,6 +51,8 @@ ADMIN_VIEW_PREFIX = "catalog:adm:tview:"
 ADMIN_REPLY_PREFIX = "catalog:adm:trep:"
 ADMIN_CLOSE_PREFIX = "catalog:adm:tcls:"
 ADMIN_REOPEN_PREFIX = "catalog:adm:trop:"
+ADMIN_WARRANTY_ASK_PREFIX = "catalog:adm:twar:"
+ADMIN_WARRANTY_CONFIRM_PREFIX = "catalog:adm:twarc:"
 
 PRIVATE_NOTICE = "تیکت‌های پشتیبانی فقط در گفت‌وگوی خصوصی خودتان با ربات در دسترس است."
 STALE_NOTICE = "این دکمه منقضی شده است. فهرست تیکت‌ها را دوباره باز کنید."
@@ -237,6 +240,36 @@ def handle_customer_ticket_callback(
             cancel_callback=NEW_CALLBACK,
         )
 
+    if data.startswith(WARRANTY_PREFIX):
+        clear_pending_input(bot_id, chat_id)
+        if not get_storefront_config().warranty_claims_enabled:
+            return render_zibal_notice("بخش ثبت درخواست گارانتی در حال حاضر غیرفعال است.", PURCHASES)
+        order_id = _decode_id(data[len(WARRANTY_PREFIX):])
+        order = Order.objects.select_related("settlement").filter(pk=order_id, customer=customer).first() if order_id else None
+        if order is None:
+            return render_zibal_notice("این سفارش در دسترس نیست.", PURCHASES)
+        existing_active = (
+            SupportTicket.objects.select_related("order")
+            .filter(customer=customer, order=order)
+            .exclude(status=SupportTicket.Status.CLOSED)
+            .order_by("-pk")
+            .first()
+        )
+        if existing_active is not None:
+            return render_customer_ticket_detail(
+                existing_active,
+                notice="ℹ️ یک تیکت فعال برای این سفارش وجود دارد. گزارش خرابی اکانت را در همین تیکت ارسال کنید.",
+            )
+        cache.set(pending_input_key(bot_id, chat_id), ("customer_warranty", message_id, "order", order.pk), INPUT_TTL)
+        return render_ticket_text_prompt(
+            title="🛡️ ثبت درخواست گارانتی و تعویض اکانت",
+            prompt=(
+                f"سفارش · {order.number} ({' '.join(order.product_name.split())} — {' '.join(order.plan_name.split())})\n\n"
+                f"لطفاً مشکل اکانت (مثلاً خطای رمز عبور، قفل‌شدن یا قطع اشتراک) را کوتاه بنویسید تا کارشناسان بررسی و تعویض کنند:"
+            ),
+            cancel_callback=f"{PURCHASES}:detail:{order.pk}:1",
+        )
+
     if data.startswith(ORDER_PREFIX):
         clear_pending_input(bot_id, chat_id)
         order_id = _decode_id(data[len(ORDER_PREFIX):])
@@ -385,12 +418,37 @@ def render_admin_ticket_detail(ticket: SupportTicket, *, notice: str = "") -> Ca
     ]
     if ticket.order_id:
         meta_lines.append(f"سفارش مرتبط · {ticket.order.number}")
+        from orders.warranty import inspect_order_warranty
+
+        w_info = inspect_order_warranty(ticket.order)
+        if w_info.window is not None:
+            w_badge = (
+                f"🛡️ تحت پوشش گارانتی ({_number(w_info.window.remaining_days)} روز باقی‌مانده)"
+                if w_info.is_under_warranty
+                else "⌛ مهلت گارانتی پایان یافته است"
+            )
+            if w_info.replacements_count:
+                w_badge += f" · تعویض‌های قبلی: {_number(w_info.replacements_count)} بار"
+            meta_lines.append(f"گارانتی سفارش · {w_badge}")
+    else:
+        w_info = None
 
     thread_text = _format_thread_messages(ticket, for_admin=True)
     tid_b62 = b62_encode(ticket.pk)
     rows: list[list[InlineKeyboardButton]] = [
         [InlineKeyboardButton(text="✍️ ارسال پاسخ پشتیبانی به مشتری", callback_data=f"{ADMIN_REPLY_PREFIX}{tid_b62}")],
     ]
+    if (
+        w_info is not None
+        and get_storefront_config().warranty_auto_replace_enabled
+        and w_info.is_stock_replaceable
+    ):
+        rows.append([
+            InlineKeyboardButton(
+                text=f"🔄 تعویض یک‌کلیکه با اکانت سالم از انبار (موجودی: {_number(w_info.available_stock_count)})",
+                callback_data=f"{ADMIN_WARRANTY_ASK_PREFIX}{tid_b62}",
+            )
+        ])
     if ticket.status != SupportTicket.Status.CLOSED:
         rows.append([InlineKeyboardButton(text="🔒 بستن تیکت", callback_data=f"{ADMIN_CLOSE_PREFIX}{tid_b62}")])
     else:
@@ -413,6 +471,7 @@ def handle_admin_ticket_callback(
     bot_id: int,
     chat_id: int,
     message_id: int,
+    actor_telegram_id: int | None = None,
 ) -> CatalogMenu:
     if data.startswith(ADMIN_LIST_PREFIX):
         clear_pending_input(bot_id, chat_id)
@@ -468,6 +527,63 @@ def handle_admin_ticket_callback(
         reopened = SupportTicket.objects.select_related("customer", "order").get(pk=reopened.pk)
         return render_admin_ticket_detail(reopened, notice="🔓 تیکت بازگشایی شد.")
 
+    if data.startswith(ADMIN_WARRANTY_ASK_PREFIX):
+        clear_pending_input(bot_id, chat_id)
+        ticket_id = _decode_id(data[len(ADMIN_WARRANTY_ASK_PREFIX):])
+        ticket = SupportTicket.objects.select_related("customer", "order").filter(pk=ticket_id).first() if ticket_id else None
+        if ticket is None or not ticket.order_id:
+            return render_admin_tickets_list(notice="تیکت یا سفارش مرتبط یافت نشد.")
+        from orders.warranty import inspect_order_warranty
+
+        w_info = inspect_order_warranty(ticket.order)
+        tid_b62 = b62_encode(ticket.pk)
+        if not get_storefront_config().warranty_auto_replace_enabled or not w_info.is_stock_replaceable:
+            return render_admin_ticket_detail(ticket, notice=f"⚠️ {w_info.ineligible_reason or 'تعویض خودکار غیرفعال است.'}")
+        title = f"🛡️ تأیید تعویض گارانتی سفارش {ticket.order.number}"
+        body = (
+            f"مشتری · {' '.join(ticket.customer.display_name.split())}\n"
+            f"محصول · {' '.join(ticket.order.product_name.split())} — {' '.join(ticket.order.plan_name.split())}\n"
+            f"موجودی آزاد انبار · {_number(w_info.available_stock_count)} عدد\n\n"
+            f"با تأیید این عملیات:\n"
+            f"۱. واحد معیوب قبلی بایگانی می‌شود تا به مشتری دیگری فروخته نشود.\n"
+            f"۲. یک واحد سالم جدید از انبار بدون ثبت درآمد تکراری به این سفارش اختصاص می‌یابد.\n"
+            f"۳. اطلاعات اکانت جدید بلافاصله در گفت‌وگوی خصوصی مشتری ارسال و پاسخ گارانتی در تیکت ثبت می‌شود."
+        )
+        rows = [
+            [
+                InlineKeyboardButton(
+                    text="✅ تأیید تعویض و ارسال فوری اکانت جدید",
+                    callback_data=f"{ADMIN_WARRANTY_CONFIRM_PREFIX}{tid_b62}",
+                )
+            ],
+            [InlineKeyboardButton(text="↩️ انصراف و بازگشت به تیکت", callback_data=f"{ADMIN_VIEW_PREFIX}{tid_b62}")],
+        ]
+        bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+        return CatalogMenu(_message(title, body), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+
+    if data.startswith(ADMIN_WARRANTY_CONFIRM_PREFIX):
+        clear_pending_input(bot_id, chat_id)
+        ticket_id = _decode_id(data[len(ADMIN_WARRANTY_CONFIRM_PREFIX):])
+        ticket = SupportTicket.objects.select_related("customer", "order").filter(pk=ticket_id).first() if ticket_id else None
+        if ticket is None or not ticket.order_id:
+            return render_admin_tickets_list(notice="تیکت یا سفارش مرتبط یافت نشد.")
+        from orders.warranty import issue_warranty_stock_replacement
+
+        try:
+            rep = issue_warranty_stock_replacement(
+                order_id=ticket.order_id,
+                ticket_id=ticket.pk,
+                actor_telegram_id=actor_telegram_id or chat_id,
+                note="تعویض یک‌کلیکه گارانتی توسط اپراتور ربات",
+            )
+        except ValidationError as exc:
+            return render_admin_ticket_detail(ticket, notice=f"❌ {' '.join(exc.messages)}")
+        ticket = SupportTicket.objects.select_related("customer", "order").get(pk=ticket.pk)
+        return render_admin_ticket_detail(
+            ticket,
+            notice=f"✅ اکانت جایگزین (واحد #{_number(rep.replacement_stock_unit_id)}) تخصیص یافت و برای مشتری ارسال شد.",
+        )
+
     return render_admin_tickets_list()
 
 
@@ -517,19 +633,25 @@ def apply_typed_ticket_message(
         telegram_id=user.id, display_name=user.full_name, username=user.username,
     )
 
-    if mode == "customer_new":
+    if mode in ("customer_new", "customer_warranty"):
         order = Order.objects.filter(pk=ref_id, customer=customer).first() if ref_id else None
         cancel_cb = f"{PURCHASES}:detail:{order.pk}:1" if order else NEW_CALLBACK
+        explicit_subj = (
+            f"🛡️ درخواست گارانتی سفارش {order.number}"
+            if (mode == "customer_warranty" and order is not None)
+            else ""
+        )
         try:
             ticket, _ = create_support_ticket(
                 customer=customer,
                 body=raw_text,
                 category=category or SupportTicket.Category.OTHER,
                 order=order,
+                subject=explicit_subj,
             )
         except ValidationError as exc:
             return render_ticket_text_prompt(
-                title="✍️ ثبت تیکت جدید",
+                title="🛡️ ثبت درخواست گارانتی اکانت" if mode == "customer_warranty" else "✍️ ثبت تیکت جدید",
                 prompt="متن پیام خود را اصلاح و دوباره ارسال کنید:",
                 cancel_callback=cancel_cb,
                 error_notice=" ".join(exc.messages),

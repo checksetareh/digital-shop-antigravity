@@ -21,8 +21,15 @@ from django.utils.html import format_html
 
 from catalog.admin import PriceInput
 from catalog.models import TOMAN_UNIT
+from catalog.selectors import get_storefront_config
 from .admin_filters import DueReservationFilter, OrderPeriodProductFilter
 from .alerts import enqueue_test_group_alert, get_alert_runtime_config
+from .backups import resolve_backup_target_chat_id
+from .csv_exports import (
+    export_credit_entries_csv_response,
+    export_orders_csv_response,
+    export_wallet_topups_csv_response,
+)
 from .broadcasts import (
     cancel_broadcast_campaign,
     count_broadcast_audience,
@@ -71,6 +78,7 @@ from .models import (
     SupportTicket,
     VipProgramSettings,
     WalletTopUp,
+    WarrantyReplacement,
 )
 from .selectors import (
     customers_with_wallet_summary,
@@ -92,6 +100,7 @@ from .vip import (
 )
 from .wallet import adjust_customer_credit, confirmed_toman_balance
 from .waitlist import dispatch_back_in_stock_alerts_for_plans
+from .warranty import inspect_order_warranty, issue_warranty_stock_replacement
 
 
 def display_amount(value):
@@ -246,6 +255,8 @@ class OrderChangeList(ChangeList):
 class OrderAdmin(SalesReadOnlyAdmin):
     change_form_template = "admin/orders/order/change_form.html"
     fulfill_salt = "orders.admin.manual_fulfill"
+    warranty_salt = "orders.admin.warranty_replace"
+    actions = ("export_selected_orders_csv",)
     list_display = ("number", "product_name", "quantity_display", "order_amount", "status", "delivery_state", "placed_at")
     list_filter = (
         "status",
@@ -278,8 +289,26 @@ class OrderAdmin(SalesReadOnlyAdmin):
     def get_changelist(self, request, **kwargs):
         return OrderChangeList
 
+    def get_actions(self, request):
+        if not self.has_view_permission(request) or not get_storefront_config().web_csv_export_enabled:
+            return {}
+        actions = admin.ModelAdmin.get_actions(self, request)
+        actions.pop("delete_selected", None)
+        return actions
+
+    @admin.action(description="📥 خروجی CSV حسابداری برای سفارش‌های انتخاب‌شده", permissions=["view"])
+    def export_selected_orders_csv(self, request, queryset):
+        return export_orders_csv_response(queryset)
+
     def changelist_view(self, request, extra_context=None):
-        response = super().changelist_view(request, extra_context)
+        extra = dict(extra_context or {})
+        csv_ok = self.has_view_permission(request) and get_storefront_config().web_csv_export_enabled
+        extra["show_csv_export_button"] = csv_ok
+        if csv_ok:
+            qs_str = request.GET.urlencode()
+            base_csv_url = reverse("admin:orders_order_export_csv")
+            extra["csv_export_url"] = f"{base_csv_url}?{qs_str}" if qs_str else base_csv_url
+        response = super().changelist_view(request, extra_context=extra)
         context = getattr(response, "context_data", None)
         if context and "cl" in context and request.user.has_perms(
             ("orders.view_ordersettlement", "orders.view_paymentreceipt")
@@ -473,8 +502,27 @@ class OrderAdmin(SalesReadOnlyAdmin):
             and request.user.has_perm("orders.retry_supplier_order")
         )
 
+    def _can_replace_warranty(self, request) -> bool:
+        return bool(
+            request.user
+            and request.user.is_active
+            and request.user.is_staff
+            and (
+                request.user.has_perm("orders.replace_warranty_stock")
+                or (
+                    request.user.has_perm("orders.change_supportticket")
+                    and request.user.has_perm("catalog.change_stockunit")
+                )
+            )
+        )
+
     def get_urls(self):
         custom = [
+            path(
+                "export-csv/",
+                self.admin_site.admin_view(self.export_filtered_orders_csv_view),
+                name="orders_order_export_csv",
+            ),
             path(
                 "<int:order_id>/fulfill/",
                 self.admin_site.admin_view(self.manual_fulfill_view),
@@ -485,8 +533,21 @@ class OrderAdmin(SalesReadOnlyAdmin):
                 self.admin_site.admin_view(self.retry_supplier_view),
                 name="orders_order_retry_supplier",
             ),
+            path(
+                "<int:order_id>/warranty-replace/",
+                self.admin_site.admin_view(self.warranty_replace_view),
+                name="orders_order_warranty_replace",
+            ),
         ]
         return custom + super().get_urls()
+
+    def export_filtered_orders_csv_view(self, request):
+        if request.method != "GET":
+            return HttpResponseNotAllowed(["GET"])
+        if not self.has_view_permission(request):
+            raise PermissionDenied
+        cl = self.get_changelist_instance(request)
+        return export_orders_csv_response(cl.get_queryset(request))
 
     def change_view(self, request, object_id, form_url="", extra_context=None):
         ctx = dict(extra_context or {})
@@ -533,7 +594,70 @@ class OrderAdmin(SalesReadOnlyAdmin):
                     "supplier_retry_token": retry_tok,
                 }
             )
+        if (
+            order is not None
+            and order.status == Order.Status.CONFIRMED
+            and not order.is_manual_fulfillment
+            and not order.is_supplier_fulfillment
+            and get_storefront_config().warranty_auto_replace_enabled
+        ):
+            w_info = inspect_order_warranty(order)
+            can_rep = self._can_replace_warranty(request) and w_info.is_stock_replaceable
+            w_tok = (
+                signing.dumps({"order": order.pk, "user": request.user.pk}, salt=self.warranty_salt)
+                if can_rep
+                else ""
+            )
+            w_label = (
+                f"🛡️ فعال ({display_amount(w_info.window.remaining_days)} روز باقی‌مانده)"
+                if (w_info.window and w_info.is_under_warranty)
+                else "⌛ خارج از مهلت گارانتی اولیه"
+            )
+            ctx["warranty_order_panel"] = {
+                "warranty_status_label": w_label,
+                "available_stock": display_amount(w_info.available_stock_count),
+                "replacements_count": w_info.replacements_count,
+                "can_replace": can_rep,
+                "ineligible_reason": w_info.ineligible_reason if not w_info.is_stock_replaceable else "",
+                "replace_url": reverse("admin:orders_order_warranty_replace", args=[order.pk]),
+                "replace_token": w_tok,
+            }
         return super().change_view(request, object_id, form_url, extra_context=ctx)
+
+    def warranty_replace_view(self, request, order_id: int):
+        if request.method != "POST":
+            return HttpResponseNotAllowed(["POST"])
+        if not self._can_replace_warranty(request):
+            raise PermissionDenied
+        order = get_object_or_404(Order, pk=order_id)
+        detail_url = reverse("admin:orders_order_change", args=[order.pk])
+        raw_tok = request.POST.get("warranty_token", "")
+        try:
+            payload = signing.loads(raw_tok, salt=self.warranty_salt, max_age=3600)
+        except signing.BadSignature:
+            return HttpResponseBadRequest("نشانهٔ فرم منقضی یا نامعتبر است. صفحه را دوباره باز کنید.")
+        if payload.get("order") != order.pk or payload.get("user") != request.user.pk:
+            raise PermissionDenied
+        note = request.POST.get("warranty_note", "")
+        try:
+            rep = issue_warranty_stock_replacement(
+                order_id=order.pk,
+                actor_staff=request.user,
+                note=note,
+            )
+            self.log_change(
+                request,
+                order,
+                f"تعویض یک‌کلیکه گارانتی اکانت (واحد جدید #{rep.replacement_stock_unit_id}) توسط {request.user.get_username()}",
+            )
+            self.message_user(
+                request,
+                f"واحد معیوب بایگانی شد و اکانت سالم جدید (واحد #{display_amount(rep.replacement_stock_unit_id)}) در صف تحویل تلگرام مشتری قرار گرفت.",
+                level=messages.SUCCESS,
+            )
+        except ValidationError as exc:
+            self.message_user(request, " ".join(exc.messages), level=messages.ERROR)
+        return redirect(detail_url)
 
     def retry_supplier_view(self, request, order_id: int):
         if request.method != "POST":
@@ -1266,6 +1390,8 @@ class CustomerAdmin(SalesReadOnlyAdmin):
 
 @admin.register(CreditEntry)
 class CreditEntryAdmin(SalesReadOnlyAdmin):
+    change_list_template = "admin/orders/csv_export_change_list.html"
+    actions = ("export_selected_credit_entries_csv",)
     list_display = (
         "id", "customer_link", "kind", "formatted_amount", "confirmed",
         "order_link", "topup_link", "note", "actor_display", "created_at",
@@ -1325,9 +1451,49 @@ class CreditEntryAdmin(SalesReadOnlyAdmin):
     def actor_display(self, obj):
         return obj.actor.get_username() if obj.actor_id else "سیستم"
 
+    def get_actions(self, request):
+        if not self.has_view_permission(request) or not get_storefront_config().web_csv_export_enabled:
+            return {}
+        actions = admin.ModelAdmin.get_actions(self, request)
+        actions.pop("delete_selected", None)
+        return actions
+
+    @admin.action(description="📥 خروجی CSV حسابداری برای گردش‌های انتخاب‌شده", permissions=["view"])
+    def export_selected_credit_entries_csv(self, request, queryset):
+        return export_credit_entries_csv_response(queryset)
+
+    def get_urls(self):
+        return [
+            path(
+                "export-csv/",
+                self.admin_site.admin_view(self.export_filtered_csv_view),
+                name="orders_creditentry_export_csv",
+            ),
+        ] + super().get_urls()
+
+    def export_filtered_csv_view(self, request):
+        if request.method != "GET":
+            return HttpResponseNotAllowed(["GET"])
+        if not self.has_view_permission(request):
+            raise PermissionDenied
+        cl = self.get_changelist_instance(request)
+        return export_credit_entries_csv_response(cl.get_queryset(request))
+
+    def changelist_view(self, request, extra_context=None):
+        extra = dict(extra_context or {})
+        csv_ok = self.has_view_permission(request) and get_storefront_config().web_csv_export_enabled
+        extra["show_csv_export_button"] = csv_ok
+        if csv_ok:
+            qs_str = request.GET.urlencode()
+            base_url = reverse("admin:orders_creditentry_export_csv")
+            extra["csv_export_url"] = f"{base_url}?{qs_str}" if qs_str else base_url
+        return super().changelist_view(request, extra_context=extra)
+
 
 @admin.register(WalletTopUp)
 class WalletTopUpAdmin(SalesReadOnlyAdmin):
+    change_list_template = "admin/orders/csv_export_change_list.html"
+    actions = ("export_selected_topups_csv",)
     list_display = (
         "number", "customer_link", "formatted_credit_amount", "channel",
         "provider", "environment", "formatted_gateway_amount", "status", "created_at",
@@ -1374,6 +1540,44 @@ class WalletTopUpAdmin(SalesReadOnlyAdmin):
             return "—"
         url = reverse("admin:orders_creditentry_change", args=[entry.pk])
         return format_html('<a href="{}">گردش #{}</a>', url, entry.pk)
+
+    def get_actions(self, request):
+        if not self.has_view_permission(request) or not get_storefront_config().web_csv_export_enabled:
+            return {}
+        actions = admin.ModelAdmin.get_actions(self, request)
+        actions.pop("delete_selected", None)
+        return actions
+
+    @admin.action(description="📥 خروجی CSV حسابداری برای تراکنش‌های شارژ انتخاب‌شده", permissions=["view"])
+    def export_selected_topups_csv(self, request, queryset):
+        return export_wallet_topups_csv_response(queryset)
+
+    def get_urls(self):
+        return [
+            path(
+                "export-csv/",
+                self.admin_site.admin_view(self.export_filtered_topups_csv_view),
+                name="orders_wallettopup_export_csv",
+            ),
+        ] + super().get_urls()
+
+    def export_filtered_topups_csv_view(self, request):
+        if request.method != "GET":
+            return HttpResponseNotAllowed(["GET"])
+        if not self.has_view_permission(request):
+            raise PermissionDenied
+        cl = self.get_changelist_instance(request)
+        return export_wallet_topups_csv_response(cl.get_queryset(request))
+
+    def changelist_view(self, request, extra_context=None):
+        extra = dict(extra_context or {})
+        csv_ok = self.has_view_permission(request) and get_storefront_config().web_csv_export_enabled
+        extra["show_csv_export_button"] = csv_ok
+        if csv_ok:
+            qs_str = request.GET.urlencode()
+            base_url = reverse("admin:orders_wallettopup_export_csv")
+            extra["csv_export_url"] = f"{base_url}?{qs_str}" if qs_str else base_url
+        return super().changelist_view(request, extra_context=extra)
 
 
 class PaymentGatewaySettingsAdminForm(forms.ModelForm):
@@ -1431,6 +1635,7 @@ class PaymentGatewaySettingsAdmin(admin.ModelAdmin):
                 "zibal_mode",
                 "zarinpal_enabled",
                 "zarinpal_mode",
+                "auto_reconcile_enabled",
                 "public_base_url",
             ),
         }),
@@ -1573,6 +1778,15 @@ class SupportTicketAdmin(admin.ModelAdmin):
             and request.user.has_perms(("orders.change_supportticket", "orders.add_supportmessage"))
         )
 
+    def _can_warranty_replace(self, request) -> bool:
+        return bool(
+            self._can_reply(request)
+            and (
+                request.user.has_perm("orders.replace_warranty_stock")
+                or request.user.has_perm("catalog.change_stockunit")
+            )
+        )
+
     @admin.display(description="وضعیت", ordering="status")
     def status_badge(self, obj):
         if obj.status == SupportTicket.Status.OPEN:
@@ -1654,6 +1868,26 @@ class SupportTicketAdmin(admin.ModelAdmin):
                     }
                 )
             can_reply = self._can_reply(request)
+            warranty_panel = None
+            if (
+                ticket.order_id
+                and ticket.order is not None
+                and get_storefront_config().warranty_auto_replace_enabled
+            ):
+                w_info = inspect_order_warranty(ticket.order)
+                w_lbl = (
+                    f"🛡️ تحت پوشش گارانتی ({display_amount(w_info.window.remaining_days)} روز باقی‌مانده)"
+                    if (w_info.window and w_info.is_under_warranty)
+                    else "⌛ خارج از مهلت گارانتی اولیه"
+                )
+                warranty_panel = {
+                    "order_number": ticket.order.number,
+                    "warranty_status_label": w_lbl,
+                    "available_stock": display_amount(w_info.available_stock_count),
+                    "replacements_count": w_info.replacements_count,
+                    "can_replace": bool(self._can_warranty_replace(request) and w_info.is_stock_replaceable),
+                    "ineligible_reason": w_info.ineligible_reason if not w_info.is_stock_replaceable else "",
+                }
             context.update(
                 {
                     "ticket_obj": ticket,
@@ -1662,6 +1896,7 @@ class SupportTicketAdmin(admin.ModelAdmin):
                     "is_ticket_closed": ticket.status == SupportTicket.Status.CLOSED,
                     "reply_url": reverse("admin:orders_supportticket_reply", args=[ticket.pk]),
                     "reply_token": self._sign_reply_token(request, ticket.pk) if can_reply else "",
+                    "warranty_panel": warranty_panel,
                 }
             )
         return super().change_view(request, object_id, form_url, extra_context=context)
@@ -1690,6 +1925,28 @@ class SupportTicketAdmin(admin.ModelAdmin):
             elif action == "reopen":
                 reopen_support_ticket(ticket_id=ticket.pk)
                 self.message_user(request, "تیکت پشتیبانی دوباره بازگشایی شد.", level=messages.SUCCESS)
+            elif action == "warranty_replace":
+                if not self._can_warranty_replace(request):
+                    raise PermissionDenied
+                if not ticket.order_id:
+                    raise ValidationError("این تیکت به سفارشی متصل نیست.")
+                w_note = request.POST.get("warranty_note", "")
+                rep = issue_warranty_stock_replacement(
+                    order_id=ticket.order_id,
+                    ticket_id=ticket.pk,
+                    actor_staff=request.user,
+                    note=w_note,
+                )
+                self.log_change(
+                    request,
+                    ticket,
+                    f"تعویض یک‌کلیکه گارانتی سفارش {ticket.order.number} (واحد جدید #{rep.replacement_stock_unit_id})",
+                )
+                self.message_user(
+                    request,
+                    f"اکانت معیوب بایگانی شد، واحد سالم جدید (#{display_amount(rep.replacement_stock_unit_id)}) در صف تحویل قرار گرفت و پاسخ گارانتی در تیکت ثبت شد.",
+                    level=messages.SUCCESS,
+                )
             elif action in ("reply", "reply_and_close"):
                 body = request.POST.get("body", "")
                 reply_to_support_ticket(
@@ -1732,10 +1989,30 @@ class SupportNotificationAdmin(SalesReadOnlyAdmin):
         return obj.message.ticket.number
 
 
+class AdminAlertSettingsAdminForm(forms.ModelForm):
+    class Meta:
+        model = AdminAlertSettings
+        fields = "__all__"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if "auto_backup_interval_hours" in self.fields:
+            self.fields["auto_backup_interval_hours"].required = False
+
+    def clean_auto_backup_interval_hours(self):
+        val = self.cleaned_data.get("auto_backup_interval_hours")
+        if val in (None, ""):
+            if self.instance and self.instance.pk and self.instance.auto_backup_interval_hours:
+                return self.instance.auto_backup_interval_hours
+            return 24
+        return val
+
+
 @admin.register(AdminAlertSettings)
 class AdminAlertSettingsAdmin(admin.ModelAdmin):
+    form = AdminAlertSettingsAdminForm
     change_form_template = "admin/orders/adminalertsettings/change_form.html"
-    readonly_fields = ("status_overview", "updated_at")
+    readonly_fields = ("status_overview", "backup_status_overview", "last_auto_backup_at", "updated_at")
     fieldsets = (
         ("وضعیت کلی و اتصال گروه تلگرام", {
             "fields": ("status_overview", "enabled", "target_chat_id", "target_chat_title"),
@@ -1748,9 +2025,34 @@ class AdminAlertSettingsAdmin(admin.ModelAdmin):
             "fields": ("notify_successful_purchase", "notify_wallet_topup", "notify_low_stock"),
         }),
         ("تنظیم عدد دقیق هشدار موجودی اندک محصولات", {
-            "fields": ("low_stock_threshold", "updated_at"),
+            "fields": ("low_stock_threshold",),
+        }),
+        ("بکاپ خودکار رمزنگاری‌شدهٔ دیتابیس و گزارش سلامت در تلگرام", {
+            "fields": (
+                "backup_status_overview",
+                "auto_backup_enabled",
+                "auto_backup_interval_hours",
+                "backup_target_chat_id",
+                "backup_encrypt_archive",
+                "auto_health_report_enabled",
+                "last_auto_backup_at",
+                "updated_at",
+            ),
+            "description": (
+                "در صورت فعال‌سازی، فایل پشتیبان دیتابیس با کلید سرور (Fernet-HKDF) رمزنگاری شده و همراه گزارش سلامت "
+                "به چت خصوصی ادمین (یا کانال خصوصی بکاپ) ارسال می‌شود. همچنین از دستور /backup در ربات می‌توانید بکاپ فوری بگیرید."
+            ),
         }),
     )
+
+    @admin.display(description="وضعیت بکاپ خودکار تلگرام")
+    def backup_status_overview(self, obj=None):
+        cfg = get_alert_runtime_config()
+        dest = resolve_backup_target_chat_id(cfg)
+        dest_str = str(dest) if dest else "⚠️ تنظیم‌نشده"
+        state = f"🟢 فعال (هر {display_amount(cfg.auto_backup_interval_hours)} ساعت)" if cfg.auto_backup_enabled else "⚪ غیرفعال (فقط دستی با /backup یا دستور CLI)"
+        enc = "🔒 رمزنگاری Fernet فعال" if cfg.backup_encrypt_archive else "📦 بدون رمزنگاری بیرونی"
+        return f"{state} · مقصد: {dest_str} · {enc}"
 
     @admin.display(description="خلاصهٔ وضعیت فعلی")
     def status_overview(self, obj=None):
@@ -2792,4 +3094,61 @@ class StockWaitlistEntryAdmin(admin.ModelAdmin):
             f"{display_amount(updated)} درخواست انتظار لغو شد.",
             level=messages.WARNING,
         )
+
+
+@admin.register(WarrantyReplacement)
+class WarrantyReplacementAdmin(SalesReadOnlyAdmin):
+    list_display = (
+        "id",
+        "order_link",
+        "ticket_link",
+        "replaced_unit_display",
+        "replacement_unit_display",
+        "operator_display",
+        "note",
+        "created_at",
+    )
+    list_select_related = ("order", "ticket", "operator_staff")
+    search_fields = ("order__number__exact", "ticket__number__exact", "note")
+    ordering = ("-created_at", "-pk")
+    list_per_page = 50
+    show_full_result_count = False
+    fields = readonly_fields = (
+        "id",
+        "order_link",
+        "ticket_link",
+        "replaced_unit_display",
+        "replacement_unit_display",
+        "operator_display",
+        "note",
+        "created_at",
+    )
+
+    @admin.display(description="سفارش")
+    def order_link(self, obj):
+        url = reverse("admin:orders_order_change", args=[obj.order_id])
+        return format_html('<a href="{}">{}</a>', url, obj.order.number)
+
+    @admin.display(description="تیکت مرتبط")
+    def ticket_link(self, obj):
+        if not obj.ticket_id:
+            return "—"
+        url = reverse("admin:orders_supportticket_change", args=[obj.ticket_id])
+        return format_html('<a href="{}">{}</a>', url, obj.ticket.number)
+
+    @admin.display(description="واحد معیوب (بایگانی‌شده)")
+    def replaced_unit_display(self, obj):
+        return f"واحد #{obj.replaced_stock_unit_id}" if obj.replaced_stock_unit_id else "—"
+
+    @admin.display(description="واحد سالم جایگزین")
+    def replacement_unit_display(self, obj):
+        return f"واحد #{obj.replacement_stock_unit_id}"
+
+    @admin.display(description="اپراتور اقدام‌کننده")
+    def operator_display(self, obj):
+        if obj.operator_staff_id:
+            return f"وب: {obj.operator_staff.get_username()}"
+        if obj.operator_telegram_id:
+            return f"تلگرام: {obj.operator_telegram_id}"
+        return "سیستم"
 

@@ -47,6 +47,12 @@ class AlertRuntimeConfig:
     notify_wallet_topup: bool
     notify_low_stock: bool
     low_stock_threshold: int
+    auto_backup_enabled: bool = False
+    auto_backup_interval_hours: int = 24
+    backup_target_chat_id: int | None = None
+    backup_encrypt_archive: bool = True
+    auto_health_report_enabled: bool = True
+    last_auto_backup_at: object = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +80,12 @@ def get_alert_runtime_config() -> AlertRuntimeConfig:
             notify_wallet_topup=True,
             notify_low_stock=True,
             low_stock_threshold=LOW_STOCK_LIMIT,
+            auto_backup_enabled=False,
+            auto_backup_interval_hours=24,
+            backup_target_chat_id=None,
+            backup_encrypt_archive=True,
+            auto_health_report_enabled=True,
+            last_auto_backup_at=None,
         )
     return AlertRuntimeConfig(
         enabled=row.enabled,
@@ -83,6 +95,12 @@ def get_alert_runtime_config() -> AlertRuntimeConfig:
         notify_wallet_topup=row.notify_wallet_topup,
         notify_low_stock=row.notify_low_stock,
         low_stock_threshold=row.low_stock_threshold,
+        auto_backup_enabled=row.auto_backup_enabled,
+        auto_backup_interval_hours=row.auto_backup_interval_hours,
+        backup_target_chat_id=row.backup_target_chat_id,
+        backup_encrypt_archive=row.backup_encrypt_archive,
+        auto_health_report_enabled=row.auto_health_report_enabled,
+        last_auto_backup_at=row.last_auto_backup_at,
     )
 
 
@@ -93,6 +111,9 @@ def toggle_alert_flag(field_name: str) -> AdminAlertSettings:
         "notify_successful_purchase",
         "notify_wallet_topup",
         "notify_low_stock",
+        "auto_backup_enabled",
+        "backup_encrypt_archive",
+        "auto_health_report_enabled",
     }
     if field_name not in allowed:
         raise ValidationError("گزینهٔ اعلان معتبر نیست.")
@@ -148,6 +169,48 @@ def set_alert_target_chat_from_input(raw_value: str) -> AdminAlertSettings:
     obj.target_chat_id = chat_id
     obj.save(update_fields=["target_chat_id", "target_chat_title", "updated_at"])
     return obj
+
+
+@transaction.atomic
+def set_backup_interval_hours(raw_value) -> AdminAlertSettings:
+    if isinstance(raw_value, str):
+        cleaned = raw_value.translate(_DIGIT_MAP).replace(",", "").replace("٬", "").strip()
+        if not re.fullmatch(r"[0-9]{1,3}", cleaned):
+            raise ValidationError("فاصلهٔ زمانی بکاپ خودکار باید عددی بین ۱ تا ۱۶۸ ساعت باشد.")
+        val = int(cleaned)
+    elif isinstance(raw_value, int) and not isinstance(raw_value, bool):
+        val = raw_value
+    else:
+        raise ValidationError("فاصلهٔ زمانی بکاپ خودکار معتبر نیست.")
+    if not 1 <= val <= 168:
+        raise ValidationError("فاصلهٔ زمانی بکاپ خودکار باید بین ۱ تا ۱۶۸ ساعت باشد.")
+    obj, _ = AdminAlertSettings.objects.select_for_update().get_or_create(pk=1)
+    obj.auto_backup_interval_hours = val
+    obj.save(update_fields=["auto_backup_interval_hours", "updated_at"])
+    return obj
+
+
+@transaction.atomic
+def set_backup_target_chat_from_input(raw_value: str | None) -> AdminAlertSettings:
+    cleaned = (raw_value or "").translate(_DIGIT_MAP).replace(" ", "").strip()
+    obj, _ = AdminAlertSettings.objects.select_for_update().get_or_create(pk=1)
+    if not cleaned or cleaned in ("0", "-", "پیشفرض", "پیش‌فرض", "default", "clear"):
+        obj.backup_target_chat_id = None
+        obj.save(update_fields=["backup_target_chat_id", "updated_at"])
+        return obj
+    if not re.fullmatch(r"-?[1-9][0-9]{4,19}", cleaned):
+        raise ValidationError("شناسهٔ عددی گفت‌وگو یا کانال خصوصی بکاپ معتبر نیست (یا برای بازگشت به ادمین اصلی 0 بفرستید).")
+    obj.backup_target_chat_id = int(cleaned)
+    obj.save(update_fields=["backup_target_chat_id", "updated_at"])
+    return obj
+
+
+@transaction.atomic
+def mark_auto_backup_completed(*, when=None) -> None:
+    stamp = when or timezone.now()
+    obj, _ = AdminAlertSettings.objects.select_for_update().get_or_create(pk=1)
+    obj.last_auto_backup_at = stamp
+    obj.save(update_fields=["last_auto_backup_at", "updated_at"])
 
 
 def _customer_badge(customer: Customer) -> str:

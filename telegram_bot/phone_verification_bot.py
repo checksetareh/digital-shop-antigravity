@@ -229,6 +229,11 @@ def process_buyer_shared_contact_sync(
             )
 
         clear_pending_buyer_phone(bot_id, chat_id)
+        from . import admin_panel, bot_commands
+
+        is_adm = admin_panel.is_authorized_bot_admin(user.id)
+        restored_kb = bot_commands.build_persistent_main_keyboard(is_admin=is_adm)
+        post_markup = restored_kb if restored_kb is not None else ReplyKeyboardRemove(remove_keyboard=True)
         masked = verified_customer.masked_verified_phone
         next_hint = (
             "منوی پرداخت شما به‌روز شد؛ اکنون می‌توانید دکمهٔ پرداخت مورد نظر خود را لمس کنید."
@@ -239,7 +244,7 @@ def process_buyer_shared_contact_sync(
             verified=True,
             reply_text=f"✅ شماره موبایل شما ({masked}) با موفقیت تأیید شد!\n{next_hint}",
             remove_reply_keyboard=True,
-            reply_markup=ReplyKeyboardRemove(remove_keyboard=True),
+            reply_markup=post_markup,
             target_message_id=target_msg_id,
             resume_callback=resume_cb,
         )

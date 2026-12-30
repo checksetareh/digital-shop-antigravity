@@ -12,6 +12,7 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
 )
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from django.core.signing import b62_encode
 from django.db import connections
 
 from config.operations import logger, record_operation
@@ -29,7 +30,7 @@ from orders.loyalty import (
     finish_customer_notification,
     load_customer_notification,
 )
-from orders.models import BroadcastCampaign, DeliveryError
+from orders.models import BroadcastCampaign, CustomerNotification, DeliveryError
 
 
 def _run_db_sync(func, *args, **kwargs):
@@ -94,7 +95,37 @@ async def _deliver_customer_notification(bot: Bot, lease) -> str:
     if payload is None:
         return "stale"
 
-    if payload.target_plan_id:
+    if (
+        payload.kind in (
+            CustomerNotification.Kind.SUBSCRIPTION_EXPIRY_SOON,
+            CustomerNotification.Kind.SUBSCRIPTION_EXPIRED,
+        )
+        and payload.order_id
+    ):
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🔄 تمدید سریع این اشتراک",
+                        callback_data=f"catalog:ren:ord:{b62_encode(payload.order_id)}",
+                    )
+                ],
+                [InlineKeyboardButton(text="🏠 صفحهٔ اول فروشگاه", callback_data="catalog:home")],
+            ]
+        )
+    elif payload.kind == CustomerNotification.Kind.WARRANTY_REPLACEMENT and payload.order_id:
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🧾 مشاهده جزئیات سفارش",
+                        callback_data=f"catalog:purchases:detail:{payload.order_id}:1",
+                    )
+                ],
+                [InlineKeyboardButton(text="🏠 صفحهٔ اول فروشگاه", callback_data="catalog:home")],
+            ]
+        )
+    elif payload.target_plan_id:
         markup = InlineKeyboardMarkup(
             inline_keyboard=[
                 [

@@ -431,6 +431,13 @@ def check_topup_status_sync(data: str, *, user: User, bot_id: int, message_id: i
         if topup is None:
             return render_zibal_notice(STALE_NOTICE, back_cb)
 
+        if not has_applied_topup_credit(topup):
+            from orders.auto_reconcile import auto_reconcile_topup_if_needed
+
+            reconciled_topup = auto_reconcile_topup_if_needed(topup.pk)
+            if reconciled_topup is not None:
+                topup = reconciled_topup
+
         if has_applied_topup_credit(topup):
             balance = confirmed_toman_balance(topup.customer_id)
             title = "✅ کیف‌پول شما با موفقیت شارژ شد"

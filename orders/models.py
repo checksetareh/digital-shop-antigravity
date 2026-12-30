@@ -850,6 +850,15 @@ class PaymentGatewaySettings(models.Model):
         blank=True,
         help_text="نمونه: https://shop.example.com (اختیاری در محیط توسعهٔ آزمایشی؛ در حالت واقعی الزامی است).",
     )
+    auto_reconcile_enabled = models.BooleanField(
+        "استعلام خودکار سرور برای تراکنش‌های معلق شاپرک (زیبال و زرین‌پال)",
+        default=True,
+        db_default=True,
+        help_text=(
+            "در صورت فعال‌بودن، اگر مشتری در شاپرک پرداخت کند اما پیش از بازگشت مرورگر تب را ببندد یا اینترنتش قطع شود، "
+            "سرور به‌طور خودکار (هنگام لمس بررسی وضعیت و پیش از انقضای رزرو) پرداخت را از درگاه استعلام و تکمیل می‌کند."
+        ),
+    )
     updated_at = models.DateTimeField("آخرین ویرایش", auto_now=True)
 
     class Meta:
@@ -1169,6 +1178,42 @@ class AdminAlertSettings(models.Model):
         validators=[MaxValueValidator(10000)],
         help_text="عدد دقیق آستانهٔ هشدار؛ مثلاً با مقدار ۵، رسیدن موجودی آزاد پلن به ۵ عدد یا کمتر در گروه اعلام می‌شود.",
     )
+    auto_backup_enabled = models.BooleanField(
+        "فعال‌بودن ارسال خودکار بکاپ زمان‌بندی‌شده به تلگرام مدیر",
+        default=False,
+        db_default=False,
+        help_text="ارسال دوره‌ای فایل پشتیبان فشرده (و رمزنگاری‌شده) دیتابیس به تلگرام مدیر.",
+    )
+    auto_backup_interval_hours = models.PositiveSmallIntegerField(
+        "فاصلهٔ زمانی ارسال خودکار بکاپ (ساعت)",
+        default=24,
+        db_default=24,
+        validators=[MinValueValidator(1), MaxValueValidator(168)],
+        help_text="بین ۱ تا ۱۶۸ ساعت (پیش‌فرض: هر ۲۴ ساعت یک‌بار).",
+    )
+    backup_target_chat_id = models.BigIntegerField(
+        "شناسهٔ گفت‌وگو یا کانال خصوصی مقصد بکاپ (اختیاری)",
+        null=True,
+        blank=True,
+        help_text="در صورت خالی‌بودن، فایل بکاپ به گفت‌وگوی خصوصی اولین ادمین تعریف‌شده در BOT_ADMIN_IDS ارسال می‌شود.",
+    )
+    backup_encrypt_archive = models.BooleanField(
+        "رمزنگاری فایل بکاپ با کلید سرور (Fernet) پیش از ارسال به تلگرام",
+        default=True,
+        db_default=True,
+        help_text="پیشنهاد امنیتی: فایل پشتیبان پیش از ارسال در تلگرام با کلید مشتق‌شده از STOCK_MASTER_KEY رمزنگاری می‌شود.",
+    )
+    auto_health_report_enabled = models.BooleanField(
+        "پیوست خلاصهٔ وضعیت سلامت فروشگاه و صف‌های تحویل همراه بکاپ",
+        default=True,
+        db_default=True,
+    )
+    last_auto_backup_at = models.DateTimeField(
+        "زمان آخرین ارسال خودکار بکاپ",
+        null=True,
+        blank=True,
+        editable=False,
+    )
     updated_at = models.DateTimeField("آخرین ویرایش", auto_now=True)
 
     class Meta:
@@ -1184,6 +1229,14 @@ class AdminAlertSettings(models.Model):
                 condition=models.Q(low_stock_threshold__lte=10000),
                 name="orders_alert_low_stock_range",
             ),
+            models.CheckConstraint(
+                condition=models.Q(auto_backup_interval_hours__gte=1, auto_backup_interval_hours__lte=168),
+                name="orders_alert_backup_interval_range",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(backup_target_chat_id__isnull=True) | ~models.Q(backup_target_chat_id=0),
+                name="orders_alert_backup_chat_nonzero",
+            ),
         ]
 
     def clean(self):
@@ -1192,6 +1245,11 @@ class AdminAlertSettings(models.Model):
         self.target_chat_title = (self.target_chat_title or "").strip()
         if self.target_chat_id == 0:
             raise ValidationError({"target_chat_id": "شناسهٔ گروه تلگرام نمی‌تواند صفر باشد."})
+        if self.backup_target_chat_id == 0:
+            raise ValidationError({"backup_target_chat_id": "شناسهٔ مقصد بکاپ نمی‌تواند صفر باشد."})
+        interval = int(self.auto_backup_interval_hours or 24)
+        if not 1 <= interval <= 168:
+            raise ValidationError({"auto_backup_interval_hours": "فاصلهٔ زمانی بکاپ خودکار باید بین ۱ تا ۱۶۸ ساعت باشد."})
 
     def save(self, *args, **kwargs):
         self.pk = 1
@@ -1441,6 +1499,9 @@ class CustomerNotification(models.Model):
         C2C_REJECTED = "c2c_rejected", "رد پرداخت کارت‌به‌کارت"
         C2C_OPERATOR_ALERT = "c2c_operator_alert", "اعلان رسید جدید کارت‌به‌کارت به اپراتور"
         BACK_IN_STOCK = "back_in_stock", "اعلان موجود شدن محصول (خبرم کن)"
+        SUBSCRIPTION_EXPIRY_SOON = "sub_expiry_soon", "یادآور نزدیک‌شدن انقضای اشتراک"
+        SUBSCRIPTION_EXPIRED = "sub_expired", "اعلان پایان اعتبار اشتراک"
+        WARRANTY_REPLACEMENT = "warranty_replacement", "تعویض اکانت گارانتی"
 
     Error = DeliveryError
     Status = DeliveryJob.Status
@@ -1512,6 +1573,9 @@ class CustomerNotification(models.Model):
                         "c2c_rejected",
                         "c2c_operator_alert",
                         "back_in_stock",
+                        "sub_expiry_soon",
+                        "sub_expired",
+                        "warranty_replacement",
                     ],
                     status__in=["pending", "processing", "delivered", "failed"],
                     dedup_key__regex=r"\S",
@@ -2336,3 +2400,71 @@ class StockWaitlistEntry(models.Model):
 
     def __str__(self):
         return f"{self.customer.display_name} -> پلن #{self.plan_id} ({self.get_status_display()})"
+
+
+class WarrantyReplacement(models.Model):
+    """Immutable audit record of an operator-issued 1-click warranty stock replacement."""
+
+    order = models.ForeignKey(
+        Order,
+        on_delete=models.PROTECT,
+        related_name="warranty_replacements",
+        verbose_name="سفارش",
+    )
+    ticket = models.ForeignKey(
+        SupportTicket,
+        on_delete=models.PROTECT,
+        related_name="warranty_replacements",
+        verbose_name="تیکت پشتیبانی مرتبط",
+        null=True,
+        blank=True,
+    )
+    replaced_stock_unit = models.ForeignKey(
+        "catalog.StockUnit",
+        on_delete=models.PROTECT,
+        related_name="warranty_replaced_records",
+        verbose_name="واحد موجودی معیوب (بایگانی‌شده)",
+        null=True,
+        blank=True,
+    )
+    replacement_stock_unit = models.OneToOneField(
+        "catalog.StockUnit",
+        on_delete=models.PROTECT,
+        related_name="warranty_replacement_record",
+        verbose_name="واحد موجودی جایگزین جدید",
+    )
+    operator_staff = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="issued_warranty_replacements",
+        verbose_name="اپراتور پنل وب",
+        null=True,
+        blank=True,
+    )
+    operator_telegram_id = models.BigIntegerField(
+        "شناسهٔ تلگرام اپراتور ربات",
+        null=True,
+        blank=True,
+    )
+    note = models.CharField(
+        "توضیح گارانتی / علت تعویض",
+        max_length=500,
+        blank=True,
+        default="",
+        db_default="",
+    )
+    created_at = models.DateTimeField("زمان تعویض", auto_now_add=True)
+
+    class Meta:
+        verbose_name = "سابقهٔ تعویض گارانتی اکانت"
+        verbose_name_plural = "سوابق تعویض گارانتی اکانت"
+        ordering = ("-created_at", "-pk")
+        permissions = [
+            ("replace_warranty_stock", "تعویض یک‌کلیکه اکانت گارانتی از انبار"),
+        ]
+        indexes = [
+            models.Index(fields=["order", "-created_at"], name="orders_warranty_rep_ord_idx"),
+        ]
+
+    def __str__(self):
+        return f"گارانتی سفارش {self.order.number} -> واحد #{self.replacement_stock_unit_id}"

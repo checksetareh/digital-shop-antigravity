@@ -47,6 +47,7 @@ from . import (
     admin_alerts,
     admin_broadcast,
     admin_bulk,
+    admin_features,
     admin_joins,
     admin_manual_orders,
     admin_panel,
@@ -54,6 +55,7 @@ from . import (
     admin_suppliers,
     admin_users_vip,
     alert_worker,
+    bot_commands,
     broadcast_worker,
     card_to_card_bot,
     customer_input_checkout,
@@ -64,6 +66,7 @@ from . import (
     loyalty_bot,
     phone_verification_bot,
     quantity_checkout,
+    renewals_bot,
     supplier_worker,
     support_tickets,
     support_worker,
@@ -245,6 +248,18 @@ def _read_menu(
             if not admin_panel.is_authorized_bot_admin(owner.id):
                 return None
             return phone_verification_bot.render_admin_phone_verification_hub()
+        if data == "__bot_features_command__" and owner is not None:
+            if not admin_panel.is_authorized_bot_admin(owner.id):
+                return None
+            return admin_features.render_admin_features_hub()
+        if data == "__bot_renewals_command__" and owner is not None:
+            if not admin_panel.is_authorized_bot_admin(owner.id):
+                return None
+            return renewals_bot.render_admin_renewals_hub()
+        if data == "__bot_backup_command__" and owner is not None:
+            if not admin_panel.is_authorized_bot_admin(owner.id):
+                return None
+            return admin_features.render_admin_backup_hub(include_live_health=True)
         if data == "__bot_cards_command__" and owner is not None:
             if not admin_panel.is_authorized_bot_admin(owner.id):
                 return None
@@ -624,6 +639,27 @@ def _read_menu(
                     flash_notice=flash,
                 )
             return base_menu
+        if data.startswith(renewals_bot.BUYER_RENEW_PREFIX) and wallet_context is not None:
+            user, bot_id, message_id, _ = wallet_context
+            plan_cb, flash, fallback_menu = renewals_bot.prepare_buyer_one_click_renewal(
+                data,
+                user=user,
+                bot_id=bot_id,
+                message_id=message_id,
+            )
+            if fallback_menu is not None:
+                return fallback_menu
+            base_menu = render_menu(plan_cb)
+            if base_menu.selection is not None:
+                return _decorate_private_summary(
+                    base_menu,
+                    user=user,
+                    bot_id=bot_id,
+                    message_id=message_id,
+                    summary_callback=plan_cb,
+                    flash_notice=flash,
+                )
+            return base_menu
         loaded_customer = None
         if owner is not None:
             loaded_customer = customer = get_or_update_customer(
@@ -790,10 +826,19 @@ def _clear_all_pending_inputs_for_chat(bot_id: int, chat_id: int) -> None:
     admin_stock_catalog.clear_pending_input(bot_id, chat_id)
     phone_verification_bot.clear_pending_buyer_phone(bot_id, chat_id)
     phone_verification_bot.clear_pending_admin_phone_input(bot_id, chat_id)
+    renewals_bot.clear_pending_admin_renewal_input(bot_id, chat_id)
+    admin_features.clear_pending_admin_backup_input(bot_id, chat_id)
 
 
 def _clear_all_pending_inputs(message: Message) -> None:
     _clear_all_pending_inputs_for_chat(message.bot.id, message.chat.id)
+
+
+def _run_db_thread_clean(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        connections.close_all()
 
 
 def _check_is_bot_admin_sync(telegram_id: int) -> bool:
@@ -879,6 +924,18 @@ async def _resolve_bot_username(bot) -> str:
     return uname
 
 
+def _resolve_persistent_kb_for_start_sync(telegram_id: int):
+    try:
+        is_adm = admin_panel.is_authorized_bot_admin(telegram_id)
+        return bot_commands.build_persistent_main_keyboard(is_admin=is_adm)
+    finally:
+        connections.close_all()
+
+
+def _persistent_kb_active_key(bot_id: int, chat_id: int) -> str:
+    return f"store-persistent-kb:{bot_id}:{chat_id}"
+
+
 async def start(message: Message, menu_reader):
     owner = message.from_user if _own_private_chat(message, message.from_user) else None
     if owner:
@@ -890,6 +947,18 @@ async def start(message: Message, menu_reader):
         if not await _enforce_private_join_gate_for_message(message, resume_key="home"):
             return
         _clear_all_pending_inputs(message)
+        kb = await asyncio.to_thread(_resolve_persistent_kb_for_start_sync, owner.id)
+        kb_cache_key = _persistent_kb_active_key(message.bot.id, message.chat.id)
+        if kb is not None:
+            cache.set(kb_cache_key, True, 86400 * 14)
+            await message.answer("⌨️ منوی دسترسی سریع فروشگاه فعال است.", reply_markup=kb, parse_mode=None)
+        elif cache.get(kb_cache_key):
+            cache.delete(kb_cache_key)
+            await message.answer(
+                "منوی ثابت پایین بسته شد.",
+                reply_markup=ReplyKeyboardRemove(remove_keyboard=True),
+                parse_mode=None,
+            )
     menu = await menu_reader(HOME, owner=owner)
     await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
 
@@ -1105,6 +1174,71 @@ async def phone_admin_command(message: Message, menu_reader):
         await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
         return
     await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
+async def features_admin_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    _clear_all_pending_inputs(message)
+    menu = await menu_reader("__bot_features_command__", owner=message.from_user)
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
+async def renewals_admin_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    _clear_all_pending_inputs(message)
+    menu = await menu_reader("__bot_renewals_command__", owner=message.from_user)
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
+async def backup_admin_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    _clear_all_pending_inputs(message)
+    menu = await menu_reader("__bot_backup_command__", owner=message.from_user)
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
+async def persistent_menu_button_handler(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    btn = (message.text or "").strip()
+    if btn == bot_commands.BTN_ADMIN:
+        await admin_command(message, menu_reader)
+        return
+    if btn == bot_commands.BTN_SUPPORT:
+        await support_command(message, menu_reader)
+        return
+    if btn == bot_commands.BTN_INVITE:
+        await invite_command(message, menu_reader)
+        return
+    if btn == bot_commands.BTN_ACCOUNT:
+        await wallet_command(message, menu_reader)
+        return
+    if btn == bot_commands.BTN_PURCHASES:
+        if not await _enforce_private_join_gate_for_message(message, resume_key="wallet"):
+            return
+        _clear_all_pending_inputs(message)
+        menu = await menu_reader(PURCHASES, owner=message.from_user)
+        await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+        return
+    if btn == bot_commands.BTN_STOREFRONT:
+        if not await _enforce_private_join_gate_for_message(message, resume_key="home"):
+            return
+        _clear_all_pending_inputs(message)
+        menu = await menu_reader(HOME, owner=message.from_user)
+        await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+        return
 
 
 async def bind_alerts_command(message: Message, menu_reader):
@@ -1826,6 +1960,56 @@ async def admin_phone_text_input(message: Message, admin_phone_target):
     await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
 
 
+async def pending_admin_renewal_input(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    if message.text and message.text.strip().startswith("/"):
+        return False
+    pending = cache.get(renewals_bot.pending_admin_renewal_input_key(message.bot.id, message.chat.id))
+    return {"admin_renewal_target": pending} if pending else False
+
+
+async def admin_renewal_text_input(message: Message, admin_renewal_target):
+    if not await _is_bot_admin_async(message.from_user.id):
+        renewals_bot.clear_pending_admin_renewal_input(message.bot.id, message.chat.id)
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    target_message_id = admin_renewal_target[1]
+    menu = await asyncio.to_thread(
+        renewals_bot.apply_typed_admin_renewal_input,
+        message.text or "",
+        pending_state=admin_renewal_target,
+        bot_id=message.bot.id,
+        chat_id=message.chat.id,
+    )
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+
+
+async def pending_admin_backup_input(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    if message.text and message.text.strip().startswith("/"):
+        return False
+    pending = cache.get(admin_features.pending_admin_backup_input_key(message.bot.id, message.chat.id))
+    return {"admin_backup_target": pending} if pending else False
+
+
+async def admin_backup_text_input(message: Message, admin_backup_target):
+    if not await _is_bot_admin_async(message.from_user.id):
+        admin_features.clear_pending_admin_backup_input(message.bot.id, message.chat.id)
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    target_message_id = admin_backup_target[1]
+    menu = await asyncio.to_thread(
+        admin_features.apply_typed_admin_backup_input,
+        message.text or "",
+        pending_state=admin_backup_target,
+        bot_id=message.bot.id,
+        chat_id=message.chat.id,
+    )
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+
+
 async def _present_phone_verification_prompt(
     bot,
     chat_id: int,
@@ -1872,6 +2056,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
     gateway_page = data.startswith(gateway_checkout.PREFIX)
     c2c_buyer_page = data.startswith(card_to_card_bot.C2C_PREFIX)
     pv_buyer_page = data.startswith(phone_verification_bot.BUYER_PV_PREFIX)
+    renew_buyer_page = data.startswith(renewals_bot.BUYER_RENEW_PREFIX)
     topup_page = data.startswith(wallet_topup.PREFIX)
     support_page = data.startswith(support_tickets.PREFIX)
     join_page = data.startswith(forced_join.JOIN_PREFIX)
@@ -1897,6 +2082,8 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         notice = card_to_card_bot.PRIVATE_NOTICE
     elif pv_buyer_page and not _own_private_chat(message, query.from_user):
         notice = phone_verification_bot.PRIVATE_PV_NOTICE
+    elif renew_buyer_page and not _own_private_chat(message, query.from_user):
+        notice = renewals_bot.PRIVATE_RENEW_NOTICE
     elif gateway_page and not _own_private_chat(message, query.from_user):
         notice = gateway_checkout.PRIVATE_NOTICE
     elif discount_page and not _own_private_chat(message, query.from_user):
@@ -2157,6 +2344,9 @@ async def _handle_gateway_navigation(query: CallbackQuery, message: Message, dat
             message_id=message.message_id,
         )
         await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+        await delivery_worker.flush_deliveries(query.bot)
+        await alert_worker.flush_admin_alerts(query.bot)
+        await broadcast_worker.flush_customer_notifications(query.bot)
         await supplier_worker.flush_supplier_jobs(query.bot)
         return
 
@@ -2237,6 +2427,7 @@ async def _handle_topup_payment_navigation(query: CallbackQuery, message: Messag
             message_id=message.message_id,
         )
         await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+        await alert_worker.flush_admin_alerts(query.bot)
         return
 
 
@@ -2246,6 +2437,7 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
     ticket_prompt_prefixes = (
         support_tickets.CATEGORY_PREFIX,
         support_tickets.ORDER_PREFIX,
+        support_tickets.WARRANTY_PREFIX,
         support_tickets.REPLY_PREFIX,
         support_tickets.ADMIN_REPLY_PREFIX,
     )
@@ -2281,6 +2473,8 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
     )
     bulk_admin_prompt_prefixes = (admin_bulk.ASK_BULK_PRESETS, admin_bulk.ASK_BULK_MAX)
     phone_admin_prompt_prefixes = (phone_verification_bot.ADMIN_PV_ASK_MIN,)
+    renewal_admin_prompt_prefixes = (renewals_bot.ADMIN_REN_ASK_DAYS, renewals_bot.ADMIN_REN_ASK_DISC)
+    backup_admin_prompt_prefixes = (admin_features.BACKUP_ASK_HOURS, admin_features.BACKUP_ASK_CHAT)
     stock_admin_prompt_prefixes = (
         admin_stock_catalog.ASK_NEW_AUTO_PLAN,
         admin_stock_catalog.ASK_RESTOCK_CODE_PREFIX,
@@ -2309,6 +2503,8 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         *usrvip_prompt_prefixes,
         *bulk_admin_prompt_prefixes,
         *phone_admin_prompt_prefixes,
+        *renewal_admin_prompt_prefixes,
+        *backup_admin_prompt_prefixes,
         *stock_admin_prompt_prefixes,
     )
     if _own_private_chat(message, query.from_user):
@@ -2398,6 +2594,49 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
             (pending_pv_adm and pending_pv_adm[1] == message.message_id) or data.startswith(all_prompt_starters)
         ):
             phone_verification_bot.clear_pending_admin_phone_input(query.bot.id, message.chat.id)
+        pending_ren_adm = cache.get(renewals_bot.pending_admin_renewal_input_key(query.bot.id, message.chat.id))
+        if not data.startswith(renewal_admin_prompt_prefixes) and (
+            (pending_ren_adm and pending_ren_adm[1] == message.message_id) or data.startswith(all_prompt_starters)
+        ):
+            renewals_bot.clear_pending_admin_renewal_input(query.bot.id, message.chat.id)
+        pending_bak_adm = cache.get(admin_features.pending_admin_backup_input_key(query.bot.id, message.chat.id))
+        if not data.startswith(backup_admin_prompt_prefixes) and (
+            (pending_bak_adm and pending_bak_adm[1] == message.message_id) or data.startswith(all_prompt_starters)
+        ):
+            admin_features.clear_pending_admin_backup_input(query.bot.id, message.chat.id)
+
+        if data == admin_features.FEAT_SYNC_COMMANDS:
+            if not await _is_bot_admin_async(query.from_user.id):
+                await query.bot.send_message(chat_id=message.chat.id, text=admin_panel.DENIED_NOTICE, parse_mode=None)
+                return
+            sync_res = await bot_commands.sync_telegram_bot_commands(query.bot)
+            notice_txt = (
+                f"✅ منوی دستورات تلگرام همگام‌سازی شد ({sync_res['public_count']} دستور عمومی · {sync_res['admin_chats_synced']} ادمین)."
+                if sync_res["enabled"]
+                else "✅ منوی دستورات تلگرام (دکمهٔ Menu) پاک‌سازی و غیرفعال شد."
+            )
+            menu = await asyncio.to_thread(_run_db_thread_clean, admin_features.render_admin_features_hub, notice=notice_txt)
+            await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+            return
+
+        if data == admin_features.BACKUP_SEND_NOW:
+            if not await _is_bot_admin_async(query.from_user.id):
+                await query.bot.send_message(chat_id=message.chat.id, text=admin_panel.DENIED_NOTICE, parse_mode=None)
+                return
+            from orders.backups import send_backup_to_telegram_async
+
+            try:
+                bundle = await send_backup_to_telegram_async(
+                    query.bot,
+                    target_chat_id=message.chat.id,
+                    mark_scheduled=False,
+                )
+                notice_txt = f"✅ فایل بکاپ «{bundle.filename}» در همین گفت‌وگو ارسال شد."
+            except Exception as exc:
+                notice_txt = f"❌ خطا در تولید یا ارسال بکاپ: {exc}"
+            menu = await asyncio.to_thread(_run_db_thread_clean, admin_features.render_admin_backup_hub, notice=notice_txt)
+            await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+            return
 
         if data == phone_verification_bot.BUYER_PV_CANCEL:
             had_pending_pv = bool(
@@ -2405,10 +2644,15 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
             )
             data = phone_verification_bot.pop_cancelled_buyer_phone_resume(query.bot.id, message.chat.id)
             if had_pending_pv:
+                post_kb = await asyncio.to_thread(
+                    bot_commands.resolve_post_prompt_reply_markup_sync,
+                    telegram_id=query.from_user.id,
+                    is_admin=await _is_bot_admin_async(query.from_user.id),
+                )
                 await query.bot.send_message(
                     chat_id=message.chat.id,
                     text="↩️ فرایند تأیید شماره موبایل لغو شد.",
-                    reply_markup=ReplyKeyboardRemove(remove_keyboard=True),
+                    reply_markup=post_kb,
                     parse_mode=None,
                 )
         elif data == phone_verification_bot.BUYER_PV_OPEN:
@@ -2434,10 +2678,15 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
             pending_pv_b = cache.get(phone_verification_bot.pending_buyer_phone_key(query.bot.id, message.chat.id))
             if pending_pv_b:
                 phone_verification_bot.clear_pending_buyer_phone(query.bot.id, message.chat.id)
+                post_kb = await asyncio.to_thread(
+                    bot_commands.resolve_post_prompt_reply_markup_sync,
+                    telegram_id=query.from_user.id,
+                    is_admin=await _is_bot_admin_async(query.from_user.id),
+                )
                 await query.bot.send_message(
                     chat_id=message.chat.id,
                     text="↩️ کیبورد تأیید شماره موبایل بسته شد.",
-                    reply_markup=ReplyKeyboardRemove(remove_keyboard=True),
+                    reply_markup=post_kb,
                     parse_mode=None,
                 )
     if data == SEARCH or data.startswith(SEARCH_FROM):
@@ -2488,15 +2737,28 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
             and menu.selection.plan_id == settings.ZIBAL_SANDBOX_PLAN_ID):
         menu = await _prepare_summary(query, menu, sandbox)
     await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
-    if data.startswith(wallet_checkout.PAY_PREFIX) or data == admin_alerts.SEND_TEST:
+    if data.startswith((
+        wallet_checkout.PAY_PREFIX,
+        admin_alerts.SEND_TEST,
+        support_tickets.ADMIN_WARRANTY_CONFIRM_PREFIX,
+    )):
         await alert_worker.flush_admin_alerts(query.bot)
     if data.startswith((
         wallet_checkout.PAY_PREFIX,
         admin_users_vip.USER_SET_TIER_PREFIX,
         admin_users_vip.USER_UNBAN_PREFIX,
         admin_stock_catalog.TOGGLE_PLAN_PREFIX,
+        renewals_bot.ADMIN_REN_RUN_NOW,
     )):
         await broadcast_worker.flush_customer_notifications(query.bot)
+    if data.startswith(support_tickets.ADMIN_WARRANTY_CONFIRM_PREFIX):
+        await delivery_worker.flush_deliveries(query.bot)
+        await support_worker.flush_support_notifications(query.bot)
+    if data == f"{admin_features.FEAT_TOGGLE_PREFIX}tg_commands":
+        try:
+            await bot_commands.sync_telegram_bot_commands(query.bot)
+        except Exception:
+            pass
     if data.startswith(wallet_checkout.PAY_PREFIX):
         await supplier_worker.flush_supplier_jobs(query.bot)
     if data.startswith(admin_suppliers.RETRY_ORDER_PREFIX):
@@ -2874,11 +3136,18 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(stock_admin_command, Command("stock", "catalog"))
     dispatcher.message.register(coupons_admin_command, Command("coupons", "discounts"))
     dispatcher.message.register(phone_admin_command, Command("phone", "antifraud"))
+    dispatcher.message.register(features_admin_command, Command("features", "ux"))
+    dispatcher.message.register(renewals_admin_command, Command("renewals"))
+    dispatcher.message.register(backup_admin_command, Command("backup"))
     dispatcher.message.register(bind_alerts_command, Command("bind_alerts", "set_alert_group"))
     dispatcher.message.register(buyer_contact_verification_input, F.contact)
     dispatcher.message.register(c2c_buyer_photo_input, F.photo, pending_buyer_c2c_receipt)
     dispatcher.message.register(admin_stock_photo_input, F.photo, pending_admin_stock_input)
     dispatcher.message.register(admin_stock_document_input, F.document, pending_admin_stock_input)
+    dispatcher.message.register(
+        persistent_menu_button_handler,
+        F.text.in_(bot_commands.ALL_PERSISTENT_MENU_BUTTONS),
+    )
     dispatcher.message.register(buyer_phone_text_guard_input, F.text, pending_buyer_phone_text)
     dispatcher.message.register(search_input, F.text, pending_search)
     dispatcher.message.register(coupon_input, F.text, pending_coupon)
@@ -2898,5 +3167,7 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(admin_c2c_text_input, F.text, pending_admin_c2c_input)
     dispatcher.message.register(admin_stock_text_input, F.text, pending_admin_stock_input)
     dispatcher.message.register(admin_phone_text_input, F.text, pending_admin_phone_input)
+    dispatcher.message.register(admin_renewal_text_input, F.text, pending_admin_renewal_input)
+    dispatcher.message.register(admin_backup_text_input, F.text, pending_admin_backup_input)
     dispatcher.callback_query.register(navigate, F.data.startswith(("catalog:", CATEGORY_SELECTION_PREFIX, SEARCH_SELECTION_PREFIX)))
     return dispatcher

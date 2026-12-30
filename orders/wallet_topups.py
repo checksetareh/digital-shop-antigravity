@@ -605,7 +605,11 @@ def _apply_paid_wallet_topup(
 
 
 @observe("wallet.topup.inquiry", expected=(ValidationError,))
-def reconcile_toman_wallet_topup(*, topup_id: int) -> tuple[WalletTopUp, Decimal]:
+def reconcile_toman_wallet_topup(
+    *,
+    topup_id: int,
+    non_destructive_unpaid: bool = False,
+) -> tuple[WalletTopUp, Decimal]:
     if connection.in_atomic_block or not connection.get_autocommit():
         raise RuntimeError("Run provider wallet top-up inquiries outside a database transaction.")
     topup = WalletTopUp.objects.select_related("customer").get(pk=topup_id)
@@ -616,6 +620,8 @@ def reconcile_toman_wallet_topup(*, topup_id: int) -> tuple[WalletTopUp, Decimal
 
         inquiry = _inquire_web_topup(topup)
         outcome = inquiry["outcome"]
+        if non_destructive_unpaid and outcome in ("failed", "verify_unknown"):
+            outcome = "pending"
 
         if outcome == "paid":
             return _apply_paid_wallet_topup(

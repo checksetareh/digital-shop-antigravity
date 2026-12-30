@@ -57,6 +57,7 @@ class GatewayRuntimeConfig:
     phone_verification_iran_only: bool = True
     phone_verification_scope: str = PaymentGatewaySettings.PhoneVerificationScope.FIAT_IRR
     phone_verification_min_toman: Decimal = Decimal(0)
+    auto_reconcile_enabled: bool = True
 
 
 def get_gateway_runtime_config() -> GatewayRuntimeConfig:
@@ -77,6 +78,7 @@ def get_gateway_runtime_config() -> GatewayRuntimeConfig:
             phone_verification_iran_only=True,
             phone_verification_scope=PaymentGatewaySettings.PhoneVerificationScope.FIAT_IRR,
             phone_verification_min_toman=Decimal(0),
+            auto_reconcile_enabled=True,
         )
     return GatewayRuntimeConfig(
         zibal_enabled=row.zibal_enabled,
@@ -93,6 +95,7 @@ def get_gateway_runtime_config() -> GatewayRuntimeConfig:
         phone_verification_iran_only=row.phone_verification_iran_only,
         phone_verification_scope=row.phone_verification_scope,
         phone_verification_min_toman=row.phone_verification_min_toman,
+        auto_reconcile_enabled=row.auto_reconcile_enabled,
     )
 
 
@@ -105,6 +108,7 @@ def toggle_gateway_flag(flag_name: str) -> PaymentGatewaySettings:
         "card_to_card_enabled",
         "phone_verification_enabled",
         "phone_verification_iran_only",
+        "auto_reconcile_enabled",
     }
     if flag_name not in allowed:
         raise ValidationError("گزینهٔ درگاه معتبر نیست.")

@@ -368,6 +368,12 @@ def check_gateway_order_status_sync(data: str, *, user: User, bot_id: int, messa
         )
         if order is None:
             return render_zibal_notice(STALE_NOTICE, HOME)
+        if order.status == Order.Status.PENDING:
+            from orders.auto_reconcile import auto_reconcile_order_if_needed
+
+            reconciled = auto_reconcile_order_if_needed(order.pk)
+            if reconciled is not None:
+                order = reconciled
         saved_back = cache.get(_back_key(bot_id, user.id, message_id))
         back_cb = saved_back if isinstance(saved_back, str) and saved_back else HOME
 

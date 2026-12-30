@@ -73,6 +73,7 @@ class CustomerNotifPayload:
     text: str
     kind: str = ""
     target_plan_id: int | None = None
+    order_id: int | None = None
 
 
 def get_loyalty_runtime_config() -> LoyaltyRuntimeConfig:
@@ -475,7 +476,7 @@ def _current_customer_notif_lease(lease: CustomerNotifLease):
 
 
 def load_customer_notification(lease: CustomerNotifLease) -> CustomerNotifPayload | None:
-    ev = _current_customer_notif_lease(lease).only("id", "chat_id", "text", "kind", "target_plan_id").first()
+    ev = _current_customer_notif_lease(lease).only("id", "chat_id", "text", "kind", "target_plan_id", "order_id").first()
     if ev is None:
         return None
     return CustomerNotifPayload(
@@ -484,6 +485,7 @@ def load_customer_notification(lease: CustomerNotifLease) -> CustomerNotifPayloa
         text=ev.text,
         kind=ev.kind,
         target_plan_id=ev.target_plan_id,
+        order_id=ev.order_id,
     )
 
 

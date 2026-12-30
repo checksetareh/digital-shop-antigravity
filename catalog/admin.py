@@ -798,10 +798,14 @@ class StorefrontSettingsAdminForm(forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        if "bulk_preset_quantities" in self.fields:
-            self.fields["bulk_preset_quantities"].required = False
-        if "bulk_max_quantity" in self.fields:
-            self.fields["bulk_max_quantity"].required = False
+        for optional_field in (
+            "bulk_preset_quantities",
+            "bulk_max_quantity",
+            "renewal_days_before",
+            "renewal_discount_percent",
+        ):
+            if optional_field in self.fields:
+                self.fields[optional_field].required = False
 
     def clean_bulk_max_quantity(self):
         val = self.cleaned_data.get("bulk_max_quantity")
@@ -810,6 +814,22 @@ class StorefrontSettingsAdminForm(forms.ModelForm):
     def clean_bulk_preset_quantities(self):
         val = (self.cleaned_data.get("bulk_preset_quantities") or "").strip()
         return val or DEFAULT_BULK_PRESET_QUANTITIES
+
+    def clean_renewal_days_before(self):
+        val = self.cleaned_data.get("renewal_days_before")
+        if val in (None, ""):
+            if self.instance and self.instance.pk and self.instance.renewal_days_before:
+                return self.instance.renewal_days_before
+            return 3
+        return val
+
+    def clean_renewal_discount_percent(self):
+        val = self.cleaned_data.get("renewal_discount_percent")
+        if val in (None, ""):
+            if self.instance and self.instance.pk and self.instance.renewal_discount_percent is not None:
+                return self.instance.renewal_discount_percent
+            return 0
+        return val
 
 
 @admin.register(StorefrontSettings)
@@ -821,7 +841,46 @@ class StorefrontSettingsAdmin(admin.ModelAdmin):
             "fields": ("store_name", "tagline", "welcome_note", "empty_catalog_message"),
         }),
         ("چیدمان و امکانات حساب مشتری", {
-            "fields": ("featured_products_limit", "store_credit_enabled", "support_tickets_enabled"),
+            "fields": (
+                "featured_products_limit",
+                "store_credit_enabled",
+                "support_tickets_enabled",
+                "web_csv_export_enabled",
+            ),
+        }),
+        ("کیبورد ثابت پایین ربات و منوی دستورات رسمی تلگرام", {
+            "fields": (
+                "persistent_menu_keyboard_enabled",
+                "persistent_menu_show_purchases",
+                "persistent_menu_show_admin_shortcut",
+                "telegram_commands_menu_enabled",
+            ),
+            "description": (
+                "کنترل نمایش نوار دکمه‌های ثابت پایین صفحهٔ گفت‌وگو و فهرست دستورات دکمهٔ آبی Menu تلگرام. "
+                "هر زمان تمایل داشتید می‌توانید هر یک را با یک کلیک روشن یا خاموش کنید."
+            ),
+        }),
+        ("یادآور خودکار انقضای اشتراک و تمدید یک‌کلیکه", {
+            "fields": (
+                "renewal_reminders_enabled",
+                "renewal_days_before",
+                "renewal_notify_on_expiry_day",
+                "renewal_purchase_button_enabled",
+                "renewal_discount_percent",
+            ),
+            "description": (
+                "مدیریت کامل ارسال پیام یادآوری پیش از پایان مدت اشتراک و نمایش دکمهٔ «🔄 تمدید سریع اشتراک» در خریدهای مشتری. "
+                "اگر بخواهید قابلیت یادآوری یا دکمهٔ تمدید در ربات نمایش داده نشود، کافی است تیک مربوطه را بردارید."
+            ),
+        }),
+        ("گارانتی اکانت و تعویض یک‌کلیکه از انبار", {
+            "fields": (
+                "warranty_claims_enabled",
+                "warranty_auto_replace_enabled",
+            ),
+            "description": (
+                "کنترل نمایش دکمهٔ اختصاصی درخواست گارانتی برای خریدار و دکمهٔ تعویض یک‌کلیکه با اکانت سالم از انبار برای اپراتور."
+            ),
         }),
         ("خرید تعدادی در یک سفارش واحد (Bulk Quantity)", {
             "fields": (

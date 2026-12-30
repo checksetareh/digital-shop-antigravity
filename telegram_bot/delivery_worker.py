@@ -10,6 +10,7 @@ from aiogram.exceptions import (
 from aiogram.types import BufferedInputFile, LinkPreviewOptions, Message
 from asgiref.sync import sync_to_async
 from django.core.management.base import CommandError
+from django.db import connections
 from django.views.decorators.debug import sensitive_variables
 
 from config.operations import record_operation
@@ -85,6 +86,22 @@ async def process_one(bot) -> bool:
         raise
     record_operation("worker.delivery", started, outcome=outcome, order_id=lease.order_id)
     return True
+
+
+async def flush_deliveries(bot, *, max_batch: int = 10) -> int:
+    processed = 0
+    try:
+        for _ in range(max_batch):
+            try:
+                worked = await process_one(bot)
+            except Exception:
+                break
+            if not worked:
+                break
+            processed += 1
+        return processed
+    finally:
+        await sync_to_async(connections.close_all)()
 
 
 @sensitive_variables()

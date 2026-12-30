@@ -21,6 +21,34 @@
       {% endfor %}
     </div>
 
+    {% if warranty_panel %}
+      <div style="margin: 16px 0; padding: 14px 16px; border-radius: 10px; background: rgba(15, 118, 110, 0.08); border: 1px solid rgba(15, 118, 110, 0.28);">
+        <h3 style="margin-top:0;">🛡️ گارانتی سفارش {{ warranty_panel.order_number }} و تعویض یک‌کلیکه از انبار</h3>
+        <p class="fin-panel__hint" style="margin-bottom:8px;">
+          وضعیت گارانتی: <strong>{{ warranty_panel.warranty_status_label }}</strong>
+          · موجودی آزاد انبار پلن: <strong>{{ warranty_panel.available_stock }}</strong> عدد
+          {% if warranty_panel.replacements_count %}
+            · سوابق تعویض قبلی این سفارش: <strong>{{ warranty_panel.replacements_count }}</strong> بار
+          {% endif %}
+        </p>
+        {% if warranty_panel.can_replace %}
+          <form method="post" action="{{ reply_url }}" style="margin-top:10px;">
+            {% csrf_token %}
+            <input type="hidden" name="reply_token" value="{{ reply_token }}">
+            <input type="hidden" name="action" value="warranty_replace">
+            <input type="text" name="warranty_note" maxlength="400" style="width:100%; max-width:560px; margin-bottom:8px;" placeholder="توضیح اختیاری برای مشتری (مثلاً: اکانت جدید تست‌شده خدمت شما ارسال شد)">
+            <div>
+              <button type="submit" class="fin-btn fin-btn--primary">
+                🔄 بایگانی اکانت معیوب + تخصیص و ارسال فوری اکانت سالم از انبار
+              </button>
+            </div>
+          </form>
+        {% elif warranty_panel.ineligible_reason %}
+          <p class="fin-panel__hint" style="margin:0;">ℹ️ {{ warranty_panel.ineligible_reason }}</p>
+        {% endif %}
+      </div>
+    {% endif %}
+
     {% if can_reply_ticket %}
       <form method="post" action="{{ reply_url }}" class="ticket-reply-form">
         {% csrf_token %}

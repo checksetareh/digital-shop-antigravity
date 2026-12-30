@@ -1,5 +1,12 @@
 {% extends "admin/change_list.html" %}
 
+{% block object-tools-items %}
+  {% if show_csv_export_button and csv_export_url %}
+    <li><a href="{{ csv_export_url }}" class="viewsitelink">📥 دانلود خروجی CSV حسابداری</a></li>
+  {% endif %}
+  {{ block.super }}
+{% endblock %}
+
 {% block content_title %}<h1>سفارش‌ها</h1>{% endblock %}
 {% block search %}
   {{ block.super }}

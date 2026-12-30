@@ -9,6 +9,9 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import InterfaceError, OperationalError, close_old_connections, connections
 
 from config.operations import logger
+from orders.auto_reconcile import reconcile_due_pending_web_transactions
+from orders.backups import run_scheduled_auto_backup_if_due
+from orders.renewals import enqueue_due_subscription_renewal_reminders
 from orders.reservations import expire_due_reservations
 from telegram_bot.alert_worker import process_one_admin_alert
 from telegram_bot.broadcast_worker import (
@@ -55,7 +58,20 @@ class Command(BaseCommand):
                     try:
                         await sync_to_async(close_old_connections)()
                         if monotonic() >= next_expiry:
+                            try:
+                                await sync_to_async(reconcile_due_pending_web_transactions)()
+                            except Exception:
+                                logger.warning("event=worker.auto_reconcile outcome=error")
                             await sync_to_async(expire_due_reservations)()
+                            try:
+                                await sync_to_async(enqueue_due_subscription_renewal_reminders)()
+                            except Exception:
+                                logger.warning("event=worker.renewal_reminders outcome=error")
+                            if not once:
+                                try:
+                                    await run_scheduled_auto_backup_if_due(bot)
+                                except Exception:
+                                    logger.warning("event=worker.auto_backup outcome=error")
                             next_expiry = monotonic() + 60
                         worked = await process_one_supplier_job(bot)
                         if not worked:

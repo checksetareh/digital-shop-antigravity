@@ -29,6 +29,8 @@ DEFAULT_FORCED_JOIN_MESSAGE = (
 DEFAULT_BULK_PRESET_QUANTITIES = "1, 3, 5, 10"
 DEFAULT_BULK_MAX_QUANTITY = 100
 MAX_BULK_ORDER_LIMIT = 500
+DEFAULT_RENEWAL_DAYS_BEFORE = 3
+MAX_RENEWAL_DAYS_BEFORE = 30
 _DISCOUNT_CODE_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 _DISCOUNT_CODE_STRIP = " \t\r\n\v\f\u00a0\u200c"
 DISCOUNT_CODE_REGEX = r"^[A-Z0-9_-]{3,40}$"
@@ -779,6 +781,81 @@ class StorefrontSettings(models.Model):
         validators=[MinValueValidator(1), MaxValueValidator(MAX_BULK_ORDER_LIMIT)],
         help_text="سقف تعداد مجاز برای خرید یک‌جا در یک سفارش واحد (بین ۱ تا ۵۰۰ عدد).",
     )
+    renewal_reminders_enabled = models.BooleanField(
+        "فعال‌بودن ارسال خودکار پیام یادآوری انقضای اشتراک",
+        default=False,
+        db_default=False,
+        help_text="با فعال‌سازی، پیش از پایان مدت اشتراک سفارش‌های قطعی، پیام یادآوری با دکمهٔ تمدید سریع برای مشتری در تلگرام ارسال می‌شود.",
+    )
+    renewal_days_before = models.PositiveSmallIntegerField(
+        "چند روز پیش از پایان اعتبار اشتراک یادآوری ارسال شود؟",
+        default=DEFAULT_RENEWAL_DAYS_BEFORE,
+        db_default=3,
+        validators=[MinValueValidator(1), MaxValueValidator(MAX_RENEWAL_DAYS_BEFORE)],
+        help_text="بین ۱ تا ۳۰ روز پیش از پایان مدت پلن خریداری‌شده (پیش‌فرض: ۳ روز).",
+    )
+    renewal_notify_on_expiry_day = models.BooleanField(
+        "ارسال یادآور دوم در روز پایان اعتبار اشتراک",
+        default=True,
+        db_default=True,
+        help_text="در صورت فعال‌بودن یادآور انقضا، اگر مشتری تا زمان سررسید اشتراک را تمدید نکرده باشد، یک اعلان پایان اعتبار نیز ارسال می‌شود.",
+    )
+    renewal_purchase_button_enabled = models.BooleanField(
+        "نمایش تاریخ انقضا و دکمهٔ «🔄 تمدید سریع اشتراک» در خریدهای من",
+        default=False,
+        db_default=False,
+        help_text=(
+            "با فعال‌سازی، در جزئیات خریدهای مشتری وضعیت اعتبار اشتراک و دکمهٔ تمدید یک‌کلیکه نمایش داده می‌شود. "
+            "برای پنهان‌کردن کامل گزینهٔ تمدید از دید کاربران در ربات، کافی است این گزینه را غیرفعال کنید."
+        ),
+    )
+    renewal_discount_percent = models.PositiveSmallIntegerField(
+        "درصد تخفیف تشویقی تمدید سریع (۰ = بدون تخفیف اضافه)",
+        default=0,
+        db_default=0,
+        validators=[MaxValueValidator(100)],
+        help_text="اختیاری (۰ تا ۱۰۰)؛ در صورت بزرگ‌تر بودن از صفر، هنگام تمدید از طریق دکمهٔ تمدید سریع این درصد تخفیف (یا سقف بالاتر بین VIP و تمدید) اعمال می‌شود.",
+    )
+    warranty_claims_enabled = models.BooleanField(
+        "نمایش دکمهٔ «🛡️ درخواست گارانتی / گزارش خرابی اکانت» در خریدهای مشتری",
+        default=True,
+        db_default=True,
+        help_text="در صورت فعال‌بودن تیکت پشتیبانی و این گزینه، برای سفارش‌های در مهلت گارانتی دکمهٔ اختصاصی ثبت درخواست گارانتی نمایش داده می‌شود.",
+    )
+    warranty_auto_replace_enabled = models.BooleanField(
+        "فعال‌بودن دکمهٔ «🔄 تعویض یک‌کلیکه با اکانت سالم از انبار» برای اپراتور",
+        default=True,
+        db_default=True,
+        help_text="امکان تخصیص و ارسال آنی اکانت سالم جایگزین از انبار کد در صفحهٔ تیکت و سفارش (بدون ثبت درآمد تکراری).",
+    )
+    persistent_menu_keyboard_enabled = models.BooleanField(
+        "فعال‌بودن کیبورد ثابت میان‌بر در پایین صفحهٔ ربات",
+        default=False,
+        db_default=False,
+        help_text="نمایش نوار دکمه‌های ثابت پایین صفحهٔ چت (🛍️ ویترین محصولات، 👤 حساب من، 🧾 خریدهای من و...) برای دسترسی سریع.",
+    )
+    persistent_menu_show_purchases = models.BooleanField(
+        "نمایش دکمهٔ «🧾 خریدهای من» در کیبورد ثابت پایین",
+        default=True,
+        db_default=True,
+    )
+    persistent_menu_show_admin_shortcut = models.BooleanField(
+        "نمایش دکمهٔ «⚙️ پنل مدیریت» در کیبورد ثابت پایین (ویژهٔ ادمین‌ها)",
+        default=True,
+        db_default=True,
+    )
+    telegram_commands_menu_enabled = models.BooleanField(
+        "فعال‌بودن فهرست رسمی دستورات تلگرام (دکمهٔ آبی Menu)",
+        default=True,
+        db_default=True,
+        help_text="ثبت خودکار دستورات ربات (/start، /wallet و دستورات مدیریتی برای ادمین‌ها) در منوی رسمی تلگرام.",
+    )
+    web_csv_export_enabled = models.BooleanField(
+        "فعال‌بودن خروجی CSV حسابداری (سفارش‌ها، کیف‌پول و شارژها) در پنل وب",
+        default=True,
+        db_default=True,
+        help_text="امکان دانلود فایل CSV حسابداری امن (بدون اطلاعات محرمانهٔ اکانت‌ها) از فهرست سفارش‌ها، گردش‌های کیف‌پول و شارژها در پنل جنگو.",
+    )
     updated_at = models.DateTimeField("زمان ویرایش", auto_now=True)
 
     class Meta:
@@ -793,6 +870,14 @@ class StorefrontSettings(models.Model):
             models.CheckConstraint(
                 condition=models.Q(bulk_max_quantity__gte=1, bulk_max_quantity__lte=MAX_BULK_ORDER_LIMIT),
                 name="catalog_storefront_bulk_max_range",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(renewal_days_before__gte=1, renewal_days_before__lte=MAX_RENEWAL_DAYS_BEFORE),
+                name="catalog_storefront_renewal_days_range",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(renewal_discount_percent__lte=100),
+                name="catalog_storefront_renewal_disc_range",
             ),
         ]
 
@@ -824,6 +909,12 @@ class StorefrontSettings(models.Model):
                 self.bulk_preset_quantities = format_bulk_preset_quantities(parsed_presets)
             except ValidationError as exc:
                 errors["bulk_preset_quantities"] = " ".join(exc.messages)
+        ren_days = int(self.renewal_days_before or DEFAULT_RENEWAL_DAYS_BEFORE)
+        if not 1 <= ren_days <= MAX_RENEWAL_DAYS_BEFORE:
+            errors["renewal_days_before"] = f"تعداد روز یادآوری پیش از انقضا باید بین ۱ تا {MAX_RENEWAL_DAYS_BEFORE} روز باشد."
+        ren_disc = int(0 if self.renewal_discount_percent is None else self.renewal_discount_percent)
+        if not 0 <= ren_disc <= 100:
+            errors["renewal_discount_percent"] = "درصد تخفیف تمدید سریع باید بین ۰ تا ۱۰۰ باشد."
         if errors:
             raise ValidationError(errors)
 

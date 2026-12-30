@@ -11,6 +11,7 @@ from django.core.management.base import BaseCommand, CommandError
 
 from config.operations import logger
 from telegram_bot.alert_worker import flush_admin_alerts
+from telegram_bot.bot_commands import sync_telegram_bot_commands
 from telegram_bot.broadcast_worker import flush_broadcast_batch, flush_customer_notifications
 from telegram_bot.handlers import create_dispatcher
 from telegram_bot.supplier_worker import flush_supplier_jobs
@@ -85,6 +86,8 @@ class Command(BaseCommand):
             if check_only:
                 self.stdout.write("بررسی اتصال موفق بود. webhook غیرفعال است.")
                 return
+            with suppress(Exception):
+                await sync_telegram_bot_commands(bot)
             self.stdout.write(f"دریافت پیام‌ها شروع می‌شود. در گفت‌وگوی خصوصی @{identity.username} فرمان /start را بفرستید.")
             self.stdout.flush()
 

@@ -6,7 +6,8 @@ import json
 
 from django.conf import settings
 from django.contrib.postgres.aggregates import ArrayAgg, BoolOr
-from django.db import connection
+from django.core.exceptions import ValidationError
+from django.db import connection, transaction
 from django.db.models import (
     BooleanField,
     CharField,
@@ -29,9 +30,11 @@ from .models import (
     DEFAULT_BULK_MAX_QUANTITY,
     DEFAULT_EMPTY_CATALOG_MESSAGE,
     DEFAULT_FORCED_JOIN_MESSAGE,
+    DEFAULT_RENEWAL_DAYS_BEFORE,
     DEFAULT_STOREFRONT_TAGLINE,
     DEFAULT_STOREFRONT_WELCOME,
     DiscountCode,
+    MAX_RENEWAL_DAYS_BEFORE,
     Product,
     ProductPlan,
     RequiredJoinTarget,
@@ -59,6 +62,18 @@ _STOREFRONT_SETTINGS_FIELDS = (
     "bulk_preset_quantities",
     "bulk_custom_quantity_enabled",
     "bulk_max_quantity",
+    "renewal_reminders_enabled",
+    "renewal_days_before",
+    "renewal_notify_on_expiry_day",
+    "renewal_purchase_button_enabled",
+    "renewal_discount_percent",
+    "warranty_claims_enabled",
+    "warranty_auto_replace_enabled",
+    "persistent_menu_keyboard_enabled",
+    "persistent_menu_show_purchases",
+    "persistent_menu_show_admin_shortcut",
+    "telegram_commands_menu_enabled",
+    "web_csv_export_enabled",
 )
 
 
@@ -79,6 +94,18 @@ class StorefrontConfig:
     bulk_preset_quantities: tuple[int, ...] = (1, 3, 5, 10)
     bulk_custom_quantity_enabled: bool = True
     bulk_max_quantity: int = DEFAULT_BULK_MAX_QUANTITY
+    renewal_reminders_enabled: bool = False
+    renewal_days_before: int = DEFAULT_RENEWAL_DAYS_BEFORE
+    renewal_notify_on_expiry_day: bool = True
+    renewal_purchase_button_enabled: bool = False
+    renewal_discount_percent: int = 0
+    warranty_claims_enabled: bool = True
+    warranty_auto_replace_enabled: bool = True
+    persistent_menu_keyboard_enabled: bool = False
+    persistent_menu_show_purchases: bool = True
+    persistent_menu_show_admin_shortcut: bool = True
+    telegram_commands_menu_enabled: bool = True
+    web_csv_export_enabled: bool = True
     from_database: bool = False
 
 
@@ -152,8 +179,67 @@ def _build_storefront_config(data: dict | None) -> StorefrontConfig:
         ),
         bulk_custom_quantity_enabled=bool(data.get("bulk_custom_quantity_enabled", True)),
         bulk_max_quantity=max_qty,
+        renewal_reminders_enabled=bool(data.get("renewal_reminders_enabled", False)),
+        renewal_days_before=max(1, min(int(data.get("renewal_days_before") or DEFAULT_RENEWAL_DAYS_BEFORE), MAX_RENEWAL_DAYS_BEFORE)),
+        renewal_notify_on_expiry_day=bool(data.get("renewal_notify_on_expiry_day", True)),
+        renewal_purchase_button_enabled=bool(data.get("renewal_purchase_button_enabled", False)),
+        renewal_discount_percent=max(0, min(int(data.get("renewal_discount_percent") or 0), 100)),
+        warranty_claims_enabled=bool(data.get("warranty_claims_enabled", True)),
+        warranty_auto_replace_enabled=bool(data.get("warranty_auto_replace_enabled", True)),
+        persistent_menu_keyboard_enabled=bool(data.get("persistent_menu_keyboard_enabled", False)),
+        persistent_menu_show_purchases=bool(data.get("persistent_menu_show_purchases", True)),
+        persistent_menu_show_admin_shortcut=bool(data.get("persistent_menu_show_admin_shortcut", True)),
+        telegram_commands_menu_enabled=bool(data.get("telegram_commands_menu_enabled", True)),
+        web_csv_export_enabled=bool(data.get("web_csv_export_enabled", True)),
         from_database=True,
     )
+
+
+_TOGGLEABLE_STOREFRONT_FLAGS = {
+    "store_credit_enabled",
+    "support_tickets_enabled",
+    "forced_join_enabled",
+    "bulk_purchase_enabled",
+    "bulk_custom_quantity_enabled",
+    "renewal_reminders_enabled",
+    "renewal_notify_on_expiry_day",
+    "renewal_purchase_button_enabled",
+    "warranty_claims_enabled",
+    "warranty_auto_replace_enabled",
+    "persistent_menu_keyboard_enabled",
+    "persistent_menu_show_purchases",
+    "persistent_menu_show_admin_shortcut",
+    "telegram_commands_menu_enabled",
+    "web_csv_export_enabled",
+}
+
+
+@transaction.atomic
+def toggle_storefront_flag(flag_name: str) -> StorefrontSettings:
+    if flag_name not in _TOGGLEABLE_STOREFRONT_FLAGS:
+        raise ValidationError("گزینهٔ تنظیمات فروشگاه معتبر نیست.")
+    obj, _ = StorefrontSettings.objects.select_for_update().get_or_create(pk=1)
+    setattr(obj, flag_name, not getattr(obj, flag_name))
+    obj.save(update_fields=[flag_name, "updated_at"])
+    return obj
+
+
+@transaction.atomic
+def update_storefront_renewal_numbers(*, days_before: int | None = None, discount_percent: int | None = None) -> StorefrontSettings:
+    obj, _ = StorefrontSettings.objects.select_for_update().get_or_create(pk=1)
+    update_fields = ["updated_at"]
+    if days_before is not None:
+        if not 1 <= int(days_before) <= MAX_RENEWAL_DAYS_BEFORE:
+            raise ValidationError(f"تعداد روز یادآوری پیش از انقضا باید بین ۱ تا {MAX_RENEWAL_DAYS_BEFORE} باشد.")
+        obj.renewal_days_before = int(days_before)
+        update_fields.append("renewal_days_before")
+    if discount_percent is not None:
+        if not 0 <= int(discount_percent) <= 100:
+            raise ValidationError("درصد تخفیف تشویقی تمدید سریع باید بین ۰ تا ۱۰۰ باشد.")
+        obj.renewal_discount_percent = int(discount_percent)
+        update_fields.append("renewal_discount_percent")
+    obj.save(update_fields=update_fields)
+    return obj
 
 
 def get_storefront_config() -> StorefrontConfig:
