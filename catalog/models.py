@@ -31,6 +31,15 @@ DEFAULT_BULK_MAX_QUANTITY = 100
 MAX_BULK_ORDER_LIMIT = 500
 DEFAULT_RENEWAL_DAYS_BEFORE = 3
 MAX_RENEWAL_DAYS_BEFORE = 30
+DEFAULT_MAX_ACTIVE_RESERVATIONS = 3
+MAX_ACTIVE_RESERVATIONS_LIMIT = 20
+DEFAULT_BOT_RATE_LIMIT_PER_WINDOW = 20
+DEFAULT_MAINTENANCE_MESSAGE = (
+    "🛠️ ربات هم‌اکنون در حال بروزرسانی فنی است و تا دقایقی دیگر فعال می‌شود. از شکیبایی شما سپاسگزاریم."
+)
+DEFAULT_SALES_PAUSE_MESSAGE = (
+    "⏸️ ثبت سفارش و شارژ جدید موقتاً به دلیل بروزرسانی انبار و قیمت‌ها متوقف است. لطفاً دقایقی دیگر مراجعه فرمایید."
+)
 _DISCOUNT_CODE_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 _DISCOUNT_CODE_STRIP = " \t\r\n\v\f\u00a0\u200c"
 DISCOUNT_CODE_REGEX = r"^[A-Z0-9_-]{3,40}$"
@@ -856,6 +865,72 @@ class StorefrontSettings(models.Model):
         db_default=True,
         help_text="امکان دانلود فایل CSV حسابداری امن (بدون اطلاعات محرمانهٔ اکانت‌ها) از فهرست سفارش‌ها، گردش‌های کیف‌پول و شارژها در پنل جنگو.",
     )
+    max_active_reservations_enabled = models.BooleanField(
+        "فعال‌بودن سقف رزرو باز هم‌زمان برای هر کاربر (ضدقفل انبار)",
+        default=True,
+        db_default=True,
+        help_text="جلوگیری از قفل‌شدن موجودی انبار توسط کاربران یا رقبایی که چندین رزرو پی‌درپی بدون پرداخت ایجاد می‌کنند.",
+    )
+    max_active_reservations_per_customer = models.PositiveSmallIntegerField(
+        "حداکثر تعداد سفارشِ در انتظار پرداخت هم‌زمان برای هر مشتری",
+        default=DEFAULT_MAX_ACTIVE_RESERVATIONS,
+        db_default=3,
+        validators=[MinValueValidator(1), MaxValueValidator(MAX_ACTIVE_RESERVATIONS_LIMIT)],
+        help_text="بین ۱ تا ۲۰ رزرو فعال هم‌زمان برای هر کاربر (پیش‌فرض: ۳ سفارش).",
+    )
+    bot_rate_limit_enabled = models.BooleanField(
+        "فعال‌بودن محدودیت نرخ پیام و کلیک ضداسپم در ربات",
+        default=False,
+        db_default=False,
+        help_text="جلوگیری از ارسال رگباری درخواست به ربات توسط اسپمرها (مدیران و اپراتورهای ربات معاف هستند).",
+    )
+    bot_rate_limit_per_window = models.PositiveSmallIntegerField(
+        "سقف درخواست مجاز هر کاربر در هر ۱۰ ثانیه",
+        default=DEFAULT_BOT_RATE_LIMIT_PER_WINDOW,
+        db_default=20,
+        validators=[MinValueValidator(5), MaxValueValidator(120)],
+        help_text="بین ۵ تا ۱۲۰ کلیک یا پیام در بازهٔ ۱۰ ثانیه‌ای (پیش‌فرض: ۲۰ درخواست).",
+    )
+    maintenance_mode_enabled = models.BooleanField(
+        "فعال‌بودن حالت تعمیرات ربات (Maintenance Mode)",
+        default=False,
+        db_default=False,
+        help_text="با فعال‌سازی، ربات برای کاربران عادی موقتاً بسته شده و پیام تعمیرات نمایش داده می‌شود؛ مدیران و اپراتورها همچنان دسترسی کامل دارند.",
+    )
+    maintenance_message = models.TextField(
+        "متن پیام حالت تعمیرات ربات",
+        max_length=800,
+        blank=True,
+        default="",
+        db_default="",
+        help_text=f"اختیاری؛ پیش‌فرض: {DEFAULT_MAINTENANCE_MESSAGE}",
+    )
+    sales_paused_enabled = models.BooleanField(
+        "توقف موقت ثبت سفارش و شارژ جدید (Emergency Sales Pause)",
+        default=False,
+        db_default=False,
+        help_text="ویترین، خریدهای قبلی و تیکت‌ها باز می‌مانند اما شروع خرید یا شارژ جدید موقتاً با پیام زیر متوقف می‌شود.",
+    )
+    sales_pause_message = models.TextField(
+        "متن پیام توقف موقت فروش",
+        max_length=800,
+        blank=True,
+        default="",
+        db_default="",
+        help_text=f"اختیاری؛ پیش‌فرض: {DEFAULT_SALES_PAUSE_MESSAGE}",
+    )
+    deep_linking_enabled = models.BooleanField(
+        "فعال‌بودن لینک مستقیم خرید محصولات و پلن‌ها (Deep-Link کانال)",
+        default=True,
+        db_default=True,
+        help_text="امکان باز شدن مستقیم صفحهٔ خرید هر محصول یا پلن از طریق لینک‌های کانال (مانند ?start=prod_12 یا ?start=plan_25).",
+    )
+    inline_mode_enabled = models.BooleanField(
+        "فعال‌بودن جست‌وجو و اشتراک‌گذاری اینلاین محصولات (@BotUsername)",
+        default=True,
+        db_default=True,
+        help_text="امکان جست‌وجو و ارسال کارت معرفی محصولات در چت‌ها و گروه‌ها با تایپ @نام‌کاربری‌ربات.",
+    )
     updated_at = models.DateTimeField("زمان ویرایش", auto_now=True)
 
     class Meta:
@@ -879,6 +954,20 @@ class StorefrontSettings(models.Model):
                 condition=models.Q(renewal_discount_percent__lte=100),
                 name="catalog_storefront_renewal_disc_range",
             ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    max_active_reservations_per_customer__gte=1,
+                    max_active_reservations_per_customer__lte=MAX_ACTIVE_RESERVATIONS_LIMIT,
+                ),
+                name="catalog_storefront_max_res_range",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    bot_rate_limit_per_window__gte=5,
+                    bot_rate_limit_per_window__lte=120,
+                ),
+                name="catalog_storefront_rate_lim_range",
+            ),
         ]
 
     def clean(self):
@@ -891,6 +980,8 @@ class StorefrontSettings(models.Model):
         self.website_url = (self.website_url or "").strip()
         self.support_url = (self.support_url or "").strip()
         self.forced_join_message = (self.forced_join_message or "").strip()
+        self.maintenance_message = (self.maintenance_message or "").strip()
+        self.sales_pause_message = (self.sales_pause_message or "").strip()
         errors = {}
         if self.website_url and not is_valid_https_url(self.website_url):
             errors["website_url"] = "نشانی سایت باید یک لینک معتبر با پیشوند https:// باشد."
@@ -915,6 +1006,14 @@ class StorefrontSettings(models.Model):
         ren_disc = int(0 if self.renewal_discount_percent is None else self.renewal_discount_percent)
         if not 0 <= ren_disc <= 100:
             errors["renewal_discount_percent"] = "درصد تخفیف تمدید سریع باید بین ۰ تا ۱۰۰ باشد."
+        max_res = int(self.max_active_reservations_per_customer or DEFAULT_MAX_ACTIVE_RESERVATIONS)
+        if not 1 <= max_res <= MAX_ACTIVE_RESERVATIONS_LIMIT:
+            errors["max_active_reservations_per_customer"] = (
+                f"سقف رزرو باز هم‌زمان باید بین ۱ تا {MAX_ACTIVE_RESERVATIONS_LIMIT} سفارش باشد."
+            )
+        rate_lim = int(self.bot_rate_limit_per_window or DEFAULT_BOT_RATE_LIMIT_PER_WINDOW)
+        if not 5 <= rate_lim <= 120:
+            errors["bot_rate_limit_per_window"] = "سقف درخواست ضداسپم در بازهٔ ۱۰ ثانیه باید بین ۵ تا ۱۲۰ باشد."
         if errors:
             raise ValidationError(errors)
 

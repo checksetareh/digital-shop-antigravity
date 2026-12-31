@@ -26,6 +26,7 @@ from .reservations import (
     clean_order_quantity,
     validate_pre_purchase_terms_acceptance,
 )
+from .security_guards import assert_new_sales_allowed
 from .vip import assert_customer_not_banned, evaluate_automatic_vip_discount, resolve_customer_vip_profile
 
 
@@ -142,6 +143,7 @@ def purchase_with_wallet(
         raise ValidationError("این تلاش خرید دیگر معتبر نیست.")
 
     assert_customer_not_banned(locked_customer)
+    assert_new_sales_allowed(storefront_cfg=storefront_cfg)
     if (
         not discount_code
         and not wallet_enabled

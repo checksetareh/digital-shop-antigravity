@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass
+import re
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
@@ -22,6 +23,11 @@ JOIN_CONFIRMED_TOAST = "✅ عضویت شما تأیید شد. خوش آمدید
 REJOIN_REQUIRED_ALERT = "⚠️ برای ادامهٔ استفاده از ربات، ابتدا در کانال‌ها و گروه‌های الزامی عضو شوید."
 
 _RESUME_KEYS = frozenset({"home", "wallet", "support", "invite"})
+_DEEP_RESUME_RE = re.compile(r"^(prod|plan|cat):[1-9][0-9]{0,12}$")
+
+
+def _is_valid_resume_key(key: str) -> bool:
+    return key in _RESUME_KEYS or bool(_DEEP_RESUME_RE.fullmatch(key or ""))
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,7 +90,7 @@ def parse_resume_key(callback_data: str) -> str:
     if not callback_data.startswith(CHECK_PREFIX):
         return "home"
     key = callback_data[len(CHECK_PREFIX):].strip()
-    return key if key in _RESUME_KEYS else "home"
+    return key if _is_valid_resume_key(key) else "home"
 
 
 def render_forced_join_gate(
@@ -94,7 +100,7 @@ def render_forced_join_gate(
     is_admin: bool = False,
 ) -> CatalogMenu:
     title = "🔒 عضویت الزامی پیش از استفاده از ربات"
-    safe_resume = resume_key if resume_key in _RESUME_KEYS else "home"
+    safe_resume = resume_key if _is_valid_resume_key(resume_key) else "home"
 
     checklist_lines = []
     rows = []

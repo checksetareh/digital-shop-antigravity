@@ -14,6 +14,7 @@ from django.db.models import Q
 from django.utils import formats, timezone
 
 from catalog.models import TOMAN_UNIT
+from orders.bot_permissions import bot_role_display_label, resolve_bot_staff_role
 from orders.models import Customer
 from orders.phone_verification import (
     clear_customer_verified_phone,
@@ -366,8 +367,12 @@ def render_admin_user_detail(customer_id: int, *, notice: str = "") -> CatalogMe
     if customer.phone_verification_exempt:
         phone_line += " · 🛡️ معافیت دستی فعال"
 
+    staff_role = resolve_bot_staff_role(customer.telegram_id, customer=customer)
+    staff_role_line = bot_role_display_label(staff_role, short=True)
+
     details = "\n".join([
         f"• شناسهٔ تلگرام · {customer.telegram_id} | نام کاربری · {uname_line}",
+        f"• نقش مدیریتی در ربات · {staff_role_line}",
         f"• شماره موبایل تأییدشده · {phone_line}",
         f"• تاریخ عضویت · {_date(customer.joined_at)}",
         f"• وضعیت دسترسی · {ban_line}",
@@ -407,6 +412,12 @@ def render_admin_user_detail(customer_id: int, *, notice: str = "") -> CatalogMe
             InlineKeyboardButton(
                 text="🎁 تخفیف اختصاصی دائمی یا موقت",
                 callback_data=f"{USER_PDISC_MENU_PREFIX}{customer.pk}",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="👨‍💻 تنظیم نقش اپراتوری در ربات",
+                callback_data=f"catalog:adm:ops:v:{customer.pk}",
             )
         ],
         phone_buttons,

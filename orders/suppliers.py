@@ -128,11 +128,11 @@ def failed_or_fallback_supplier_orders():
 
 
 def _enqueue_supplier_issue_operator_notifications(*, order: Order, reason: str, fell_back_to_manual: bool) -> None:
-    admin_ids: set[int] = {int(tid) for tid in settings.BOT_ADMIN_IDS if int(tid) > 0}
-    db_admin_ids = Customer.objects.filter(is_bot_admin=True, telegram_id__gt=0).values_list(
-        "telegram_id", flat=True
-    )
-    admin_ids.update(int(tid) for tid in db_admin_ids)
+    from .bot_permissions import SCOPE_MANUAL_FULFILL, SCOPE_STOCK, authorized_chat_ids_for_scope
+
+    admin_ids = set(authorized_chat_ids_for_scope(SCOPE_STOCK))
+    if fell_back_to_manual:
+        admin_ids.update(authorized_chat_ids_for_scope(SCOPE_MANUAL_FULFILL))
     if not admin_ids:
         return
 

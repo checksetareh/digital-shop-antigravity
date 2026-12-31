@@ -15,6 +15,7 @@ from orders.manual_fulfillment import (
     refund_manual_order_to_wallet,
     waiting_manual_orders,
 )
+from orders.bot_permissions import ROLE_PERMISSION_DENIED_NOTICE, SCOPE_STOCK, has_bot_permission
 from orders.models import Order
 from .catalog import CatalogMenu, HOME, HOME_LABEL, _button, _date, _message, _number, _shorten, _text_length
 
@@ -67,7 +68,7 @@ def _unique_slug(model_cls, raw_name: str, fallback_prefix: str) -> str:
     return candidate
 
 
-def render_manual_admin_hub(*, page_num: int = 1, notice: str = "") -> CatalogMenu:
+def render_manual_admin_hub(*, page_num: int = 1, notice: str = "", can_create_plans: bool = True) -> CatalogMenu:
     qs = waiting_manual_orders()
     total_waiting = qs.count()
     max_page = max(1, (total_waiting + QUEUE_PAGE_SIZE - 1) // QUEUE_PAGE_SIZE)
@@ -83,9 +84,9 @@ def render_manual_admin_hub(*, page_num: int = 1, notice: str = "") -> CatalogMe
         f"• پلن‌های فعال تحویل دستی در فروشگاه · {_number(manual_plans_cnt)} پلن"
     )
     sections = [summary]
-    rows: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton(text="➕ تعریف محصول / پلن تحویل دستی جدید", callback_data=NEW_PLAN_START)],
-    ]
+    rows: list[list[InlineKeyboardButton]] = []
+    if can_create_plans:
+        rows.append([InlineKeyboardButton(text="➕ تعریف محصول / پلن تحویل دستی جدید", callback_data=NEW_PLAN_START)])
 
     if orders:
         list_lines = ["📋 سفارش‌های پرداخت‌شدهٔ منتظر اقدام شما:"]
@@ -264,16 +265,22 @@ def handle_admin_manual_callback(
     bot_id: int,
     chat_id: int,
     message_id: int,
+    viewer_telegram_id: int | None = None,
 ) -> CatalogMenu:
+    can_create_plans = (
+        True
+        if viewer_telegram_id is None
+        else has_bot_permission(viewer_telegram_id, SCOPE_STOCK)
+    )
     if data == OPEN_MANUAL_HUB:
         clear_all_state(bot_id, chat_id)
-        return render_manual_admin_hub()
+        return render_manual_admin_hub(can_create_plans=can_create_plans)
 
     if data.startswith(QUEUE_PAGE_PREFIX):
         clear_pending_input(bot_id, chat_id)
         raw_p = data[len(QUEUE_PAGE_PREFIX):]
         p_num = int(raw_p) if raw_p.isascii() and raw_p.isdecimal() else 1
-        return render_manual_admin_hub(page_num=p_num)
+        return render_manual_admin_hub(page_num=p_num, can_create_plans=can_create_plans)
 
     if data.startswith(VIEW_ORDER_PREFIX):
         clear_pending_input(bot_id, chat_id)
@@ -319,6 +326,15 @@ def handle_admin_manual_callback(
             ),
             cancel_cb=f"{VIEW_ORDER_PREFIX}{oid}",
         )
+
+    if data in (NEW_PLAN_START, ASK_NEW_CAT, MODE_WITH_INPUT, MODE_NO_INPUT) or data.startswith((
+        PICK_CAT_PREFIX,
+        ASK_NEW_PROD_PREFIX,
+        PICK_PROD_PREFIX,
+    )):
+        if not can_create_plans:
+            clear_all_state(bot_id, chat_id)
+            return render_manual_admin_hub(notice=ROLE_PERMISSION_DENIED_NOTICE, can_create_plans=False)
 
     if data == NEW_PLAN_START:
         clear_all_state(bot_id, chat_id)
@@ -377,7 +393,7 @@ def handle_admin_manual_callback(
         title, prompt = _plan_spec_prompt_text(product_name=draft["product_name"], requires_input=req_in)
         return _render_prompt(title=title, prompt=prompt, cancel_cb=f"{PICK_PROD_PREFIX}{draft['product_id']}")
 
-    return render_manual_admin_hub()
+    return render_manual_admin_hub(can_create_plans=can_create_plans)
 
 
 def apply_typed_admin_manual_input(

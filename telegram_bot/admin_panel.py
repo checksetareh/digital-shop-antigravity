@@ -13,6 +13,19 @@ from orders.gateways import (
     toman_routing_status_label,
 )
 from orders.alerts import get_alert_runtime_config
+from orders.bot_permissions import (
+    ROLE_PERMISSION_DENIED_NOTICE,
+    SCOPE_ANY_STAFF,
+    SCOPE_C2C_REVIEW,
+    SCOPE_COUPONS,
+    SCOPE_MANUAL_FULFILL,
+    SCOPE_STOCK,
+    SCOPE_SUPER,
+    SCOPE_TICKETS,
+    bot_role_display_label,
+    has_bot_permission,
+    resolve_bot_staff_role,
+)
 from orders.card_to_card import pending_c2c_submissions_queryset
 from orders.loyalty import get_loyalty_runtime_config
 from orders.manual_fulfillment import waiting_manual_orders
@@ -37,6 +50,7 @@ from . import (
     admin_features,
     admin_joins,
     admin_manual_orders,
+    admin_security,
     admin_stock_catalog,
     admin_suppliers,
     admin_users_vip,
@@ -70,25 +84,101 @@ _TOGGLE_MAP = {
 }
 
 
-def is_authorized_bot_admin(telegram_id: int | None, *, customer: Customer | None = None) -> bool:
-    if type(telegram_id) is not int or telegram_id <= 0:
-        return False
-    if telegram_id in settings.BOT_ADMIN_IDS:
-        return True
-    if customer is not None and customer.telegram_id == telegram_id:
-        return bool(customer.is_bot_admin and not customer.is_currently_banned())
-    return (
-        Customer.objects.filter(telegram_id=telegram_id, is_bot_admin=True)
-        .exclude(active_banned_customers_q())
-        .exists()
-    )
+def is_authorized_bot_admin(
+    telegram_id: int | None,
+    *,
+    scope: str = SCOPE_ANY_STAFF,
+    customer: Customer | None = None,
+) -> bool:
+    return has_bot_permission(telegram_id, scope, customer=customer)
 
 
 def _mode_label(mode: str) -> str:
     return "واقعی" if mode == PaymentGatewaySettings.GatewayMode.LIVE else "آزمایشی"
 
 
-def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
+def render_bot_admin_panel(*, viewer_telegram_id: int | None = None, notice: str = "") -> CatalogMenu:
+    if viewer_telegram_id is not None and not has_bot_permission(viewer_telegram_id, SCOPE_SUPER):
+        role = resolve_bot_staff_role(viewer_telegram_id)
+        role_lbl = bot_role_display_label(role)
+        title = "👨‍💻 پنل عملیات اپراتوری ربات"
+        can_c2c = has_bot_permission(viewer_telegram_id, SCOPE_C2C_REVIEW)
+        can_tickets = has_bot_permission(viewer_telegram_id, SCOPE_TICKETS)
+        can_manual = has_bot_permission(viewer_telegram_id, SCOPE_MANUAL_FULFILL)
+        can_stock = has_bot_permission(viewer_telegram_id, SCOPE_STOCK)
+
+        op_lines = [f"• نقش فعال شما · {role_lbl}"]
+        op_rows: list[list[InlineKeyboardButton]] = []
+        if can_c2c:
+            pending_c2c_cnt = pending_c2c_submissions_queryset().count()
+            op_lines.append(f"• رسیدهای کارت‌به‌کارت منتظر بررسی · {_number(pending_c2c_cnt)} مورد")
+            op_rows.append([
+                InlineKeyboardButton(
+                    text=(
+                        f"💳 صف تأیید رسیدهای کارت‌به‌کارت ({_number(pending_c2c_cnt)} منتظر)"
+                        if pending_c2c_cnt
+                        else "💳 صف تأیید رسیدهای کارت‌به‌کارت (خالی)"
+                    ),
+                    callback_data=card_to_card_bot.OPEN_C2C_HUB,
+                )
+            ])
+        if can_tickets:
+            open_tickets_cnt = SupportTicket.objects.filter(status=SupportTicket.Status.OPEN).count()
+            op_lines.append(f"• تیکت‌های پشتیبانی منتظر پاسخ · {_number(open_tickets_cnt)} مورد")
+            op_rows.append([
+                InlineKeyboardButton(
+                    text=f"🎫 تیکت‌های پشتیبانی و گارانتی ({_number(open_tickets_cnt)} باز)",
+                    callback_data="catalog:adm:tlist:open:1",
+                )
+            ])
+        if can_manual:
+            waiting_manual_cnt = waiting_manual_orders().count()
+            op_lines.append(f"• سفارش‌های تحویل دستی منتظر اپراتور · {_number(waiting_manual_cnt)} مورد")
+            op_rows.append([
+                InlineKeyboardButton(
+                    text=f"👨‍💻 صف سفارش‌های تحویل دستی ({_number(waiting_manual_cnt)} منتظر)",
+                    callback_data=admin_manual_orders.OPEN_MANUAL_HUB,
+                )
+            ])
+        if can_stock:
+            waiting_stock_cnt = StockWaitlistEntry.objects.filter(status=StockWaitlistEntry.Status.WAITING).count()
+            active_suppliers_cnt = SupplierProvider.objects.filter(is_active=True).count()
+            supplier_issues_cnt = failed_or_fallback_supplier_orders().count()
+            op_lines.append(f"• مشتریان منتظر موجود شدن (خبرم کن) · {_number(waiting_stock_cnt)} نفر")
+            op_rows.append([
+                InlineKeyboardButton(
+                    text=(
+                        f"📥 انبار اکانت، قیمت‌ها و لینک کانال (🔔 {_number(waiting_stock_cnt)})"
+                        if waiting_stock_cnt
+                        else "📥 انبار اکانت، قیمت‌ها و لینک کانال"
+                    ),
+                    callback_data=admin_stock_catalog.OPEN_STOCK_HUB,
+                )
+            ])
+            op_rows.append([
+                InlineKeyboardButton(
+                    text=(
+                        f"🌐 تأمین‌کنندگان API ({_number(active_suppliers_cnt)} فعال · ⚠️ {_number(supplier_issues_cnt)})"
+                        if supplier_issues_cnt
+                        else f"🌐 تأمین‌کنندگان API ({_number(active_suppliers_cnt)} فعال)"
+                    ),
+                    callback_data=admin_suppliers.OPEN_SUPPLIERS_HUB,
+                )
+            ])
+            op_rows.append([
+                InlineKeyboardButton(
+                    text="📦 تنظیمات خرید تعدادی",
+                    callback_data=admin_bulk.OPEN_BULK_ADMIN,
+                )
+            ])
+        op_rows.append([_button(HOME_LABEL, HOME)])
+        bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+        return CatalogMenu(
+            _message(title, notice, "\n".join(op_lines), "یکی از بخش‌های مجاز نقش خود را انتخاب کنید:"),
+            InlineKeyboardMarkup(inline_keyboard=op_rows),
+            [bold],
+        )
+
     cfg = get_gateway_runtime_config()
     title = "⚙️ پنل مدیریت درگاه‌های پرداخت"
 
@@ -183,6 +273,8 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
         + f"\n• یادآور انقضا / دکمهٔ تمدید خریدها · {'🟢 فعال' if storefront_cfg.renewal_reminders_enabled else '🔴 غیرفعال'} / {'🟢 نمایش' if storefront_cfg.renewal_purchase_button_enabled else '🔴 پنهان'}"
         + f"\n• کیبورد ثابت پایین ربات · {'🟢 فعال' if storefront_cfg.persistent_menu_keyboard_enabled else '🔴 غیرفعال'}"
         + f"\n• بکاپ خودکار تلگرام · {'🟢 فعال' if alert_cfg.auto_backup_enabled else '⚪ دستی'}"
+        + f"\n• حالت تعمیرات / توقف فروش · {'🟠 تعمیرات روشن!' if storefront_cfg.maintenance_mode_enabled else ('🟠 توقف فروش!' if storefront_cfg.sales_paused_enabled else '🟢 باز و عادی')}"
+        + f"\n• سقف رزرو باز هم‌زمان · {'🟢 ' + _number(storefront_cfg.max_active_reservations_per_customer) + ' سفارش' if storefront_cfg.max_active_reservations_enabled else '🔴 غیرفعال'}"
     )
     hint = "با لمس هر دکمه، وضعیت فعال یا غیرفعال بودن آن گزینه بلافاصله در دیتابیس تغییر می‌کند."
     text = _message(title, notice, summary, hint)
@@ -196,6 +288,20 @@ def render_bot_admin_panel(*, notice: str = "") -> CatalogMenu:
             InlineKeyboardButton(
                 text="🎛️ کلیدهای امکانات ربات",
                 callback_data=admin_features.OPEN_FEATURES_HUB,
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=(
+                    "🟠 امنیت، توقف فروش و تعمیرات (فعال!)"
+                    if (storefront_cfg.maintenance_mode_enabled or storefront_cfg.sales_paused_enabled)
+                    else "🛡️ امنیت، توقف فروش و حالت تعمیرات"
+                ),
+                callback_data=admin_security.OPEN_SECURITY_HUB,
+            ),
+            InlineKeyboardButton(
+                text="👨‍💻 اپراتورها و سطح دسترسی",
+                callback_data=admin_security.OPEN_OPERATORS_HUB,
             ),
         ],
         [
@@ -458,6 +564,8 @@ def _clear_admin_subpanel_inputs(bot_id: int, chat_id: int, *, keep: str = "") -
         renewals_bot.clear_pending_admin_renewal_input(bot_id, chat_id)
     if keep != "backup":
         admin_features.clear_pending_admin_backup_input(bot_id, chat_id)
+    if keep != "security":
+        admin_security.clear_pending_admin_security_input(bot_id, chat_id)
 
 
 def handle_bot_admin_callback(
@@ -468,30 +576,56 @@ def handle_bot_admin_callback(
     chat_id: int = 0,
     message_id: int = 0,
 ) -> CatalogMenu | None:
-    if not is_authorized_bot_admin(telegram_id):
+    if not is_authorized_bot_admin(telegram_id, scope=SCOPE_ANY_STAFF):
         return None
     if data == OPEN_PANEL:
         _clear_admin_subpanel_inputs(bot_id, chat_id)
-        return render_bot_admin_panel()
+        return render_bot_admin_panel(viewer_telegram_id=telegram_id)
+
+    def _deny_menu() -> CatalogMenu:
+        _clear_admin_subpanel_inputs(bot_id, chat_id)
+        return render_bot_admin_panel(viewer_telegram_id=telegram_id, notice=ROLE_PERMISSION_DENIED_NOTICE)
+
+    if data.startswith((admin_security.SEC_PREFIX, admin_security.OP_PREFIX)):
+        if not has_bot_permission(telegram_id, SCOPE_SUPER):
+            return _deny_menu()
+        _clear_admin_subpanel_inputs(bot_id, chat_id, keep="security")
+        return admin_security.handle_admin_security_or_operators_callback(
+            data,
+            viewer_telegram_id=telegram_id,
+            bot_id=bot_id,
+            chat_id=chat_id,
+            message_id=message_id,
+        )
     if data.startswith(REPORT_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_SUPER):
+            return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id)
         return render_bot_financial_report(data[len(REPORT_PREFIX):])
     if data.startswith(admin_alerts.ALERTS_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_SUPER):
+            return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="alerts")
         return admin_alerts.handle_admin_alerts_callback(
             data, bot_id=bot_id, chat_id=chat_id, message_id=message_id,
         )
     if data.startswith(admin_joins.JOINS_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_SUPER):
+            return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="joins")
         return admin_joins.handle_admin_joins_callback(
             data, bot_id=bot_id, chat_id=chat_id, message_id=message_id,
         )
     if data.startswith(loyalty_bot.LOYALTY_ADMIN_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_SUPER):
+            return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="loyalty")
         return loyalty_bot.handle_admin_loyalty_callback(
             data, bot_id=bot_id, chat_id=chat_id, message_id=message_id,
         )
     if data.startswith(admin_broadcast.BROADCAST_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_SUPER):
+            return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="broadcast")
         menu, _started = admin_broadcast.handle_admin_broadcast_callback(
             data,
@@ -502,14 +636,19 @@ def handle_bot_admin_callback(
         )
         return menu
     if data.startswith(admin_manual_orders.MANUAL_ADMIN_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_MANUAL_FULFILL):
+            return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="manual")
         return admin_manual_orders.handle_admin_manual_callback(
             data,
             bot_id=bot_id,
             chat_id=chat_id,
             message_id=message_id,
+            viewer_telegram_id=telegram_id,
         )
     if data.startswith(admin_bulk.BULK_ADMIN_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_STOCK):
+            return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="bulk")
         return admin_bulk.handle_admin_bulk_callback(
             data,
@@ -518,6 +657,8 @@ def handle_bot_admin_callback(
             message_id=message_id,
         )
     if data.startswith(phone_verification_bot.ADMIN_PV_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_SUPER):
+            return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="phone_verif")
         return phone_verification_bot.handle_admin_phone_verification_callback(
             data,
@@ -525,7 +666,20 @@ def handle_bot_admin_callback(
             chat_id=chat_id,
             message_id=message_id,
         )
-    if data.startswith((admin_stock_catalog.STOCK_ADMIN_PREFIX, admin_stock_catalog.COUPON_ADMIN_PREFIX)):
+    if data.startswith(admin_stock_catalog.COUPON_ADMIN_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_COUPONS):
+            return _deny_menu()
+        _clear_admin_subpanel_inputs(bot_id, chat_id, keep="stock_catalog")
+        menu, _flush_waiters = admin_stock_catalog.handle_admin_stock_or_coupon_callback(
+            data,
+            bot_id=bot_id,
+            chat_id=chat_id,
+            message_id=message_id,
+        )
+        return menu
+    if data.startswith(admin_stock_catalog.STOCK_ADMIN_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_STOCK):
+            return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="stock_catalog")
         menu, _flush_waiters = admin_stock_catalog.handle_admin_stock_or_coupon_callback(
             data,
@@ -535,6 +689,8 @@ def handle_bot_admin_callback(
         )
         return menu
     if data.startswith((admin_users_vip.VIP_ADMIN_PREFIX, admin_users_vip.USER_ADMIN_PREFIX)):
+        if not has_bot_permission(telegram_id, SCOPE_SUPER):
+            return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="users_vip")
         menu, _flush_notif = admin_users_vip.handle_admin_users_vip_callback(
             data,
@@ -544,6 +700,8 @@ def handle_bot_admin_callback(
         )
         return menu
     if data.startswith(admin_suppliers.SUPPLIER_ADMIN_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_STOCK):
+            return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="suppliers")
         menu, _flush_now = admin_suppliers.handle_admin_supplier_callback(
             data,
@@ -553,9 +711,13 @@ def handle_bot_admin_callback(
         )
         return menu
     if data.startswith(admin_features.FEAT_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_SUPER):
+            return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id)
         return admin_features.handle_admin_features_callback(data)
     if data.startswith(admin_features.BACKUP_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_SUPER):
+            return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="backup")
         return admin_features.handle_admin_backup_callback(
             data,
@@ -564,6 +726,8 @@ def handle_bot_admin_callback(
             message_id=message_id,
         )
     if data.startswith(renewals_bot.ADMIN_REN_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_SUPER):
+            return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="renewals")
         return renewals_bot.handle_admin_renewals_callback(
             data,
@@ -580,6 +744,8 @@ def handle_bot_admin_callback(
         support_tickets.ADMIN_WARRANTY_ASK_PREFIX,
         support_tickets.ADMIN_WARRANTY_CONFIRM_PREFIX,
     )):
+        if not has_bot_permission(telegram_id, SCOPE_TICKETS):
+            return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="tickets")
         return support_tickets.handle_admin_ticket_callback(
             data,
@@ -589,22 +755,24 @@ def handle_bot_admin_callback(
             actor_telegram_id=telegram_id,
         )
     if data.startswith(TOGGLE_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_SUPER):
+            return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id)
         key = data[len(TOGGLE_PREFIX):]
         if key == "wallet":
             updated_storefront = toggle_store_credit_flag()
             state_word = "فعال شد 🟢" if updated_storefront.store_credit_enabled else "غیرفعال شد 🔴"
-            return render_bot_admin_panel(notice=f"✅ کیف‌پول فروشگاه {state_word}")
+            return render_bot_admin_panel(viewer_telegram_id=telegram_id, notice=f"✅ کیف‌پول فروشگاه {state_word}")
         if key == "tickets":
             updated_storefront = toggle_support_tickets_flag()
             state_word = "فعال شد 🟢" if updated_storefront.support_tickets_enabled else "غیرفعال شد 🔴"
-            return render_bot_admin_panel(notice=f"✅ سیستم تیکت پشتیبانی {state_word}")
+            return render_bot_admin_panel(viewer_telegram_id=telegram_id, notice=f"✅ سیستم تیکت پشتیبانی {state_word}")
         target = _TOGGLE_MAP.get(key)
         if target is None:
-            return render_bot_admin_panel()
+            return render_bot_admin_panel(viewer_telegram_id=telegram_id)
         field_name, label = target
         updated = toggle_gateway_flag(field_name)
         now_enabled = getattr(updated, field_name)
         state_word = "فعال شد 🟢" if now_enabled else "غیرفعال شد 🔴"
-        return render_bot_admin_panel(notice=f"✅ {label} {state_word}")
-    return render_bot_admin_panel()
+        return render_bot_admin_panel(viewer_telegram_id=telegram_id, notice=f"✅ {label} {state_word}")
+    return render_bot_admin_panel(viewer_telegram_id=telegram_id)

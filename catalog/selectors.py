@@ -27,13 +27,18 @@ from django.db.models.functions import Coalesce
 
 from .models import (
     Category,
+    DEFAULT_BOT_RATE_LIMIT_PER_WINDOW,
     DEFAULT_BULK_MAX_QUANTITY,
     DEFAULT_EMPTY_CATALOG_MESSAGE,
     DEFAULT_FORCED_JOIN_MESSAGE,
+    DEFAULT_MAINTENANCE_MESSAGE,
+    DEFAULT_MAX_ACTIVE_RESERVATIONS,
     DEFAULT_RENEWAL_DAYS_BEFORE,
+    DEFAULT_SALES_PAUSE_MESSAGE,
     DEFAULT_STOREFRONT_TAGLINE,
     DEFAULT_STOREFRONT_WELCOME,
     DiscountCode,
+    MAX_ACTIVE_RESERVATIONS_LIMIT,
     MAX_RENEWAL_DAYS_BEFORE,
     Product,
     ProductPlan,
@@ -74,6 +79,16 @@ _STOREFRONT_SETTINGS_FIELDS = (
     "persistent_menu_show_admin_shortcut",
     "telegram_commands_menu_enabled",
     "web_csv_export_enabled",
+    "max_active_reservations_enabled",
+    "max_active_reservations_per_customer",
+    "bot_rate_limit_enabled",
+    "bot_rate_limit_per_window",
+    "maintenance_mode_enabled",
+    "maintenance_message",
+    "sales_paused_enabled",
+    "sales_pause_message",
+    "deep_linking_enabled",
+    "inline_mode_enabled",
 )
 
 
@@ -106,6 +121,16 @@ class StorefrontConfig:
     persistent_menu_show_admin_shortcut: bool = True
     telegram_commands_menu_enabled: bool = True
     web_csv_export_enabled: bool = True
+    max_active_reservations_enabled: bool = True
+    max_active_reservations_per_customer: int = DEFAULT_MAX_ACTIVE_RESERVATIONS
+    bot_rate_limit_enabled: bool = False
+    bot_rate_limit_per_window: int = DEFAULT_BOT_RATE_LIMIT_PER_WINDOW
+    maintenance_mode_enabled: bool = False
+    maintenance_message: str = DEFAULT_MAINTENANCE_MESSAGE
+    sales_paused_enabled: bool = False
+    sales_pause_message: str = DEFAULT_SALES_PAUSE_MESSAGE
+    deep_linking_enabled: bool = True
+    inline_mode_enabled: bool = True
     from_database: bool = False
 
 
@@ -191,6 +216,25 @@ def _build_storefront_config(data: dict | None) -> StorefrontConfig:
         persistent_menu_show_admin_shortcut=bool(data.get("persistent_menu_show_admin_shortcut", True)),
         telegram_commands_menu_enabled=bool(data.get("telegram_commands_menu_enabled", True)),
         web_csv_export_enabled=bool(data.get("web_csv_export_enabled", True)),
+        max_active_reservations_enabled=bool(data.get("max_active_reservations_enabled", True)),
+        max_active_reservations_per_customer=max(
+            1,
+            min(
+                int(data.get("max_active_reservations_per_customer") or DEFAULT_MAX_ACTIVE_RESERVATIONS),
+                MAX_ACTIVE_RESERVATIONS_LIMIT,
+            ),
+        ),
+        bot_rate_limit_enabled=bool(data.get("bot_rate_limit_enabled", False)),
+        bot_rate_limit_per_window=max(
+            5,
+            min(int(data.get("bot_rate_limit_per_window") or DEFAULT_BOT_RATE_LIMIT_PER_WINDOW), 120),
+        ),
+        maintenance_mode_enabled=bool(data.get("maintenance_mode_enabled", False)),
+        maintenance_message=(data.get("maintenance_message") or "").strip() or DEFAULT_MAINTENANCE_MESSAGE,
+        sales_paused_enabled=bool(data.get("sales_paused_enabled", False)),
+        sales_pause_message=(data.get("sales_pause_message") or "").strip() or DEFAULT_SALES_PAUSE_MESSAGE,
+        deep_linking_enabled=bool(data.get("deep_linking_enabled", True)),
+        inline_mode_enabled=bool(data.get("inline_mode_enabled", True)),
         from_database=True,
     )
 
@@ -211,6 +255,12 @@ _TOGGLEABLE_STOREFRONT_FLAGS = {
     "persistent_menu_show_admin_shortcut",
     "telegram_commands_menu_enabled",
     "web_csv_export_enabled",
+    "max_active_reservations_enabled",
+    "bot_rate_limit_enabled",
+    "maintenance_mode_enabled",
+    "sales_paused_enabled",
+    "deep_linking_enabled",
+    "inline_mode_enabled",
 }
 
 
@@ -238,6 +288,40 @@ def update_storefront_renewal_numbers(*, days_before: int | None = None, discoun
             raise ValidationError("درصد تخفیف تشویقی تمدید سریع باید بین ۰ تا ۱۰۰ باشد.")
         obj.renewal_discount_percent = int(discount_percent)
         update_fields.append("renewal_discount_percent")
+    obj.save(update_fields=update_fields)
+    return obj
+
+
+@transaction.atomic
+def update_storefront_security_settings(
+    *,
+    max_active_reservations: int | None = None,
+    rate_limit_per_window: int | None = None,
+    maintenance_message: str | None = None,
+    sales_pause_message: str | None = None,
+) -> StorefrontSettings:
+    obj, _ = StorefrontSettings.objects.select_for_update().get_or_create(pk=1)
+    update_fields = ["updated_at"]
+    if max_active_reservations is not None:
+        val = int(max_active_reservations)
+        if not 1 <= val <= MAX_ACTIVE_RESERVATIONS_LIMIT:
+            raise ValidationError(f"سقف رزرو باز هم‌زمان باید بین ۱ تا {MAX_ACTIVE_RESERVATIONS_LIMIT} سفارش باشد.")
+        obj.max_active_reservations_per_customer = val
+        update_fields.append("max_active_reservations_per_customer")
+    if rate_limit_per_window is not None:
+        val = int(rate_limit_per_window)
+        if not 5 <= val <= 120:
+            raise ValidationError("سقف درخواست ضداسپم در هر ۱۰ ثانیه باید بین ۵ تا ۱۲۰ باشد.")
+        obj.bot_rate_limit_per_window = val
+        update_fields.append("bot_rate_limit_per_window")
+    if maintenance_message is not None:
+        cleaned = (maintenance_message or "").strip()[:800]
+        obj.maintenance_message = "" if cleaned in ("0", "-", "پیشفرض", "پیش‌فرض", "default") else cleaned
+        update_fields.append("maintenance_message")
+    if sales_pause_message is not None:
+        cleaned = (sales_pause_message or "").strip()[:800]
+        obj.sales_pause_message = "" if cleaned in ("0", "-", "پیشفرض", "پیش‌فرض", "default") else cleaned
+        update_fields.append("sales_pause_message")
     obj.save(update_fields=update_fields)
     return obj
 

@@ -15,8 +15,9 @@ from django.utils import timezone
 from catalog.models import StorefrontSettings
 from catalog.selectors import get_storefront_config
 from config.operations import observe
+from .bot_permissions import SCOPE_TICKETS, authorized_chat_ids_for_scope
 from .models import Customer, Order, SupportMessage, SupportNotification, SupportTicket
-from .vip import active_banned_customers_q, assert_customer_not_banned
+from .vip import assert_customer_not_banned
 
 
 MAX_OPEN_TICKETS_PER_CUSTOMER = 5
@@ -94,13 +95,7 @@ def derive_ticket_subject(
 
 
 def authorized_admin_chat_ids() -> list[int]:
-    env_ids = {int(uid) for uid in settings.BOT_ADMIN_IDS if int(uid) > 0}
-    db_ids = set(
-        Customer.objects.filter(is_bot_admin=True, telegram_id__gt=0)
-        .exclude(active_banned_customers_q())
-        .values_list("telegram_id", flat=True)
-    )
-    return sorted(env_ids | db_ids)
+    return authorized_chat_ids_for_scope(SCOPE_TICKETS)
 
 
 def _allocate_ticket_number() -> str:

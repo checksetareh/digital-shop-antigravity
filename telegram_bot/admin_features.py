@@ -14,7 +14,7 @@ from orders.alerts import (
 )
 from orders.backups import build_shop_health_summary_text, resolve_backup_target_chat_id
 from orders.gateways import get_gateway_runtime_config, toggle_gateway_flag
-from . import renewals_bot
+from . import admin_security, renewals_bot
 from .catalog import CatalogMenu, HOME, HOME_LABEL, _button, _message, _number, _text_length
 
 
@@ -63,6 +63,12 @@ def render_admin_features_hub(*, notice: str = "") -> CatalogMenu:
         f"• دکمهٔ خریدهای من در کیبورد ثابت پایین · {_state_icon(sf.persistent_menu_show_purchases)}\n"
         f"• دکمهٔ پنل مدیریت در کیبورد ثابت ادمین‌ها · {_state_icon(sf.persistent_menu_show_admin_shortcut)}\n"
         f"• فهرست رسمی دستورات تلگرام (دکمهٔ Menu) · {_state_icon(sf.telegram_commands_menu_enabled)}\n"
+        f"• لینک‌های مستقیم خرید محصولات و پلن‌ها · {_state_icon(sf.deep_linking_enabled)}\n"
+        f"• جست‌وجو و اشتراک‌گذاری اینلاین (@Bot) · {_state_icon(sf.inline_mode_enabled)}\n"
+        f"• محافظ ضدقفل انبار (سقف رزرو باز هم‌زمان) · {_state_icon(sf.max_active_reservations_enabled)}\n"
+        f"• ضداسپم نرخ کلیک و پیام کاربران · {_state_icon(sf.bot_rate_limit_enabled)}\n"
+        f"• توقف اضطراری ثبت سفارش و شارژ جدید · {'🟠 متوقف!' if sf.sales_paused_enabled else '🟢 باز'}\n"
+        f"• حالت تعمیرات کامل ربات · {'🟠 روشن!' if sf.maintenance_mode_enabled else '🟢 خاموش'}\n"
         f"• خروجی CSV حسابداری در پنل وب · {_state_icon(sf.web_csv_export_enabled)}\n"
         f"• بکاپ خودکار زمان‌بندی‌شده در تلگرام · {_state_icon(al.auto_backup_enabled)}"
     )
@@ -128,6 +134,50 @@ def render_admin_features_hub(*, notice: str = "") -> CatalogMenu:
         ],
         [
             InlineKeyboardButton(
+                text=f"🔗 لینک مستقیم محصولات: {'فعال 🟢' if sf.deep_linking_enabled else 'غیرفعال 🔴'}",
+                callback_data=f"{FEAT_TOGGLE_PREFIX}deep_links",
+            ),
+            InlineKeyboardButton(
+                text=f"🔍 اشتراک اینلاین (@Bot): {'فعال 🟢' if sf.inline_mode_enabled else 'غیرفعال 🔴'}",
+                callback_data=f"{FEAT_TOGGLE_PREFIX}inline_mode",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"🔒 سقف رزرو هم‌زمان: {'فعال 🟢' if sf.max_active_reservations_enabled else 'غیرفعال 🔴'}",
+                callback_data=f"{FEAT_TOGGLE_PREFIX}res_cap",
+            ),
+            InlineKeyboardButton(
+                text=f"⚡ ضداسپم نرخ کلیک: {'فعال 🟢' if sf.bot_rate_limit_enabled else 'غیرفعال 🔴'}",
+                callback_data=f"{FEAT_TOGGLE_PREFIX}rate_lim",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=(
+                    "🟢 پایان توقف و ازسرگیری فروش"
+                    if sf.sales_paused_enabled
+                    else "⏸️ توقف موقت فروش جدید"
+                ),
+                callback_data=f"{FEAT_TOGGLE_PREFIX}sales_pause",
+            ),
+            InlineKeyboardButton(
+                text=(
+                    "🟢 خروج از حالت تعمیرات"
+                    if sf.maintenance_mode_enabled
+                    else "🛠️ حالت تعمیرات ربات"
+                ),
+                callback_data=f"{FEAT_TOGGLE_PREFIX}maint_mode",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text="🛡️ تنظیمات تکمیلی امنیت، پیام تعمیرات و اپراتورها",
+                callback_data=admin_security.OPEN_SECURITY_HUB,
+            )
+        ],
+        [
+            InlineKeyboardButton(
                 text=f"📥 خروجی CSV پنل وب: {'فعال 🟢' if sf.web_csv_export_enabled else 'غیرفعال 🔴'}",
                 callback_data=f"{FEAT_TOGGLE_PREFIX}csv_export",
             )
@@ -167,6 +217,12 @@ def handle_admin_features_callback(data: str) -> CatalogMenu:
             "kb_purchases": ("persistent_menu_show_purchases", "دکمهٔ خریدهای من در کیبورد ثابت"),
             "kb_admin": ("persistent_menu_show_admin_shortcut", "دکمهٔ پنل مدیریت در کیبورد ثابت ادمین‌ها"),
             "tg_commands": ("telegram_commands_menu_enabled", "فهرست رسمی دستورات تلگرام (Menu)"),
+            "deep_links": ("deep_linking_enabled", "لینک‌های مستقیم خرید محصولات و پلن‌ها"),
+            "inline_mode": ("inline_mode_enabled", "جست‌وجو و اشتراک‌گذاری اینلاین محصولات (@Bot)"),
+            "res_cap": ("max_active_reservations_enabled", "محافظ ضدقفل انبار (سقف رزرو باز هم‌زمان)"),
+            "rate_lim": ("bot_rate_limit_enabled", "ضداسپم نرخ کلیک و پیام کاربران"),
+            "sales_pause": ("sales_paused_enabled", "توقف اضطراری ثبت سفارش و شارژ جدید"),
+            "maint_mode": ("maintenance_mode_enabled", "حالت تعمیرات کامل ربات"),
             "csv_export": ("web_csv_export_enabled", "خروجی CSV حسابداری در پنل وب"),
         }
         if key in sf_map:

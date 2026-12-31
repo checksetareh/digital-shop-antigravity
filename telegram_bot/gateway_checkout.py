@@ -25,6 +25,7 @@ from orders.gateways import (
 )
 from orders.models import Order, PaymentAttempt, WalletTopUp
 from orders.phone_verification import PhoneVerificationRequired
+from orders.security_guards import ActiveReservationsCapReached
 from orders.services import get_or_update_customer
 from orders.vip import AutomaticVipQuote
 from orders.wallet_topups import (
@@ -158,6 +159,23 @@ def attach_gateway_options(
     return replace(menu, markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
+def _render_reservation_cap_notice(exc: ActiveReservationsCapReached, back_callback: str) -> CatalogMenu:
+    from . import admin_security
+
+    title = "⏳ سقف سفارش‌های باز هم‌زمان تکمیل است"
+    rows = [
+        [
+            InlineKeyboardButton(
+                text="⏳ مشاهده و لغو سفارش‌های ناتمام قبلی من",
+                callback_data=admin_security.BUYER_VIEW_OPEN_RES,
+            )
+        ],
+        [_button("↩️ بازگشت", back_callback or HOME), _button(HOME_LABEL, HOME)],
+    ]
+    bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+    return CatalogMenu(_message(title, " ".join(exc.messages)), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+
+
 def _render_toman_invoice_menu(order: Order, attempt: PaymentAttempt, url: str, back_callback: str) -> CatalogMenu:
     title = "💳 پرداخت آنلاین سفارش"
     details = [
@@ -258,6 +276,8 @@ def prepare_toman_checkout_sync(
             resume_callback=locals().get("back_cb", HOME),
             reason_text=" ".join(exc.messages),
         )
+    except ActiveReservationsCapReached as exc:
+        return _render_reservation_cap_notice(exc, locals().get("back_cb", HOME))
     except ValidationError as exc:
         return render_zibal_notice(" ".join(exc.messages), HOME)
     except ImproperlyConfigured:
@@ -350,6 +370,8 @@ def prepare_stars_checkout_sync(
             resume_callback=locals().get("back_cb", HOME),
             reason_text=" ".join(exc.messages),
         )
+    except ActiveReservationsCapReached as exc:
+        return _render_reservation_cap_notice(exc, locals().get("back_cb", HOME))
     except ValidationError as exc:
         return render_zibal_notice(" ".join(exc.messages), HOME)
     finally:

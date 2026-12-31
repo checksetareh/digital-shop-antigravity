@@ -23,14 +23,29 @@ class Customer(models.Model):
         DIAMOND = "diamond", "💎 سطح الماسی (تنظیم دستی)"
         PARTNER = "partner", "🤝 همکار / نماینده ویژه"
 
+    class BotAdminRole(models.TextChoices):
+        FULL_ADMIN = "full_admin", "👑 مدیر کامل ربات (همهٔ بخش‌ها)"
+        OPS_ALL = "ops_all", "👨‍💻 اپراتور عملیات روزانه (تیکت + سفارش دستی + تأیید کارت‌به‌کارت)"
+        SUPPORT_OP = "support_op", "🎧 پشتیبان تیکت، گارانتی و سفارش‌های تحویل دستی"
+        C2C_OP = "c2c_op", "💳 اپراتور تأیید رسیدهای کارت‌به‌کارت"
+        STOCK_MGR = "stock_mgr", "📦 مسئول انبار، محصولات و قیمت‌ها"
+
     telegram_id = models.BigIntegerField("شناسهٔ تلگرام", unique=True)
     display_name = models.CharField("نام نمایشی", max_length=256)
     username = models.CharField("نام کاربری تلگرام", max_length=64, blank=True)
     is_bot_admin = models.BooleanField(
-        "مدیر پنل ربات در تلگرام",
+        "مدیر / اپراتور پنل ربات در تلگرام",
         default=False,
         db_default=False,
-        help_text="با فعال‌سازی، این کاربر می‌تواند با فرمان /admin در تلگرام درگاه‌های پرداخت را روشن یا خاموش کند.",
+        help_text="با فعال‌سازی، این کاربر طبق نقش انتخاب‌شده در فیلد زیر به بخش‌های مجاز پنل /admin داخل ربات دسترسی خواهد داشت.",
+    )
+    bot_admin_role = models.CharField(
+        "نقش مدیریتی / اپراتوری داخل ربات",
+        max_length=20,
+        choices=BotAdminRole,
+        default=BotAdminRole.FULL_ADMIN,
+        db_default="full_admin",
+        help_text="تفکیک دقیق سطح دسترسی داخل ربات تلگرام (مثلاً پشتیبان تیکت یا اپراتور کارت‌به‌کارت بدون دسترسی به گزارش مالی و بکاپ).",
     )
     is_banned = models.BooleanField(
         "مسدودشده (Ban)",
@@ -141,6 +156,12 @@ class Customer(models.Model):
                     manual_vip_tier__in=["auto", "none", "bronze", "silver", "gold", "diamond", "partner"]
                 ),
                 name="orders_customer_vip_tier_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    bot_admin_role__in=["full_admin", "ops_all", "support_op", "c2c_op", "stock_mgr"]
+                ),
+                name="orders_customer_bot_role_valid",
             ),
             models.CheckConstraint(
                 condition=(

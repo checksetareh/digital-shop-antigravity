@@ -318,10 +318,10 @@ class ProductAdmin(CatalogAdmin):
     ordering = ("sort_order", "pk")
     prepopulated_fields = {"slug": ("name",)}
     autocomplete_fields = ("category",)
-    readonly_fields = ("banner_preview", "created_at", "updated_at")
+    readonly_fields = ("banner_preview", "telegram_deep_link_display", "created_at", "updated_at")
     fieldsets = (
         ("اطلاعات اصلی محصول", {
-            "fields": ("category", "name", "slug", "description", "is_active", "sort_order"),
+            "fields": ("category", "name", "slug", "description", "is_active", "sort_order", "telegram_deep_link_display"),
         }),
         ("تصویر / بنر اختصاصی محصول در ویترین ربات (اختیاری)", {
             "fields": ("banner_preview", "banner_image", "banner_url", "clear_telegram_banner"),
@@ -352,6 +352,16 @@ class ProductAdmin(CatalogAdmin):
                 name="catalog_product_banner_preview",
             ),
         ] + super().get_urls()
+
+    @admin.display(description="لینک مستقیم خرید در ربات تلگرام")
+    def telegram_deep_link_display(self, obj):
+        if not obj or not obj.pk:
+            return "پس از ذخیرهٔ محصول ساخته می‌شود"
+        uname = (settings.TELEGRAM_BOT_USERNAME or "").strip().lstrip("@")
+        if uname:
+            url = f"https://t.me/{uname}?start=prod_{obj.pk}"
+            return format_html('<code style="user-select: all;">{}</code>', url)
+        return format_html('<code>/start prod_{}</code> (برای لینک کامل، TELEGRAM_BOT_USERNAME را در تنظیمات ثبت کنید)', obj.pk)
 
     @admin.display(description="بنر / قوانین")
     def media_and_terms_badge(self, obj):
@@ -501,10 +511,22 @@ class ProductPlanAdmin(CatalogAdmin):
         "activation_guide",
         "is_active",
         "sort_order",
+        "telegram_deep_link_display",
         "created_at",
         "updated_at",
     )
+    readonly_fields = ("telegram_deep_link_display", "created_at", "updated_at")
     actions = ("archive_selected", "restore_selected")
+
+    @admin.display(description="لینک مستقیم خرید این پلن در کانال/ربات")
+    def telegram_deep_link_display(self, obj):
+        if not obj or not obj.pk:
+            return "پس از ذخیرهٔ پلن ساخته می‌شود"
+        uname = (settings.TELEGRAM_BOT_USERNAME or "").strip().lstrip("@")
+        if uname:
+            url = f"https://t.me/{uname}?start=plan_{obj.pk}"
+            return format_html('<code style="user-select: all;">{}</code>', url)
+        return format_html('<code>/start plan_{}</code> (برای لینک کامل، TELEGRAM_BOT_USERNAME را در تنظیمات ثبت کنید)', obj.pk)
 
     @admin.display(description="روش تحویل", ordering="manual_fulfillment")
     def fulfillment_mode_label(self, obj):
@@ -803,6 +825,8 @@ class StorefrontSettingsAdminForm(forms.ModelForm):
             "bulk_max_quantity",
             "renewal_days_before",
             "renewal_discount_percent",
+            "max_active_reservations_per_customer",
+            "bot_rate_limit_per_window",
         ):
             if optional_field in self.fields:
                 self.fields[optional_field].required = False
@@ -831,6 +855,22 @@ class StorefrontSettingsAdminForm(forms.ModelForm):
             return 0
         return val
 
+    def clean_max_active_reservations_per_customer(self):
+        val = self.cleaned_data.get("max_active_reservations_per_customer")
+        if val in (None, ""):
+            if self.instance and self.instance.pk and self.instance.max_active_reservations_per_customer:
+                return self.instance.max_active_reservations_per_customer
+            return 3
+        return val
+
+    def clean_bot_rate_limit_per_window(self):
+        val = self.cleaned_data.get("bot_rate_limit_per_window")
+        if val in (None, ""):
+            if self.instance and self.instance.pk and self.instance.bot_rate_limit_per_window:
+                return self.instance.bot_rate_limit_per_window
+            return 20
+        return val
+
 
 @admin.register(StorefrontSettings)
 class StorefrontSettingsAdmin(admin.ModelAdmin):
@@ -854,10 +894,26 @@ class StorefrontSettingsAdmin(admin.ModelAdmin):
                 "persistent_menu_show_purchases",
                 "persistent_menu_show_admin_shortcut",
                 "telegram_commands_menu_enabled",
+                "deep_linking_enabled",
+                "inline_mode_enabled",
             ),
             "description": (
-                "کنترل نمایش نوار دکمه‌های ثابت پایین صفحهٔ گفت‌وگو و فهرست دستورات دکمهٔ آبی Menu تلگرام. "
-                "هر زمان تمایل داشتید می‌توانید هر یک را با یک کلیک روشن یا خاموش کنید."
+                "کنترل نمایش نوار دکمه‌های ثابت پایین صفحهٔ گفت‌وگو، فهرست دستورات دکمهٔ آبی Menu، لینک‌های مستقیم کانال و اشتراک‌گذاری اینلاین."
+            ),
+        }),
+        ("امنیت عملیاتی، ضدقفل انبار، ضداسپم و حالت تعمیرات / توقف فروش", {
+            "fields": (
+                "maintenance_mode_enabled",
+                "maintenance_message",
+                "sales_paused_enabled",
+                "sales_pause_message",
+                "max_active_reservations_enabled",
+                "max_active_reservations_per_customer",
+                "bot_rate_limit_enabled",
+                "bot_rate_limit_per_window",
+            ),
+            "description": (
+                "کنترل فوری توقف موقت فروش یا حالت تعمیرات با پیام اختصاصی، جلوگیری از قفل‌کردن موجودی انبار با سقف رزرو هم‌زمان و محدودیت نرخ درخواست ضداسپم."
             ),
         }),
         ("یادآور خودکار انقضای اشتراک و تمدید یک‌کلیکه", {

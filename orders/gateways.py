@@ -584,11 +584,13 @@ def start_toman_gateway_checkout(
     """Reserve 1..N units and issue a Toman web payment link using random Zibal/Zarinpal switching + failover."""
     from .phone_verification import assert_customer_phone_verified_for_payment, estimate_plan_payable_toman
     from .reservations import clean_order_quantity, validate_pre_purchase_terms_acceptance
+    from .security_guards import assert_new_sales_allowed
     from .vip import assert_customer_not_banned, evaluate_automatic_vip_discount
 
     qty = clean_order_quantity(quantity)
     fresh_customer = Customer.objects.get(pk=customer.pk)
     assert_customer_not_banned(fresh_customer)
+    assert_new_sales_allowed()
 
     cfg = get_gateway_runtime_config()
     ordered_adapters = choose_toman_adapter_order(cfg, selector=selector)
@@ -789,11 +791,13 @@ def start_stars_checkout(
     """Reserve 1..N units and create a pending Telegram Stars (XTR) invoice attempt."""
     from .phone_verification import assert_customer_phone_verified_for_payment, estimate_plan_payable_toman
     from .reservations import clean_order_quantity, validate_pre_purchase_terms_acceptance
+    from .security_guards import assert_new_sales_allowed
     from .vip import assert_customer_not_banned, evaluate_automatic_vip_discount
 
     qty = clean_order_quantity(quantity)
     fresh_customer = Customer.objects.get(pk=customer.pk)
     assert_customer_not_banned(fresh_customer)
+    assert_new_sales_allowed()
 
     cfg = get_gateway_runtime_config()
     if not cfg.stars_enabled:

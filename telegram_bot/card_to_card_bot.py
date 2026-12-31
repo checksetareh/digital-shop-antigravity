@@ -31,8 +31,15 @@ from orders.card_to_card import (
     toggle_destination_bank_card,
     update_destination_card_daily_limit,
 )
+from orders.bot_permissions import (
+    ROLE_PERMISSION_DENIED_NOTICE,
+    SCOPE_C2C_MANAGE_CARDS,
+    SCOPE_C2C_REVIEW,
+    has_bot_permission,
+)
 from orders.gateways import get_gateway_runtime_config, toggle_gateway_flag
 from orders.models import CardToCardSubmission, DestinationBankCard, Order
+from orders.security_guards import ActiveReservationsCapReached
 from orders.services import get_or_update_customer
 from orders.wallet import WalletDisabled
 from . import customer_input_checkout, discount_checkout, quantity_checkout
@@ -279,6 +286,21 @@ def prepare_order_c2c_checkout_sync(
             STATE_TTL,
         )
         return render_buyer_c2c_invoice(submission, back_callback=back_callback)
+    except ActiveReservationsCapReached as exc:
+        from . import admin_security
+
+        title = "⏳ سقف سفارش‌های باز هم‌زمان تکمیل است"
+        rows = [
+            [
+                InlineKeyboardButton(
+                    text="⏳ مشاهده و لغو سفارش‌های ناتمام قبلی من",
+                    callback_data=admin_security.BUYER_VIEW_OPEN_RES,
+                )
+            ],
+            [_button("↩️ بازگشت", back_callback or HOME), _button(HOME_LABEL, HOME)],
+        ]
+        bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+        return CatalogMenu(_message(title, " ".join(exc.messages)), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
     except ValidationError as exc:
         from orders.phone_verification import PhoneVerificationRequired
 
@@ -592,7 +614,7 @@ async def _load_operator_ids_async() -> list[int]:
     return await asyncio.to_thread(_query)
 
 
-def render_admin_c2c_hub(*, notice: str = "") -> CatalogMenu:
+def render_admin_c2c_hub(*, notice: str = "", can_manage_cards: bool = True) -> CatalogMenu:
     cfg = get_gateway_runtime_config()
     all_cards = list(cards_with_today_usage(DestinationBankCard.objects.filter(archived_at__isnull=True)).order_by("sort_order", "pk"))
     active_cards = [c for c in all_cards if c.is_active]
@@ -632,43 +654,46 @@ def render_admin_c2c_hub(*, notice: str = "") -> CatalogMenu:
                 callback_data=f"{QUEUE_LIST_PREFIX}1",
             )
         ],
-        [
-            InlineKeyboardButton(
-                text=(
-                    "🟢 کارت‌به‌کارت: فعال (لمس برای غیرفعال‌سازی)"
-                    if cfg.card_to_card_enabled
-                    else "🔴 کارت‌به‌کارت: غیرفعال (لمس برای فعال‌سازی)"
-                ),
-                callback_data=TOGGLE_C2C,
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text=f"🔀 تغییر شیوهٔ چرخش ({_shorten(rot_lbl, 30)})",
-                callback_data=CYCLE_ROTATION,
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text=f"🏦 مدیریت شماره‌کارت‌های مقصد ({_number(len(all_cards))})",
-                callback_data=CARDS_LIST,
-            ),
-            InlineKeyboardButton(
-                text="➕ افزودن کارت جدید",
-                callback_data=CARD_ADD_ASK,
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                text="📝 ویرایش متن راهنمای مشتری",
-                callback_data=ASK_INSTRUCTIONS,
-            )
-        ],
-        [
-            InlineKeyboardButton(text="↩️ پنل مدیریت اصلی", callback_data="catalog:adm:open"),
-            _button(HOME_LABEL, HOME),
-        ],
     ]
+    if can_manage_cards:
+        rows.extend([
+            [
+                InlineKeyboardButton(
+                    text=(
+                        "🟢 کارت‌به‌کارت: فعال (لمس برای غیرفعال‌سازی)"
+                        if cfg.card_to_card_enabled
+                        else "🔴 کارت‌به‌کارت: غیرفعال (لمس برای فعال‌سازی)"
+                    ),
+                    callback_data=TOGGLE_C2C,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🔀 تغییر شیوهٔ چرخش ({_shorten(rot_lbl, 30)})",
+                    callback_data=CYCLE_ROTATION,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🏦 مدیریت شماره‌کارت‌های مقصد ({_number(len(all_cards))})",
+                    callback_data=CARDS_LIST,
+                ),
+                InlineKeyboardButton(
+                    text="➕ افزودن کارت جدید",
+                    callback_data=CARD_ADD_ASK,
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📝 ویرایش متن راهنمای مشتری",
+                    callback_data=ASK_INSTRUCTIONS,
+                )
+            ],
+        ])
+    rows.append([
+        InlineKeyboardButton(text="↩️ پنل مدیریت اصلی", callback_data="catalog:adm:open"),
+        _button(HOME_LABEL, HOME),
+    ])
     bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
     return CatalogMenu(_message(title, notice, "\n".join(summary_lines)), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
 
@@ -830,9 +855,23 @@ def handle_admin_c2c_callback_sync(
 ) -> dict:
     """Execute admin C2C callback in DB thread; return action dict describing menu, photo_to_send, and worker flushes."""
     try:
+        if not has_bot_permission(telegram_id, SCOPE_C2C_REVIEW):
+            return {"toast": ROLE_PERMISSION_DENIED_NOTICE, "alert": True}
+        can_manage_cards = has_bot_permission(telegram_id, SCOPE_C2C_MANAGE_CARDS)
+
         if data == OPEN_C2C_HUB:
             clear_pending_admin_input(bot_id, chat_id)
-            return {"menu": render_admin_c2c_hub()}
+            return {"menu": render_admin_c2c_hub(can_manage_cards=can_manage_cards)}
+
+        if data in (TOGGLE_C2C, CYCLE_ROTATION, ASK_INSTRUCTIONS, CARDS_LIST, CARD_ADD_ASK) or data.startswith((
+            CARD_VIEW_PREFIX,
+            CARD_TOGGLE_PREFIX,
+            CARD_LIMIT_ASK_PREFIX,
+            CARD_ARCHIVE_PREFIX,
+            CARD_RESTORE_PREFIX,
+        )):
+            if not can_manage_cards:
+                return {"toast": ROLE_PERMISSION_DENIED_NOTICE, "alert": True}
 
         if data == TOGGLE_C2C:
             clear_pending_admin_input(bot_id, chat_id)
@@ -994,7 +1033,7 @@ def handle_admin_c2c_callback_sync(
                 )
             }
 
-        return {"menu": render_admin_c2c_hub()}
+        return {"menu": render_admin_c2c_hub(can_manage_cards=can_manage_cards)}
     except ValidationError as exc:
         return {"toast": " ".join(exc.messages), "alert": True}
     finally:
@@ -1012,6 +1051,16 @@ def apply_typed_admin_c2c_input_sync(
     """Process admin typed input for adding cards, setting daily limit, instructions, or rejection reason."""
     mode, target_msg_id, extra_id, source_photo_msg_id = pending_state
     try:
+        can_manage_cards = has_bot_permission(telegram_id, SCOPE_C2C_MANAGE_CARDS)
+        if mode in ("instructions", "card_limit", "add_card") and not can_manage_cards:
+            clear_pending_admin_input(bot_id, chat_id)
+            return {
+                "target_msg_id": target_msg_id,
+                "menu": render_admin_c2c_hub(
+                    notice=ROLE_PERMISSION_DENIED_NOTICE,
+                    can_manage_cards=False,
+                ),
+            }
         if mode == "instructions":
             set_card_to_card_instructions(raw_text)
             clear_pending_admin_input(bot_id, chat_id)

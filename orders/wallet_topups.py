@@ -39,6 +39,7 @@ from .gateways import (
 from .alerts import enqueue_wallet_topup_alert
 from .models import CreditEntry, Customer, DestinationBankCard, PaymentAttempt, PaymentGatewaySettings, WalletTopUp
 from .payment_adapters import CreationRejected, CreationUncertain, quote_amount
+from .security_guards import assert_new_sales_allowed
 from .wallet import WalletDisabled, confirmed_toman_balance
 
 
@@ -284,8 +285,10 @@ def start_toman_wallet_topup(
 
     fresh_customer = Customer.objects.get(pk=customer.pk)
     assert_customer_not_banned(fresh_customer)
+    storefront_cfg = get_storefront_config()
+    assert_new_sales_allowed(storefront_cfg=storefront_cfg)
 
-    if not get_storefront_config().store_credit_enabled:
+    if not storefront_cfg.store_credit_enabled:
         raise WalletDisabled()
     credit_amount = clean_topup_toman_amount(amount)
     cfg = get_gateway_runtime_config()
@@ -702,8 +705,10 @@ def start_stars_wallet_topup(
 
     fresh_customer = Customer.objects.get(pk=customer.pk)
     assert_customer_not_banned(fresh_customer)
+    storefront_cfg = get_storefront_config()
+    assert_new_sales_allowed(storefront_cfg=storefront_cfg)
 
-    if not get_storefront_config().store_credit_enabled:
+    if not storefront_cfg.store_credit_enabled:
         raise WalletDisabled()
     credit_amount = clean_topup_toman_amount(amount)
     cfg = get_gateway_runtime_config()

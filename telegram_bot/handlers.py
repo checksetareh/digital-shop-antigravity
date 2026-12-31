@@ -18,6 +18,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQuery,
     Message,
     MessageEntity,
     PreCheckoutQuery,
@@ -31,9 +32,21 @@ from django.core.cache import cache
 from django.db import close_old_connections, connections
 
 from config.operations import logger, observe
-from catalog.selectors import normalize_product_search
+from catalog.selectors import get_storefront_config, normalize_product_search
+from orders.bot_permissions import (
+    ROLE_PERMISSION_DENIED_NOTICE,
+    SCOPE_ANY_STAFF,
+    SCOPE_C2C_REVIEW,
+    SCOPE_COUPONS,
+    SCOPE_MANUAL_FULFILL,
+    SCOPE_STOCK,
+    SCOPE_SUPER,
+    SCOPE_TICKETS,
+    has_bot_permission,
+)
 from orders.delivery import request_redelivery
-from orders.loyalty import bind_customer_referrer_from_start, parse_start_referral_code
+from orders.loyalty import bind_customer_referrer_from_start
+from orders.security_guards import check_bot_user_rate_limit
 from orders.services import get_credit_balance, get_or_update_customer
 from orders.vip import get_customer_ban_notice_by_telegram_id
 
@@ -51,6 +64,7 @@ from . import (
     admin_joins,
     admin_manual_orders,
     admin_panel,
+    admin_security,
     admin_stock_catalog,
     admin_suppliers,
     admin_users_vip,
@@ -59,6 +73,7 @@ from . import (
     broadcast_worker,
     card_to_card_bot,
     customer_input_checkout,
+    deep_links,
     delivery_worker,
     discount_checkout,
     forced_join,
@@ -236,41 +251,51 @@ def _read_menu(
     try:
         if search is not None:
             return search_results(*search)
+        if data == "__bot_security_command__" and owner is not None:
+            if not has_bot_permission(owner.id, SCOPE_SUPER):
+                return None
+            return admin_security.render_admin_security_hub()
+        if data == "__bot_operators_command__" and owner is not None:
+            if not has_bot_permission(owner.id, SCOPE_SUPER):
+                return None
+            return admin_security.render_admin_operators_hub(viewer_telegram_id=owner.id)
         if data == "__bot_stock_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_STOCK):
                 return None
             return admin_stock_catalog.render_admin_stock_hub()
         if data == "__bot_coupons_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_COUPONS):
                 return None
             return admin_stock_catalog.render_admin_coupons_hub()
         if data == "__bot_phone_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_SUPER):
                 return None
             return phone_verification_bot.render_admin_phone_verification_hub()
         if data == "__bot_features_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_SUPER):
                 return None
             return admin_features.render_admin_features_hub()
         if data == "__bot_renewals_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_SUPER):
                 return None
             return renewals_bot.render_admin_renewals_hub()
         if data == "__bot_backup_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_SUPER):
                 return None
             return admin_features.render_admin_backup_hub(include_live_health=True)
         if data == "__bot_cards_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_C2C_REVIEW):
                 return None
-            return card_to_card_bot.render_admin_c2c_hub()
+            return card_to_card_bot.render_admin_c2c_hub(
+                can_manage_cards=has_bot_permission(owner.id, SCOPE_SUPER)
+            )
         if data == "__bot_bulk_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_STOCK):
                 return None
             return admin_bulk.render_admin_bulk_hub()
         if admin_bulk_input_args is not None:
             raw_text, pending_state, user, bot_id, chat_id = admin_bulk_input_args
-            if not admin_panel.is_authorized_bot_admin(user.id):
+            if not has_bot_permission(user.id, SCOPE_STOCK):
                 admin_bulk.clear_pending_input(bot_id, chat_id)
                 return None
             return admin_bulk.apply_typed_admin_bulk_input(
@@ -280,16 +305,16 @@ def _read_menu(
                 chat_id=chat_id,
             )
         if data == "__bot_vip_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_SUPER):
                 return None
             return admin_users_vip.render_vip_settings_hub()
         if data == "__bot_users_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_SUPER):
                 return None
             return admin_users_vip.render_users_admin_hub()
         if admin_users_vip_input_args is not None:
             raw_text, pending_state, user, bot_id, chat_id = admin_users_vip_input_args
-            if not admin_panel.is_authorized_bot_admin(user.id):
+            if not has_bot_permission(user.id, SCOPE_SUPER):
                 admin_users_vip.clear_pending_input(bot_id, chat_id)
                 return None
             return admin_users_vip.apply_typed_admin_users_vip_input(
@@ -299,36 +324,38 @@ def _read_menu(
                 chat_id=chat_id,
             )
         if data == "__bot_admin_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not admin_panel.is_authorized_bot_admin(owner.id, scope=SCOPE_ANY_STAFF):
                 return None
-            return admin_panel.render_bot_admin_panel()
+            return admin_panel.render_bot_admin_panel(viewer_telegram_id=owner.id)
         if data == "__bot_alerts_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_SUPER):
                 return None
             return admin_alerts.render_admin_alerts_panel()
         if data == "__bot_joins_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_SUPER):
                 return None
             return admin_joins.render_admin_joins_panel()
         if data == "__bot_loyalty_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_SUPER):
                 return None
             return loyalty_bot.render_admin_loyalty_panel()
         if data == "__bot_broadcast_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_SUPER):
                 return None
             return admin_broadcast.render_admin_broadcast_hub()
         if data == "__bot_manual_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_MANUAL_FULFILL):
                 return None
-            return admin_manual_orders.render_manual_admin_hub()
+            return admin_manual_orders.render_manual_admin_hub(
+                can_create_plans=has_bot_permission(owner.id, SCOPE_STOCK)
+            )
         if data == "__bot_suppliers_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_STOCK):
                 return None
             return admin_suppliers.render_suppliers_hub()
         if admin_supplier_input_args is not None:
             raw_text, pending_state, user, bot_id, chat_id = admin_supplier_input_args
-            if not admin_panel.is_authorized_bot_admin(user.id):
+            if not has_bot_permission(user.id, SCOPE_STOCK):
                 admin_suppliers.clear_all_state(bot_id, chat_id)
                 return None
             return admin_suppliers.apply_typed_admin_supplier_input(
@@ -339,7 +366,9 @@ def _read_menu(
             )
         if admin_manual_input_args is not None:
             raw_text, pending_state, user, bot_id, chat_id = admin_manual_input_args
-            if not admin_panel.is_authorized_bot_admin(user.id):
+            mode_str = str(pending_state[0])
+            req_scope = SCOPE_MANUAL_FULFILL if mode_str.startswith(("deliver:", "refund:")) else SCOPE_STOCK
+            if not has_bot_permission(user.id, req_scope):
                 admin_manual_orders.clear_all_state(bot_id, chat_id)
                 return None
             return admin_manual_orders.apply_typed_admin_manual_input(
@@ -350,7 +379,7 @@ def _read_menu(
             )
         if admin_loyalty_input_args is not None:
             raw_text, pending_state, user, bot_id, chat_id = admin_loyalty_input_args
-            if not admin_panel.is_authorized_bot_admin(user.id):
+            if not has_bot_permission(user.id, SCOPE_SUPER):
                 loyalty_bot.clear_pending_input(bot_id, chat_id)
                 return None
             return loyalty_bot.apply_typed_admin_loyalty_input(
@@ -361,7 +390,7 @@ def _read_menu(
             )
         if admin_broadcast_input_args is not None:
             raw_text, pending_state, user, bot_id, chat_id = admin_broadcast_input_args
-            if not admin_panel.is_authorized_bot_admin(user.id):
+            if not has_bot_permission(user.id, SCOPE_SUPER):
                 admin_broadcast.clear_all_state(bot_id, chat_id)
                 return None
             return admin_broadcast.apply_typed_admin_broadcast_input(
@@ -372,13 +401,13 @@ def _read_menu(
             )
         if data == "__bot_joins_diag__" and wallet_context is not None:
             user, bot_id, _msg_id, diag_notice = wallet_context
-            if not admin_panel.is_authorized_bot_admin(user.id):
+            if not has_bot_permission(user.id, SCOPE_SUPER):
                 return None
             admin_joins.clear_pending_input(bot_id, user.id)
             return admin_joins.render_admin_joins_panel(notice=diag_notice)
         if admin_join_input_args is not None:
             raw_text, pending_state, user, bot_id, chat_id = admin_join_input_args
-            if not admin_panel.is_authorized_bot_admin(user.id):
+            if not has_bot_permission(user.id, SCOPE_SUPER):
                 admin_joins.clear_pending_input(bot_id, chat_id)
                 return None
             return admin_joins.apply_typed_admin_join_input(
@@ -389,7 +418,7 @@ def _read_menu(
             )
         if data == "__bind_group_alerts__" and wallet_context is not None:
             user, _, _, target_meta = wallet_context
-            if not admin_panel.is_authorized_bot_admin(user.id):
+            if not has_bot_permission(user.id, SCOPE_SUPER):
                 return None
             group_chat_id, group_title = target_meta
             return admin_alerts.bind_group_from_command_sync(
@@ -397,7 +426,7 @@ def _read_menu(
             )
         if admin_alert_input_args is not None:
             raw_text, pending_state, user, bot_id, chat_id = admin_alert_input_args
-            if not admin_panel.is_authorized_bot_admin(user.id):
+            if not has_bot_permission(user.id, SCOPE_SUPER):
                 admin_alerts.clear_pending_input(bot_id, chat_id)
                 return None
             return admin_alerts.apply_typed_admin_alert_input(
@@ -407,11 +436,11 @@ def _read_menu(
                 chat_id=chat_id,
             )
         if data == "__bot_report_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_SUPER):
                 return None
             return admin_panel.render_bot_financial_report("30d")
         if data == "__bot_tickets_command__" and owner is not None:
-            if not admin_panel.is_authorized_bot_admin(owner.id):
+            if not has_bot_permission(owner.id, SCOPE_TICKETS):
                 return None
             return support_tickets.render_admin_tickets_list(filter_mode="open", page_num=1)
         if data == "__support_command__" and owner is not None:
@@ -453,8 +482,11 @@ def _read_menu(
                 user=user,
                 bot_id=bot_id,
                 chat_id=chat_id,
-                is_admin=admin_panel.is_authorized_bot_admin(user.id),
+                is_admin=has_bot_permission(user.id, SCOPE_TICKETS),
             )
+        if data.startswith(admin_security.BUYER_OPEN_RES_PREFIX) and wallet_context is not None:
+            user, _bot_id, _message_id, _ = wallet_context
+            return admin_security.handle_buyer_open_reservations_callback(data, user=user)
         if data.startswith(support_tickets.PREFIX) and wallet_context is not None:
             user, bot_id, message_id, _ = wallet_context
             return support_tickets.handle_customer_ticket_callback(
@@ -755,6 +787,9 @@ async def _observe_handler(handler, event, data):
         admin_stock_document_input,
         admin_stock_photo_input,
         admin_phone_text_input,
+        security_admin_command,
+        operators_admin_command,
+        admin_security_text_input,
     ):
         operation = "bot.admin"
     elif data["handler"].callback is handle_successful_payment:
@@ -792,6 +827,7 @@ async def _observe_handler(handler, event, data):
             quantity_checkout.PREFIX,
             terms_checkout.PREFIX,
             waitlist_bot.PREFIX,
+            admin_security.BUYER_OPEN_RES_PREFIX,
         )):
             operation = "bot.selection"
         elif callback.startswith(wallet_checkout.PREFIX):
@@ -802,6 +838,110 @@ async def _observe_handler(handler, event, data):
             operation = "bot.selection"
         else:
             operation = "bot.catalog"
+    if isinstance(event, Message):
+        if _own_private_chat(event, event.from_user) and not getattr(event, "successful_payment", None):
+            is_staff_cmd = bool(
+                event.text
+                and (
+                    event.text.strip() == bot_commands.BTN_ADMIN
+                    or event.text.strip().split()[0].lower().split("@")[0]
+                    in {
+                        "/admin",
+                        "/panel",
+                        "/security",
+                        "/maintenance",
+                        "/operators",
+                        "/features",
+                        "/ux",
+                        "/stock",
+                        "/catalog",
+                        "/coupons",
+                        "/discounts",
+                        "/cards",
+                        "/c2c",
+                        "/tickets",
+                        "/manual",
+                        "/suppliers",
+                        "/resell",
+                        "/bulk",
+                        "/report",
+                        "/stats",
+                        "/backup",
+                        "/renewals",
+                        "/vip",
+                        "/users",
+                        "/broadcast",
+                        "/alerts",
+                        "/joins",
+                        "/channels",
+                        "/loyalty",
+                        "/phone",
+                        "/antifraud",
+                    }
+                )
+            )
+            allowed, retry_after, maint_menu = await asyncio.to_thread(
+                _evaluate_front_door_guards_sync,
+                bot_id=event.bot.id,
+                telegram_id=event.from_user.id,
+                check_maintenance=not is_staff_cmd,
+            )
+            if not allowed:
+                await event.answer(
+                    f"⏳ تعداد درخواست‌های شما بیش از حد مجاز است. لطفاً {retry_after} ثانیه صبر کنید.",
+                    parse_mode=None,
+                )
+                return None
+            if maint_menu is not None:
+                _clear_all_pending_inputs(event)
+                await event.answer(
+                    maint_menu.text,
+                    entities=maint_menu.entities,
+                    reply_markup=maint_menu.markup,
+                    parse_mode=None,
+                )
+                return None
+    elif isinstance(event, CallbackQuery):
+        cb_data = event.data or ""
+        skip_maint = cb_data.startswith(
+            (
+                admin_panel.PREFIX,
+                card_to_card_bot.ADMIN_C2C_PREFIX,
+                gateway_checkout.CHECK_PREFIX,
+                wallet_topup.CHECK_PREFIX,
+                card_to_card_bot.C2C_CHECK_PREFIX,
+                zibal_checkout.PREFIX,
+            )
+        )
+        allowed, retry_after, maint_menu = await asyncio.to_thread(
+            _evaluate_front_door_guards_sync,
+            bot_id=event.bot.id,
+            telegram_id=event.from_user.id,
+            check_maintenance=not skip_maint,
+        )
+        if not allowed:
+            await _safe_answer_callback(
+                event,
+                text=f"⏳ لطفاً کمی آهسته‌تر کلیک کنید ({retry_after} ثانیه صبر نمایید).",
+                show_alert=True,
+            )
+            return None
+        if maint_menu is not None:
+            if isinstance(event.message, Message) and _own_private_chat(event.message, event.from_user):
+                _clear_all_pending_inputs_for_chat(event.bot.id, event.message.chat.id)
+                await _safe_answer_callback(
+                    event,
+                    text="🛠️ فروشگاه موقتاً در حالت بروزرسانی و تعمیرات است.",
+                    show_alert=True,
+                )
+                await _edit_menu(event.bot, event.message.chat.id, event.message.message_id, maint_menu)
+            else:
+                await _safe_answer_callback(
+                    event,
+                    text="🛠️ فروشگاه موقتاً در حالت بروزرسانی و تعمیرات است.",
+                    show_alert=True,
+                )
+            return None
     with observe(operation):
         return await handler(event, data)
 
@@ -828,6 +968,7 @@ def _clear_all_pending_inputs_for_chat(bot_id: int, chat_id: int) -> None:
     phone_verification_bot.clear_pending_admin_phone_input(bot_id, chat_id)
     renewals_bot.clear_pending_admin_renewal_input(bot_id, chat_id)
     admin_features.clear_pending_admin_backup_input(bot_id, chat_id)
+    admin_security.clear_pending_admin_security_input(bot_id, chat_id)
 
 
 def _clear_all_pending_inputs(message: Message) -> None:
@@ -841,17 +982,34 @@ def _run_db_thread_clean(fn, *args, **kwargs):
         connections.close_all()
 
 
-def _check_is_bot_admin_sync(telegram_id: int) -> bool:
+def _check_is_bot_admin_sync(telegram_id: int, scope: str = SCOPE_ANY_STAFF) -> bool:
     try:
-        return admin_panel.is_authorized_bot_admin(telegram_id)
+        return admin_panel.is_authorized_bot_admin(telegram_id, scope=scope)
     finally:
         connections.close_all()
 
 
-async def _is_bot_admin_async(telegram_id: int) -> bool:
+async def _is_bot_admin_async(telegram_id: int, *, scope: str = SCOPE_ANY_STAFF) -> bool:
     if telegram_id in settings.BOT_ADMIN_IDS:
         return True
-    return await asyncio.to_thread(_check_is_bot_admin_sync, telegram_id)
+    return await asyncio.to_thread(_check_is_bot_admin_sync, telegram_id, scope)
+
+
+def _evaluate_front_door_guards_sync(*, bot_id: int, telegram_id: int, check_maintenance: bool) -> tuple[bool, int, CatalogMenu | None]:
+    """Check 10-second rate limit and maintenance mode in a single DB thread hop. Staff are always exempt."""
+    try:
+        cfg = get_storefront_config()
+        allowed, retry_after = check_bot_user_rate_limit(bot_id=bot_id, telegram_id=telegram_id, cfg=cfg)
+        if not allowed:
+            return False, retry_after, None
+        if check_maintenance and cfg.maintenance_mode_enabled and not has_bot_permission(telegram_id, SCOPE_ANY_STAFF):
+            return True, 0, admin_security.render_maintenance_gate_menu(
+                message_text=cfg.maintenance_message,
+                support_url=cfg.support_url,
+            )
+        return True, 0, None
+    finally:
+        connections.close_all()
 
 
 def _check_ban_notice_sync(telegram_id: int) -> str:
@@ -936,15 +1094,57 @@ def _persistent_kb_active_key(bot_id: int, chat_id: int) -> str:
     return f"store-persistent-kb:{bot_id}:{chat_id}"
 
 
+async def _send_catalog_menu_message(bot, chat_id: int, menu: CatalogMenu, *, user: User | None = None, summary_callback: str = ""):
+    """Send a CatalogMenu (either text or product banner photo), re-decorating if message_id-bound checkout buttons exist."""
+    target_photo = getattr(menu, "photo", None)
+    if target_photo is not None:
+        caption, cap_entities = _prepare_photo_caption(menu.text, menu.entities)
+        try:
+            photo_arg, was_local_upload = await _resolve_banner_photo_input(bot.id, target_photo)
+            sent = await bot.send_photo(
+                chat_id=chat_id,
+                photo=photo_arg,
+                caption=caption,
+                caption_entities=cap_entities,
+                reply_markup=menu.markup,
+                parse_mode=None,
+            )
+            if was_local_upload and getattr(sent, "photo", None):
+                cache.set(
+                    _uploaded_banner_fid_key(bot.id, target_photo.cache_token),
+                    sent.photo[-1].file_id,
+                    86400,
+                )
+            cache.set(_photo_msg_key(bot.id, chat_id, sent.message_id), target_photo.cache_token, PHOTO_STATE_TTL)
+            if user is not None and summary_callback and menu.selection is not None:
+                cache.set(gateway_checkout._back_key(bot.id, user.id, sent.message_id), summary_callback, 3600)
+                cache.set(wallet_checkout._back_key(bot.id, user.id, sent.message_id), summary_callback, 3600)
+            return sent
+        except (TelegramBadRequest, OSError):
+            logger.warning("event=bot.product_banner outcome=fallback_text product_id=%s", target_photo.product_id)
+
+    sent_txt = await bot.send_message(
+        chat_id=chat_id,
+        text=menu.text,
+        entities=menu.entities,
+        reply_markup=menu.markup,
+        parse_mode=None,
+    )
+    if user is not None and summary_callback and menu.selection is not None:
+        cache.set(gateway_checkout._back_key(bot.id, user.id, sent_txt.message_id), summary_callback, 3600)
+        cache.set(wallet_checkout._back_key(bot.id, user.id, sent_txt.message_id), summary_callback, 3600)
+    return sent_txt
+
+
 async def start(message: Message, menu_reader):
     owner = message.from_user if _own_private_chat(message, message.from_user) else None
+    dl = deep_links.parse_start_deep_link(message.text)
     if owner:
         if not await _enforce_not_banned_for_message(message):
             return
-        ref_code = parse_start_referral_code(message.text)
-        if ref_code:
-            await asyncio.to_thread(_bind_referrer_sync, owner, ref_code)
-        if not await _enforce_private_join_gate_for_message(message, resume_key="home"):
+        if dl.referral_code:
+            await asyncio.to_thread(_bind_referrer_sync, owner, dl.referral_code)
+        if not await _enforce_private_join_gate_for_message(message, resume_key=dl.forced_join_resume_key):
             return
         _clear_all_pending_inputs(message)
         kb = await asyncio.to_thread(_resolve_persistent_kb_for_start_sync, owner.id)
@@ -959,6 +1159,27 @@ async def start(message: Message, menu_reader):
                 reply_markup=ReplyKeyboardRemove(remove_keyboard=True),
                 parse_mode=None,
             )
+        if dl.target_kind != "home":
+            target_cb, fallback_notice = await asyncio.to_thread(
+                _run_db_thread_clean,
+                deep_links.resolve_deep_link_catalog_callback_sync,
+                dl,
+            )
+            if target_cb != HOME:
+                menu = await menu_reader(
+                    target_cb,
+                    wallet_context=(owner, message.bot.id, message.message_id, True),
+                )
+                await _send_catalog_menu_message(
+                    message.bot,
+                    message.chat.id,
+                    menu,
+                    user=owner,
+                    summary_callback=target_cb,
+                )
+                return
+            if fallback_notice:
+                await message.answer(fallback_notice, parse_mode=None)
     menu = await menu_reader(HOME, owner=owner)
     await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
 
@@ -1207,6 +1428,47 @@ async def backup_admin_command(message: Message, menu_reader):
         await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
         return
     await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
+async def security_admin_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    _clear_all_pending_inputs(message)
+    menu = await menu_reader("__bot_security_command__", owner=message.from_user)
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
+async def operators_admin_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    _clear_all_pending_inputs(message)
+    menu = await menu_reader("__bot_operators_command__", owner=message.from_user)
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
+async def inline_catalog_search_handler(inline_query: InlineQuery):
+    with observe("bot.inline_query"):
+        bot_uname = await _resolve_bot_username(inline_query.bot)
+        sender_id = inline_query.from_user.id if inline_query.from_user else None
+        results = await asyncio.to_thread(
+            _run_db_thread_clean,
+            deep_links.build_inline_query_results_sync,
+            raw_query=inline_query.query or "",
+            sender_telegram_id=sender_id,
+            bot_username=bot_uname,
+            limit=20,
+        )
+        await inline_query.answer(
+            results=results,
+            cache_time=5,
+            is_personal=True,
+        )
 
 
 async def persistent_menu_button_handler(message: Message, menu_reader):
@@ -1754,9 +2016,9 @@ async def pending_admin_c2c_input(message: Message):
 
 
 async def admin_c2c_text_input(message: Message, admin_c2c_target):
-    if not await _is_bot_admin_async(message.from_user.id):
+    if not await _is_bot_admin_async(message.from_user.id, scope=SCOPE_C2C_REVIEW):
         card_to_card_bot.clear_pending_admin_input(message.bot.id, message.chat.id)
-        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        await message.answer(ROLE_PERMISSION_DENIED_NOTICE, parse_mode=None)
         return
     outcome = await asyncio.to_thread(
         card_to_card_bot.apply_typed_admin_c2c_input_sync,
@@ -1792,9 +2054,10 @@ async def pending_admin_stock_input(message: Message):
 
 
 async def admin_stock_text_input(message: Message, stock_admin_target):
-    if not await _is_bot_admin_async(message.from_user.id):
+    req_scope = SCOPE_COUPONS if str(stock_admin_target[0]) == "new_coupon" else SCOPE_STOCK
+    if not await _is_bot_admin_async(message.from_user.id, scope=req_scope):
         admin_stock_catalog.clear_pending_input(message.bot.id, message.chat.id)
-        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        await message.answer(ROLE_PERMISSION_DENIED_NOTICE, parse_mode=None)
         return
     target_message_id = stock_admin_target[1]
     menu, flush_notifs = await asyncio.to_thread(
@@ -1810,9 +2073,9 @@ async def admin_stock_text_input(message: Message, stock_admin_target):
 
 
 async def admin_stock_document_input(message: Message, stock_admin_target):
-    if not await _is_bot_admin_async(message.from_user.id):
+    if not await _is_bot_admin_async(message.from_user.id, scope=SCOPE_STOCK):
         admin_stock_catalog.clear_pending_input(message.bot.id, message.chat.id)
-        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        await message.answer(ROLE_PERMISSION_DENIED_NOTICE, parse_mode=None)
         return
     doc = message.document
     if doc is None:
@@ -1852,9 +2115,9 @@ async def admin_stock_document_input(message: Message, stock_admin_target):
 
 
 async def admin_stock_photo_input(message: Message, stock_admin_target):
-    if not await _is_bot_admin_async(message.from_user.id):
+    if not await _is_bot_admin_async(message.from_user.id, scope=SCOPE_STOCK):
         admin_stock_catalog.clear_pending_input(message.bot.id, message.chat.id)
-        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        await message.answer(ROLE_PERMISSION_DENIED_NOTICE, parse_mode=None)
         return
     if not message.photo:
         return
@@ -1945,9 +2208,9 @@ async def pending_admin_phone_input(message: Message):
 
 
 async def admin_phone_text_input(message: Message, admin_phone_target):
-    if not await _is_bot_admin_async(message.from_user.id):
+    if not await _is_bot_admin_async(message.from_user.id, scope=SCOPE_SUPER):
         phone_verification_bot.clear_pending_admin_phone_input(message.bot.id, message.chat.id)
-        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        await message.answer(ROLE_PERMISSION_DENIED_NOTICE, parse_mode=None)
         return
     target_message_id = admin_phone_target[1]
     menu = await asyncio.to_thread(
@@ -1970,9 +2233,9 @@ async def pending_admin_renewal_input(message: Message):
 
 
 async def admin_renewal_text_input(message: Message, admin_renewal_target):
-    if not await _is_bot_admin_async(message.from_user.id):
+    if not await _is_bot_admin_async(message.from_user.id, scope=SCOPE_SUPER):
         renewals_bot.clear_pending_admin_renewal_input(message.bot.id, message.chat.id)
-        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        await message.answer(ROLE_PERMISSION_DENIED_NOTICE, parse_mode=None)
         return
     target_message_id = admin_renewal_target[1]
     menu = await asyncio.to_thread(
@@ -1995,15 +2258,41 @@ async def pending_admin_backup_input(message: Message):
 
 
 async def admin_backup_text_input(message: Message, admin_backup_target):
-    if not await _is_bot_admin_async(message.from_user.id):
+    if not await _is_bot_admin_async(message.from_user.id, scope=SCOPE_SUPER):
         admin_features.clear_pending_admin_backup_input(message.bot.id, message.chat.id)
-        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        await message.answer(ROLE_PERMISSION_DENIED_NOTICE, parse_mode=None)
         return
     target_message_id = admin_backup_target[1]
     menu = await asyncio.to_thread(
         admin_features.apply_typed_admin_backup_input,
         message.text or "",
         pending_state=admin_backup_target,
+        bot_id=message.bot.id,
+        chat_id=message.chat.id,
+    )
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+
+
+async def pending_admin_security_input(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    if message.text and message.text.strip().startswith("/"):
+        return False
+    pending = cache.get(admin_security.pending_admin_security_input_key(message.bot.id, message.chat.id))
+    return {"admin_security_target": pending} if pending else False
+
+
+async def admin_security_text_input(message: Message, admin_security_target):
+    if not await _is_bot_admin_async(message.from_user.id, scope=SCOPE_SUPER):
+        admin_security.clear_pending_admin_security_input(message.bot.id, message.chat.id)
+        await message.answer(ROLE_PERMISSION_DENIED_NOTICE, parse_mode=None)
+        return
+    target_message_id = admin_security_target[1]
+    menu = await asyncio.to_thread(
+        admin_security.apply_typed_admin_security_input,
+        message.text or "",
+        pending_state=admin_security_target,
+        viewer_telegram_id=message.from_user.id,
         bot_id=message.bot.id,
         chat_id=message.chat.id,
     )
@@ -2057,6 +2346,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
     c2c_buyer_page = data.startswith(card_to_card_bot.C2C_PREFIX)
     pv_buyer_page = data.startswith(phone_verification_bot.BUYER_PV_PREFIX)
     renew_buyer_page = data.startswith(renewals_bot.BUYER_RENEW_PREFIX)
+    open_res_buyer_page = data.startswith(admin_security.BUYER_OPEN_RES_PREFIX)
     topup_page = data.startswith(wallet_topup.PREFIX)
     support_page = data.startswith(support_tickets.PREFIX)
     join_page = data.startswith(forced_join.JOIN_PREFIX)
@@ -2084,6 +2374,8 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         notice = phone_verification_bot.PRIVATE_PV_NOTICE
     elif renew_buyer_page and not _own_private_chat(message, query.from_user):
         notice = renewals_bot.PRIVATE_RENEW_NOTICE
+    elif open_res_buyer_page and not _own_private_chat(message, query.from_user):
+        notice = PRIVATE_ACCOUNT_NOTICE
     elif gateway_page and not _own_private_chat(message, query.from_user):
         notice = gateway_checkout.PRIVATE_NOTICE
     elif discount_page and not _own_private_chat(message, query.from_user):
@@ -2155,6 +2447,21 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
                     "__invite_command__",
                     wallet_context=(query.from_user, query.bot.id, message.message_id, bot_uname),
                 )
+            elif resume_key.startswith(("prod:", "plan:", "cat:")):
+                rk_kind, rk_oid = resume_key.split(":", 1)
+                kind_map = {"prod": "product", "plan": "plan", "cat": "category"}
+                target_cb, _ = await asyncio.to_thread(
+                    _run_db_thread_clean,
+                    deep_links.resolve_deep_link_catalog_callback_sync,
+                    deep_links.DeepLinkResolution(kind_map[rk_kind], int(rk_oid)),
+                )
+                if target_cb != HOME:
+                    menu = await menu_reader(
+                        target_cb,
+                        wallet_context=(query.from_user, query.bot.id, message.message_id, True),
+                    )
+                else:
+                    menu = await menu_reader(HOME, owner=query.from_user)
             else:
                 destination_map = {
                     "home": HOME,
@@ -2206,8 +2513,8 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         return
 
     if data == admin_joins.DIAGNOSE and _own_private_chat(message, query.from_user):
-        if not await _is_bot_admin_async(query.from_user.id):
-            await query.bot.send_message(chat_id=message.chat.id, text=admin_panel.DENIED_NOTICE, parse_mode=None)
+        if not await _is_bot_admin_async(query.from_user.id, scope=SCOPE_SUPER):
+            await query.bot.send_message(chat_id=message.chat.id, text=ROLE_PERMISSION_DENIED_NOTICE, parse_mode=None)
             return
         diag_notice = await forced_join.diagnose_bot_join_targets(query.bot)
         menu = await menu_reader(
@@ -2475,6 +2782,13 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
     phone_admin_prompt_prefixes = (phone_verification_bot.ADMIN_PV_ASK_MIN,)
     renewal_admin_prompt_prefixes = (renewals_bot.ADMIN_REN_ASK_DAYS, renewals_bot.ADMIN_REN_ASK_DISC)
     backup_admin_prompt_prefixes = (admin_features.BACKUP_ASK_HOURS, admin_features.BACKUP_ASK_CHAT)
+    security_admin_prompt_prefixes = (
+        admin_security.SEC_ASK_MAX_RES,
+        admin_security.SEC_ASK_RATE_LIM,
+        admin_security.SEC_ASK_MAINT_MSG,
+        admin_security.SEC_ASK_PAUSE_MSG,
+        admin_security.OP_ASK_ADD,
+    )
     stock_admin_prompt_prefixes = (
         admin_stock_catalog.ASK_NEW_AUTO_PLAN,
         admin_stock_catalog.ASK_RESTOCK_CODE_PREFIX,
@@ -2505,6 +2819,7 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         *phone_admin_prompt_prefixes,
         *renewal_admin_prompt_prefixes,
         *backup_admin_prompt_prefixes,
+        *security_admin_prompt_prefixes,
         *stock_admin_prompt_prefixes,
     )
     if _own_private_chat(message, query.from_user):
@@ -2604,10 +2919,46 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
             (pending_bak_adm and pending_bak_adm[1] == message.message_id) or data.startswith(all_prompt_starters)
         ):
             admin_features.clear_pending_admin_backup_input(query.bot.id, message.chat.id)
+        pending_sec_adm = cache.get(admin_security.pending_admin_security_input_key(query.bot.id, message.chat.id))
+        if not data.startswith(security_admin_prompt_prefixes) and (
+            (pending_sec_adm and pending_sec_adm[1] == message.message_id) or data.startswith(all_prompt_starters)
+        ):
+            admin_security.clear_pending_admin_security_input(query.bot.id, message.chat.id)
+
+        if data.startswith((
+            admin_stock_catalog.PLAN_LINKS_PREFIX,
+            admin_stock_catalog.PLAN_SEND_CHANNEL_POST_PREFIX,
+        )):
+            if not await _is_bot_admin_async(query.from_user.id, scope=SCOPE_STOCK):
+                await query.bot.send_message(chat_id=message.chat.id, text=ROLE_PERMISSION_DENIED_NOTICE, parse_mode=None)
+                return
+            bot_uname = await _resolve_bot_username(query.bot)
+            if data.startswith(admin_stock_catalog.PLAN_LINKS_PREFIX):
+                raw_pid = data[len(admin_stock_catalog.PLAN_LINKS_PREFIX):]
+                pid = int(raw_pid) if raw_pid.isascii() and raw_pid.isdecimal() else 0
+                menu = await asyncio.to_thread(
+                    _run_db_thread_clean,
+                    deep_links.render_admin_plan_channel_links_menu,
+                    pid,
+                    bot_username=bot_uname,
+                )
+                await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+                return
+            raw_pid = data[len(admin_stock_catalog.PLAN_SEND_CHANNEL_POST_PREFIX):]
+            pid = int(raw_pid) if raw_pid.isascii() and raw_pid.isdecimal() else 0
+            post_menu = await asyncio.to_thread(
+                _run_db_thread_clean,
+                deep_links.build_channel_promotional_post_sync,
+                pid,
+                bot_username=bot_uname,
+            )
+            if post_menu is not None:
+                await _send_catalog_menu_message(query.bot, message.chat.id, post_menu)
+            return
 
         if data == admin_features.FEAT_SYNC_COMMANDS:
-            if not await _is_bot_admin_async(query.from_user.id):
-                await query.bot.send_message(chat_id=message.chat.id, text=admin_panel.DENIED_NOTICE, parse_mode=None)
+            if not await _is_bot_admin_async(query.from_user.id, scope=SCOPE_SUPER):
+                await query.bot.send_message(chat_id=message.chat.id, text=ROLE_PERMISSION_DENIED_NOTICE, parse_mode=None)
                 return
             sync_res = await bot_commands.sync_telegram_bot_commands(query.bot)
             notice_txt = (
@@ -2620,8 +2971,8 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
             return
 
         if data == admin_features.BACKUP_SEND_NOW:
-            if not await _is_bot_admin_async(query.from_user.id):
-                await query.bot.send_message(chat_id=message.chat.id, text=admin_panel.DENIED_NOTICE, parse_mode=None)
+            if not await _is_bot_admin_async(query.from_user.id, scope=SCOPE_SUPER):
+                await query.bot.send_message(chat_id=message.chat.id, text=ROLE_PERMISSION_DENIED_NOTICE, parse_mode=None)
                 return
             from orders.backups import send_backup_to_telegram_async
 
@@ -2801,8 +3152,8 @@ async def _edit_caption(bot, chat_id, message_id, caption: str, markup: InlineKe
 
 
 async def _handle_admin_c2c_callback(query: CallbackQuery, message: Message, data: str):
-    if not await _is_bot_admin_async(query.from_user.id):
-        await _safe_answer_callback(query, text=admin_panel.DENIED_NOTICE, show_alert=True)
+    if not await _is_bot_admin_async(query.from_user.id, scope=SCOPE_C2C_REVIEW):
+        await _safe_answer_callback(query, text=ROLE_PERMISSION_DENIED_NOTICE, show_alert=True)
         return
 
     admin_panel._clear_admin_subpanel_inputs(query.bot.id, message.chat.id, keep="c2c")
@@ -3139,6 +3490,8 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(features_admin_command, Command("features", "ux"))
     dispatcher.message.register(renewals_admin_command, Command("renewals"))
     dispatcher.message.register(backup_admin_command, Command("backup"))
+    dispatcher.message.register(security_admin_command, Command("security", "maintenance"))
+    dispatcher.message.register(operators_admin_command, Command("operators", "roles"))
     dispatcher.message.register(bind_alerts_command, Command("bind_alerts", "set_alert_group"))
     dispatcher.message.register(buyer_contact_verification_input, F.contact)
     dispatcher.message.register(c2c_buyer_photo_input, F.photo, pending_buyer_c2c_receipt)
@@ -3169,5 +3522,7 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(admin_phone_text_input, F.text, pending_admin_phone_input)
     dispatcher.message.register(admin_renewal_text_input, F.text, pending_admin_renewal_input)
     dispatcher.message.register(admin_backup_text_input, F.text, pending_admin_backup_input)
+    dispatcher.message.register(admin_security_text_input, F.text, pending_admin_security_input)
+    dispatcher.inline_query.register(inline_catalog_search_handler)
     dispatcher.callback_query.register(navigate, F.data.startswith(("catalog:", CATEGORY_SELECTION_PREFIX, SEARCH_SELECTION_PREFIX)))
     return dispatcher

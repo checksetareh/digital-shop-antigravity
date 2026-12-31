@@ -20,6 +20,7 @@ from catalog.selectors import StorefrontConfig, get_storefront_config
 from config.operations import observe
 from .discounts import evaluate_discount_code, lock_discount_by_raw_code
 from .models import Customer, Order
+from .security_guards import assert_customer_within_reservation_cap, assert_new_sales_allowed
 from .selectors import due_reservations
 from .vip import assert_customer_not_banned, evaluate_automatic_vip_discount
 
@@ -209,6 +210,9 @@ def start_purchase(
             raise ValidationError("این تلاش خرید برای پلن دیگری ثبت شده است.")
         return _release(order, "expire")
     assert_customer_not_banned(locked_customer)
+    storefront_cfg = get_storefront_config()
+    assert_new_sales_allowed(storefront_cfg=storefront_cfg)
+    assert_customer_within_reservation_cap(locked_customer, storefront_cfg=storefront_cfg)
     locked_discount = lock_discount_by_raw_code(discount_code) if discount_code else None
     (
         product_name,

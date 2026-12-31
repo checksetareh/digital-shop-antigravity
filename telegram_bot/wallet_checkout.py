@@ -14,6 +14,7 @@ from catalog import selectors
 from catalog.models import TOMAN_UNIT
 from orders.discounts import DiscountQuote
 from orders.phone_verification import PhoneVerificationRequired, assert_customer_phone_verified_for_payment
+from orders.security_guards import assert_new_sales_allowed
 from orders.services import get_or_update_customer
 from orders.vip import AutomaticVipQuote, evaluate_automatic_vip_discount
 from orders.wallet import InsufficientCredit, confirmed_toman_balance, purchase_with_wallet
@@ -213,6 +214,12 @@ def handle_wallet_callback(
                 "پیش از خرید این محصول، ابتدا قوانین استفاده از اکانت را در خلاصهٔ پلن مطالعه و تأیید کنید.",
                 cancel_target,
             )
+
+        storefront_cfg = selectors.get_storefront_config()
+        try:
+            assert_new_sales_allowed(storefront_cfg=storefront_cfg)
+        except ValidationError as exc:
+            return render_zibal_notice(" ".join(exc.messages), cancel_target)
 
         gross_price = plan.price * qty
         customer = get_or_update_customer(

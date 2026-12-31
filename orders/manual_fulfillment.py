@@ -8,6 +8,7 @@ from django.db.models.functions import Now
 from django.utils import timezone
 
 from catalog.models import TOMAN_UNIT
+from .bot_permissions import SCOPE_MANUAL_FULFILL, authorized_chat_ids_for_scope
 from .models import CreditEntry, Customer, CustomerNotification, DeliveryJob, Order, OrderSettlement
 from .reporting import format_persian_amount
 
@@ -25,14 +26,10 @@ def waiting_manual_orders():
 
 
 def enqueue_manual_order_operator_notifications(*, order: Order) -> None:
-    """Notify authorized bot admins in private chat whenever a manual-fulfillment order is paid."""
+    """Notify authorized bot operators in private chat whenever a manual-fulfillment order is paid."""
     if not order.is_manual_fulfillment:
         return
-    admin_ids: set[int] = {int(tid) for tid in settings.BOT_ADMIN_IDS if int(tid) > 0}
-    db_admin_ids = Customer.objects.filter(is_bot_admin=True, telegram_id__gt=0).values_list(
-        "telegram_id", flat=True
-    )
-    admin_ids.update(int(tid) for tid in db_admin_ids)
+    admin_ids = set(authorized_chat_ids_for_scope(SCOPE_MANUAL_FULFILL))
     if not admin_ids:
         return
 

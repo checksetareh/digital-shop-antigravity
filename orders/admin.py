@@ -25,6 +25,12 @@ from catalog.selectors import get_storefront_config
 from .admin_filters import DueReservationFilter, OrderPeriodProductFilter
 from .alerts import enqueue_test_group_alert, get_alert_runtime_config
 from .backups import resolve_backup_target_chat_id
+from .bot_permissions import (
+    ROLE_SHORT_LABELS,
+    bot_role_display_label,
+    resolve_bot_staff_role,
+    set_customer_bot_admin_role,
+)
 from .csv_exports import (
     export_credit_entries_csv_response,
     export_orders_csv_response,
@@ -1019,7 +1025,7 @@ class CustomerAdmin(SalesReadOnlyAdmin):
         ]
         if self._can_view_wallet(request.user):
             columns.append("wallet_balance")
-        columns.extend(["confirmed_orders", "net_spent_display", "is_bot_admin", "joined_at"])
+        columns.extend(["confirmed_orders", "net_spent_display", "bot_role_badge", "joined_at"])
         if request.user.has_perm("orders.add_creditentry"):
             columns.append("adjust_credit_action")
         if request.user.has_perm("orders.moderate_customer"):
@@ -1028,7 +1034,7 @@ class CustomerAdmin(SalesReadOnlyAdmin):
 
     def get_fields(self, request, obj=None):
         fields = [
-            "display_name", "telegram_username", "telegram_id", "phone_status_detail", "is_bot_admin",
+            "display_name", "telegram_username", "telegram_id", "phone_status_detail", "bot_role_badge",
             "moderation_status_detail", "vip_status_detail",
             "referral_code_display", "referred_by_link",
             "joined_at", "confirmed_orders", "net_spent_display",
@@ -1077,6 +1083,13 @@ class CustomerAdmin(SalesReadOnlyAdmin):
     def net_spent_display(self, obj):
         val = getattr(obj, "net_spent_toman", 0) or 0
         return f"{display_amount(val)} {TOMAN_UNIT}"
+
+    @admin.display(description="نقش در ربات", ordering="bot_admin_role")
+    def bot_role_badge(self, obj):
+        role = resolve_bot_staff_role(obj.telegram_id, customer=obj)
+        if not role:
+            return "—"
+        return ROLE_SHORT_LABELS.get(role, role)
 
     @admin.display(description="شماره موبایل تأییدشده", ordering="verified_phone_number")
     def phone_status_badge(self, obj):
@@ -1270,6 +1283,30 @@ class CustomerAdmin(SalesReadOnlyAdmin):
                     self.message_user(request, "شماره موبایل تأییدشدهٔ مشتری بازنشانی (پاک) شد.", messages.WARNING)
                     return redirect(moderate_url)
 
+                if act == "set_bot_role":
+                    if not request.user.is_superuser:
+                        raise PermissionDenied
+                    role_choice = request.POST.get("bot_role_choice", "none")
+                    if role_choice == "none":
+                        updated = set_customer_bot_admin_role(
+                            customer_id=customer.pk,
+                            is_admin=False,
+                            actor_is_web_superuser=True,
+                        )
+                        self.log_change(request, updated, f"لغو نقش مدیریتی ربات توسط {request.user.get_username()}")
+                        self.message_user(request, "دسترسی مدیریتی/اپراتوری این کاربر در ربات لغو شد.", messages.SUCCESS)
+                    else:
+                        updated = set_customer_bot_admin_role(
+                            customer_id=customer.pk,
+                            is_admin=True,
+                            role=role_choice,
+                            actor_is_web_superuser=True,
+                        )
+                        rlbl = ROLE_SHORT_LABELS.get(updated.bot_admin_role, updated.bot_admin_role)
+                        self.log_change(request, updated, f"تنظیم نقش ربات ({rlbl}) توسط {request.user.get_username()}")
+                        self.message_user(request, f"نقش اپراتوری کاربر در ربات روی «{rlbl}» ذخیره شد.", messages.SUCCESS)
+                    return redirect(moderate_url)
+
                 return HttpResponseBadRequest("عملیات درخواستی معتبر نیست.")
             except ValidationError as exc:
                 self.message_user(request, " ".join(exc.messages), messages.ERROR)
@@ -1297,6 +1334,13 @@ class CustomerAdmin(SalesReadOnlyAdmin):
                     else ""
                 ),
                 "tier_choices": Customer.ManualVipTier.choices,
+                "bot_role_choices": Customer.BotAdminRole.choices,
+                "effective_bot_role": resolve_bot_staff_role(customer.telegram_id, customer=customer),
+                "effective_bot_role_label": bot_role_display_label(
+                    resolve_bot_staff_role(customer.telegram_id, customer=customer)
+                ),
+                "is_env_bot_owner": customer.telegram_id in settings.BOT_ADMIN_IDS,
+                "can_manage_bot_roles": bool(request.user.is_superuser),
                 "phone_verified_at_str": (
                     local_datetime(customer.phone_verified_at) if customer.phone_verified_at else ""
                 ),

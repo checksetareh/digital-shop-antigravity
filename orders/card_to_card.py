@@ -19,6 +19,7 @@ from django.utils import timezone
 from catalog.models import ProductPlan, TOMAN_UNIT, normalize_discount_code
 from catalog.selectors import get_storefront_config
 from config.operations import observe
+from .bot_permissions import SCOPE_C2C_REVIEW, authorized_chat_ids_for_scope
 from .gateways import get_gateway_runtime_config
 from .models import (
     CardToCardSubmission,
@@ -36,7 +37,8 @@ from .models import (
 from .payments import VerifiedPayment, _record_verified
 from .reporting import format_persian_amount
 from .reservations import _release, cancel_purchase, clean_customer_account_input, clean_order_quantity, start_purchase
-from .vip import active_banned_customers_q, assert_customer_not_banned
+from .security_guards import assert_new_sales_allowed
+from .vip import assert_customer_not_banned
 from .wallet import WalletDisabled, confirmed_toman_balance
 from .wallet_topups import TOPUP_REUSE_TTL, _apply_paid_wallet_topup, clean_topup_toman_amount
 
@@ -148,14 +150,7 @@ def pending_c2c_submissions_queryset():
 
 
 def authorized_c2c_operator_chat_ids() -> list[int]:
-    admin_ids: set[int] = {int(tid) for tid in settings.BOT_ADMIN_IDS if int(tid) > 0}
-    db_ids = (
-        Customer.objects.filter(is_bot_admin=True, telegram_id__gt=0)
-        .exclude(active_banned_customers_q())
-        .values_list("telegram_id", flat=True)
-    )
-    admin_ids.update(int(tid) for tid in db_ids)
-    return sorted(admin_ids)
+    return authorized_chat_ids_for_scope(SCOPE_C2C_REVIEW)
 
 
 def select_destination_card_for_amount(
@@ -364,6 +359,7 @@ def start_order_card_to_card_checkout(
     """Atomically reserve inventory and assign an eligible destination card for Card-to-Card order payment."""
     fresh_customer = Customer.objects.get(pk=customer.pk)
     assert_customer_not_banned(fresh_customer)
+    assert_new_sales_allowed()
 
     cfg = get_gateway_runtime_config()
     if not cfg.card_to_card_enabled:
@@ -480,8 +476,10 @@ def start_topup_card_to_card_checkout(
     """Create or reuse a Card-to-Card wallet top-up request with smart destination card assignment."""
     fresh_customer = Customer.objects.get(pk=customer.pk)
     assert_customer_not_banned(fresh_customer)
+    storefront_cfg = get_storefront_config()
+    assert_new_sales_allowed(storefront_cfg=storefront_cfg)
 
-    if not get_storefront_config().store_credit_enabled:
+    if not storefront_cfg.store_credit_enabled:
         raise WalletDisabled()
     cfg = get_gateway_runtime_config()
     if not cfg.card_to_card_enabled:

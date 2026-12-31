@@ -16,6 +16,17 @@ from django.conf import settings
 from django.db import connections
 
 from catalog.selectors import StorefrontConfig, get_storefront_config
+from orders.bot_permissions import (
+    ROLE_OWNER,
+    SCOPE_C2C_REVIEW,
+    SCOPE_COUPONS,
+    SCOPE_MANUAL_FULFILL,
+    SCOPE_STOCK,
+    SCOPE_SUPER,
+    SCOPE_TICKETS,
+    has_bot_permission,
+    resolve_bot_staff_role,
+)
 from orders.loyalty import LoyaltyRuntimeConfig, get_loyalty_runtime_config
 from orders.models import Customer
 from orders.vip import active_banned_customers_q
@@ -88,20 +99,23 @@ def resolve_post_prompt_reply_markup_sync(*, telegram_id: int, is_admin: bool = 
         connections.close_all()
 
 
-def _load_commands_sync_snapshot() -> tuple[StorefrontConfig, LoyaltyRuntimeConfig, list[int]]:
+def _load_commands_sync_snapshot() -> tuple[StorefrontConfig, LoyaltyRuntimeConfig, dict[int, str]]:
     try:
         cfg = get_storefront_config()
         loyalty_cfg = get_loyalty_runtime_config()
-        admin_ids: set[int] = {int(x) for x in settings.BOT_ADMIN_IDS if isinstance(x, int) and x > 0}
+        staff_roles: dict[int, str] = {}
         db_admins = (
             Customer.objects.filter(is_bot_admin=True, telegram_id__gt=0)
             .exclude(active_banned_customers_q())
-            .values_list("telegram_id", flat=True)
+            .only("telegram_id", "bot_admin_role")
         )
-        for tid in db_admins:
-            if tid and tid > 0:
-                admin_ids.add(int(tid))
-        return cfg, loyalty_cfg, sorted(admin_ids)
+        for cust in db_admins:
+            if cust.telegram_id and cust.telegram_id > 0:
+                staff_roles[int(cust.telegram_id)] = cust.bot_admin_role or Customer.BotAdminRole.FULL_ADMIN
+        for uid in settings.BOT_ADMIN_IDS:
+            if isinstance(uid, int) and uid > 0:
+                staff_roles[int(uid)] = ROLE_OWNER
+        return cfg, loyalty_cfg, staff_roles
     finally:
         connections.close_all()
 
@@ -124,36 +138,55 @@ def build_public_bot_commands(
 def build_admin_bot_commands(
     cfg: StorefrontConfig,
     loyalty_cfg: LoyaltyRuntimeConfig,
+    *,
+    role: str = ROLE_OWNER,
 ) -> list[BotCommand]:
     cmds = list(build_public_bot_commands(cfg, loyalty_cfg))
-    cmds.extend(
-        [
-            BotCommand(command="admin", description="⚙️ پنل اصلی مدیریت ربات"),
-            BotCommand(command="features", description="🎛️ روشن و خاموش کردن امکانات ربات"),
-            BotCommand(command="stock", description="📥 شارژ سریع انبار اکانت و قیمت‌ها"),
-            BotCommand(command="coupons", description="🎟️ ساخت و مدیریت کدهای تخفیف"),
-            BotCommand(command="cards", description="💳 کارت‌به‌کارت و صف تأیید رسیدها"),
-            BotCommand(command="tickets", description="👨‍💻 تیکت‌های پشتیبانی و گارانتی"),
-            BotCommand(command="renewals", description="⏰ یادآور انقضا و تمدید اشتراک"),
-            BotCommand(command="backup", description="💾 بکاپ فوری دیتابیس و گزارش سلامت"),
-            BotCommand(command="report", description="📊 گزارش مالی و آمار فروش"),
-            BotCommand(command="users", description="👥 مدیریت کاربران، VIP و مسدودسازی"),
-            BotCommand(command="broadcast", description="📣 ارسال پیام همگانی هدفمند"),
-        ]
-    )
+    cmds.append(BotCommand(command="admin", description="⚙️ پنل اصلی مدیریت ربات"))
+
+    is_super = role in (ROLE_OWNER, Customer.BotAdminRole.FULL_ADMIN)
+    can_stock = is_super or role == Customer.BotAdminRole.STOCK_MGR
+    can_c2c = is_super or role in (Customer.BotAdminRole.OPS_ALL, Customer.BotAdminRole.C2C_OP)
+    can_tickets = is_super or role in (Customer.BotAdminRole.OPS_ALL, Customer.BotAdminRole.SUPPORT_OP)
+    can_manual = is_super or role in (Customer.BotAdminRole.OPS_ALL, Customer.BotAdminRole.SUPPORT_OP)
+
+    if is_super:
+        cmds.append(BotCommand(command="features", description="🎛️ روشن و خاموش کردن امکانات ربات"))
+        cmds.append(BotCommand(command="security", description="🛡️ امنیت، توقف فروش و حالت تعمیرات"))
+        cmds.append(BotCommand(command="operators", description="👨‍💻 مدیریت اپراتورها و سطح دسترسی"))
+    if can_stock:
+        cmds.append(BotCommand(command="stock", description="📥 شارژ سریع انبار اکانت و قیمت‌ها"))
+    if is_super:
+        cmds.append(BotCommand(command="coupons", description="🎟️ ساخت و مدیریت کدهای تخفیف"))
+    if can_c2c:
+        cmds.append(BotCommand(command="cards", description="💳 کارت‌به‌کارت و صف تأیید رسیدها"))
+    if can_tickets:
+        cmds.append(BotCommand(command="tickets", description="🎧 تیکت‌های پشتیبانی و گارانتی"))
+    if can_manual:
+        cmds.append(BotCommand(command="manual", description="👨‍💻 سفارش‌های تحویل دستی منتظر اپراتور"))
+    if is_super:
+        cmds.extend(
+            [
+                BotCommand(command="renewals", description="⏰ یادآور انقضا و تمدید اشتراک"),
+                BotCommand(command="backup", description="💾 بکاپ فوری دیتابیس و گزارش سلامت"),
+                BotCommand(command="report", description="📊 گزارش مالی و آمار فروش"),
+                BotCommand(command="users", description="👥 مدیریت کاربران، VIP و مسدودسازی"),
+                BotCommand(command="broadcast", description="📣 ارسال پیام همگانی هدفمند"),
+            ]
+        )
     return cmds
 
 
 async def sync_telegram_bot_commands(bot: Bot) -> dict[str, int | bool]:
-    """Synchronize (or clear when disabled) official Telegram BotCommand menus for public & admin scopes."""
-    cfg, loyalty_cfg, admin_ids = await asyncio.to_thread(_load_commands_sync_snapshot)
+    """Synchronize (or clear when disabled) official Telegram BotCommand menus for public & role-scoped staff chats."""
+    cfg, loyalty_cfg, staff_roles = await asyncio.to_thread(_load_commands_sync_snapshot)
     if not cfg.telegram_commands_menu_enabled:
         try:
             await bot.delete_my_commands(scope=BotCommandScopeDefault())
         except TelegramAPIError:
             pass
         cleared_admins = 0
-        for aid in admin_ids:
+        for aid in sorted(staff_roles):
             try:
                 await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=aid))
                 cleared_admins += 1
@@ -166,12 +199,12 @@ async def sync_telegram_bot_commands(bot: Bot) -> dict[str, int | bool]:
         }
 
     public_cmds = build_public_bot_commands(cfg, loyalty_cfg)
-    admin_cmds = build_admin_bot_commands(cfg, loyalty_cfg)
     await bot.set_my_commands(commands=public_cmds, scope=BotCommandScopeDefault())
     synced_admins = 0
-    for aid in admin_ids:
+    for aid, role in sorted(staff_roles.items()):
         try:
-            await bot.set_my_commands(commands=admin_cmds, scope=BotCommandScopeChat(chat_id=aid))
+            role_cmds = build_admin_bot_commands(cfg, loyalty_cfg, role=role)
+            await bot.set_my_commands(commands=role_cmds, scope=BotCommandScopeChat(chat_id=aid))
             synced_admins += 1
         except TelegramAPIError:
             continue

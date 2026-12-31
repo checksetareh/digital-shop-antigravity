@@ -51,6 +51,8 @@ ASK_PROD_BANNER_PREFIX = STOCK_ADMIN_PREFIX + "pbn:"
 CLEAR_PROD_BANNER_PREFIX = STOCK_ADMIN_PREFIX + "pbc:"
 ASK_PROD_TERMS_PREFIX = STOCK_ADMIN_PREFIX + "ptr:"
 TOGGLE_PROD_TERMS_PREFIX = STOCK_ADMIN_PREFIX + "ptt:"
+PLAN_LINKS_PREFIX = STOCK_ADMIN_PREFIX + "lnk:"
+PLAN_SEND_CHANNEL_POST_PREFIX = STOCK_ADMIN_PREFIX + "post:"
 
 COUPON_ADMIN_PREFIX = "catalog:adm:cpn:"
 OPEN_COUPONS_HUB = COUPON_ADMIN_PREFIX + "hub"
@@ -259,6 +261,12 @@ def render_admin_plan_detail(plan_id: int, *, notice: str = "") -> CatalogMenu:
         InlineKeyboardButton(
             text="🖼️ تصویر بنر و قوانین اکانت محصول",
             callback_data=f"{PROD_MEDIA_TERMS_PREFIX}{plan.pk}",
+        )
+    ])
+    rows.append([
+        InlineKeyboardButton(
+            text="🔗 لینک مستقیم خرید و پست آمادهٔ کانال",
+            callback_data=f"{PLAN_LINKS_PREFIX}{plan.pk}",
         )
     ])
     rows.append([
