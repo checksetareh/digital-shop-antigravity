@@ -7,8 +7,9 @@ from django.db.models import F
 from django.db.models.functions import Now
 from django.utils import timezone
 
-from catalog.models import TOMAN_UNIT
+from catalog.models import TOMAN_UNIT, USD_CENTS_UNIT
 from .bot_permissions import SCOPE_MANUAL_FULFILL, authorized_chat_ids_for_scope
+from .exchange_rates import format_money_amount
 from .models import CreditEntry, Customer, CustomerNotification, DeliveryJob, Order, OrderSettlement
 from .reporting import format_persian_amount
 
@@ -42,7 +43,7 @@ def enqueue_manual_order_operator_notifications(*, order: Order) -> None:
         f"مشتری · {buyer_label} [{buyer.telegram_id}]",
         f"محصول · {' '.join(order.product_name.split())} — {' '.join(order.plan_name.split())} ({format_persian_amount(order.duration_days)} روز)",
         *qty_line,
-        f"مبلغ پرداخت‌شده · {format_persian_amount(order.amount)} {order.unit}",
+        f"مبلغ پرداخت‌شده · {format_money_amount(order.amount, order.unit)}",
     ]
     if order.customer_input:
         prompt_lbl = order.customer_input_prompt_snapshot or "مشخصات ارسالی مشتری"
@@ -132,8 +133,8 @@ def refund_manual_order_to_wallet(*, order_id: int, reason: str, actor=None) -> 
         raise ValidationError("وجه این سفارش قبلاً به کیف‌پول مشتری بازگردانده شده است.")
     if order.manual_fulfillment_status == Order.ManualFulfillmentStatus.DELIVERED:
         raise ValidationError("این سفارش قبلاً انجام و تحویل شده است.")
-    if order.unit != TOMAN_UNIT:
-        raise ValidationError("واحد مالی سفارش برای بازگشت به کیف‌پول تومانی معتبر نیست.")
+    if order.unit not in (TOMAN_UNIT, USD_CENTS_UNIT):
+        raise ValidationError("واحد مالی سفارش برای بازگشت به کیف‌پول معتبر نیست.")
 
     buyer = Customer.objects.select_for_update(no_key=True).get(pk=order.customer_id)
     settlement = OrderSettlement.objects.select_for_update().filter(order=order).first()
@@ -154,7 +155,7 @@ def refund_manual_order_to_wallet(*, order_id: int, reason: str, actor=None) -> 
                 "customer": buyer,
                 "kind": CreditEntry.Kind.REFUND,
                 "amount": refund_amount,
-                "unit": TOMAN_UNIT,
+                "unit": order.unit,
                 "confirmed": True,
                 "order": order,
                 "actor": staff_actor,
@@ -177,8 +178,9 @@ def refund_manual_order_to_wallet(*, order_id: int, reason: str, actor=None) -> 
     )
 
     if buyer.telegram_id > 0:
+        wallet_lbl = "کیف‌پول دلاری شما" if order.unit == USD_CENTS_UNIT else "کیف‌پول شما"
         refund_line = (
-            f"مبلغ {format_persian_amount(refund_amount)} {TOMAN_UNIT} به‌طور کامل به کیف‌پول شما در ربات بازگردانده شد."
+            f"مبلغ {format_money_amount(refund_amount, order.unit)} به‌طور کامل به {wallet_lbl} در ربات بازگردانده شد."
             if refund_amount > 0
             else "سفارش رایگان شما لغو شد."
         )

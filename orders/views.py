@@ -1,11 +1,27 @@
+import json
+
 from django.conf import settings
 from django.db import transaction
-from django.http import HttpResponseNotAllowed, HttpResponseNotFound
+from django.http import (
+    HttpResponseBadRequest,
+    HttpResponseForbidden,
+    HttpResponseNotAllowed,
+    HttpResponseNotFound,
+    JsonResponse,
+)
 from django.shortcuts import render
 from django.views.decorators.cache import never_cache
+from django.views.decorators.csrf import csrf_exempt
 
 from config.operations import observe
 from config.zibal_sandbox import require_sandbox
+from .crypto_gateways import (
+    adapter_for_crypto_attempt,
+    has_applied_usd_topup_credit,
+    reconcile_crypto_wallet_topup,
+    verify_ccpayment_webhook_signature,
+    verify_cryptobot_webhook_signature,
+)
 from .gateways import (
     ZARINPAL_AUTHORITY_RE,
     ZIBAL_TRACK_RE,
@@ -152,3 +168,92 @@ def gateway_payment_return(request, provider: str, token: str):
     response["Referrer-Policy"] = "no-referrer"
     response["X-Robots-Tag"] = "noindex, nofollow"
     return response
+
+
+MAX_WEBHOOK_BODY_BYTES = 64 * 1024
+
+
+def _reconcile_crypto_reference(provider: str, provider_reference: str) -> None:
+    ref = (provider_reference or "").strip()
+    if not ref or len(ref) > 160:
+        return
+    attempt = (
+        PaymentAttempt.objects.select_related("order")
+        .filter(provider=provider, provider_reference=ref)
+        .order_by("-pk")
+        .first()
+    )
+    if attempt is not None:
+        if not has_applied_verification(attempt):
+            reconcile_attempt(attempt_id=attempt.pk, adapter=adapter_for_crypto_attempt(attempt))
+        return
+
+    topup = WalletTopUp.objects.filter(provider=provider, provider_reference=ref).order_by("-pk").first()
+    if topup is not None and not has_applied_usd_topup_credit(topup):
+        reconcile_crypto_wallet_topup(topup_id=topup.pk)
+
+
+@csrf_exempt
+@transaction.non_atomic_requests
+@never_cache
+def cryptobot_webhook(request):
+    """HMAC-SHA256 verified Telegram @CryptoBot webhook endpoint (`/payments/webhook/cryptobot/`)."""
+    if request.method != "POST":
+        return HttpResponseNotAllowed(["POST"])
+    raw_body = request.body
+    if not raw_body or len(raw_body) > MAX_WEBHOOK_BODY_BYTES:
+        return HttpResponseBadRequest("Invalid payload size")
+    sig = request.headers.get("Crypto-Pay-API-Signature", "")
+    if not verify_cryptobot_webhook_signature(raw_body=raw_body, signature_header=sig):
+        return HttpResponseForbidden("Invalid signature")
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return HttpResponseBadRequest("Invalid JSON")
+    if not isinstance(payload, dict):
+        return HttpResponseBadRequest("Invalid JSON object")
+
+    inv_obj = payload.get("payload")
+    if isinstance(inv_obj, dict):
+        inv_id = str(inv_obj.get("invoice_id") or "").strip()
+        if inv_id:
+            with observe("payment.webhook.cryptobot"):
+                _reconcile_crypto_reference("cryptobot", inv_id)
+    return JsonResponse({"ok": True})
+
+
+@csrf_exempt
+@transaction.non_atomic_requests
+@never_cache
+def ccpayment_webhook(request):
+    """HMAC-SHA256 verified CCPayment v2 webhook endpoint (`/payments/webhook/ccpayment/`)."""
+    if request.method != "POST":
+        return HttpResponseNotAllowed(["POST"])
+    raw_body = request.body
+    if not raw_body or len(raw_body) > MAX_WEBHOOK_BODY_BYTES:
+        return HttpResponseBadRequest("Invalid payload size")
+    ok = verify_ccpayment_webhook_signature(
+        raw_body=raw_body,
+        app_id_header=request.headers.get("App-Id", ""),
+        timestamp_header=request.headers.get("App-Timestamp", ""),
+        sign_header=request.headers.get("Sign", ""),
+    )
+    if not ok:
+        return HttpResponseForbidden("Invalid signature")
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return HttpResponseBadRequest("Invalid JSON")
+    if not isinstance(payload, dict):
+        return HttpResponseBadRequest("Invalid JSON object")
+
+    inner = (
+        payload.get("msg")
+        if isinstance(payload.get("msg"), dict)
+        else (payload.get("data") if isinstance(payload.get("data"), dict) else payload)
+    )
+    rec_id = str(inner.get("recordId") or inner.get("orderId") or "").strip()
+    if rec_id:
+        with observe("payment.webhook.ccpayment"):
+            _reconcile_crypto_reference("ccpayment", rec_id)
+    return JsonResponse({"msg": "success"})

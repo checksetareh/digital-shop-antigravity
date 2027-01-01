@@ -13,7 +13,8 @@ from django.db.models import Count, DecimalField, F, Q, Sum
 from django.db.models.functions import Coalesce, Now
 from django.utils import timezone
 
-from catalog.models import TOMAN_UNIT
+from catalog.models import TOMAN_UNIT, USD_CENTS_UNIT
+from .exchange_rates import convert_usd_cents_to_toman_equivalent, format_usd_cents
 from .models import CreditEntry, Customer, CustomerNotification, LoyaltyRewardSettings, Order
 from .reporting import format_persian_amount
 from .services import get_or_update_customer
@@ -259,20 +260,32 @@ def bind_customer_referrer_from_start(
 
 
 def apply_order_loyalty_rewards(*, order: Order) -> None:
-    """Atomically credit purchase cashback and first-purchase referral rewards on confirmed orders."""
-    if order.unit != TOMAN_UNIT:
+    """Atomically credit purchase cashback (in order's native wallet unit!) and first-purchase referral rewards."""
+    if order.unit not in (TOMAN_UNIT, USD_CENTS_UNIT):
         return
     cfg = get_loyalty_runtime_config()
     if not cfg.cashback_enabled and not cfg.referral_enabled:
         return
 
-    # 1. Purchase Cashback to Buyer
-    if cfg.cashback_enabled and order.amount > 0 and order.amount >= cfg.cashback_min_order_toman:
+    is_usd_order = order.unit == USD_CENTS_UNIT
+    order_toman_equiv = (
+        convert_usd_cents_to_toman_equivalent(order.amount, base_rate_toman=order.exchange_rate_toman_snapshot)
+        if is_usd_order
+        else order.amount
+    )
+
+    # 1. Purchase Cashback to Buyer (credited into USD wallet for USD orders, Toman wallet for Toman orders!)
+    if cfg.cashback_enabled and order.amount > 0 and order_toman_equiv >= cfg.cashback_min_order_toman:
         paid_by_wallet = CreditEntry.objects.filter(order=order, kind=CreditEntry.Kind.PURCHASE).exists()
         if (not paid_by_wallet) or cfg.cashback_on_wallet_purchases:
             cb_amount = (order.amount * Decimal(cfg.cashback_percent)) // Decimal(100)
-            if cfg.cashback_max_toman is not None and cb_amount > cfg.cashback_max_toman:
+            if not is_usd_order and cfg.cashback_max_toman is not None and cb_amount > cfg.cashback_max_toman:
                 cb_amount = cfg.cashback_max_toman
+            elif is_usd_order and cfg.cashback_max_toman is not None:
+                fx_rate = Decimal(order.exchange_rate_toman_snapshot or 90_000)
+                max_cents = max(Decimal(1), ((cfg.cashback_max_toman * Decimal(100)) / fx_rate).to_integral_value())
+                if cb_amount > max_cents:
+                    cb_amount = max_cents
             if cb_amount > 0:
                 buyer_for_cb = Customer.objects.select_for_update(no_key=True).get(pk=order.customer_id)
                 _, cb_created = CreditEntry.objects.get_or_create(
@@ -281,13 +294,18 @@ def apply_order_loyalty_rewards(*, order: Order) -> None:
                         "customer": buyer_for_cb,
                         "kind": CreditEntry.Kind.TOPUP,
                         "amount": cb_amount,
-                        "unit": TOMAN_UNIT,
+                        "unit": order.unit,
                         "confirmed": True,
                         "order": order,
                         "note": f"کش‌بک خرید سفارش {order.number}",
                     },
                 )
                 if cb_created and buyer_for_cb.telegram_id > 0:
+                    cb_fmt = (
+                        f"{format_usd_cents(cb_amount)} به کیف‌پول دلاری شما"
+                        if is_usd_order
+                        else f"مبلغ {format_persian_amount(cb_amount)} {TOMAN_UNIT} به اعتبار کیف‌پول شما"
+                    )
                     CustomerNotification.objects.get_or_create(
                         dedup_key=f"notif:cashback:order:{order.pk}",
                         defaults={
@@ -298,7 +316,7 @@ def apply_order_loyalty_rewards(*, order: Order) -> None:
                             "text": (
                                 f"🎉 هدیهٔ کش‌بک خرید به کیف‌پول شما واریز شد!\n\n"
                                 f"بابت خرید «{' '.join(order.product_name.split())}»، "
-                                f"مبلغ {format_persian_amount(cb_amount)} {TOMAN_UNIT} به اعتبار کیف‌پول شما افزوده شد."
+                                f"{cb_fmt} افزوده شد."
                             ),
                         },
                     )
@@ -312,14 +330,14 @@ def apply_order_loyalty_rewards(*, order: Order) -> None:
                 .exclude(pk=order.pk)
                 .exists()
             )
-            qualifies_amount = order.amount >= cfg.referral_min_order_toman and (
-                order.amount > 0 or cfg.referral_min_order_toman == 0
+            qualifies_amount = order_toman_equiv >= cfg.referral_min_order_toman and (
+                order_toman_equiv > 0 or cfg.referral_min_order_toman == 0
             )
             if not has_prior_confirmed and qualifies_amount:
                 if cfg.referral_reward_kind == LoyaltyRewardSettings.RewardKind.FIXED:
                     ref_bonus = cfg.referral_reward_value
                 else:
-                    ref_bonus = (order.amount * cfg.referral_reward_value) // Decimal(100)
+                    ref_bonus = (order_toman_equiv * cfg.referral_reward_value) // Decimal(100)
                     if cfg.referral_max_reward_toman is not None and ref_bonus > cfg.referral_max_reward_toman:
                         ref_bonus = cfg.referral_max_reward_toman
 

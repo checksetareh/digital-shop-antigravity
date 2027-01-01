@@ -132,6 +132,9 @@ BOT_ADMIN_IDS = frozenset(
 PAYMENT_PUBLIC_BASE_URL = os.environ.get("PAYMENT_PUBLIC_BASE_URL", "").strip().rstrip("/")
 ZIBAL_MERCHANT_ID = os.environ.get("ZIBAL_MERCHANT_ID", "").strip()
 ZARINPAL_MERCHANT_ID = os.environ.get("ZARINPAL_MERCHANT_ID", "").strip()
+CCPAYMENT_APP_ID = os.environ.get("CCPAYMENT_APP_ID", "").strip()
+CCPAYMENT_APP_SECRET = os.environ.get("CCPAYMENT_APP_SECRET", "").strip()
+CRYPTOBOT_API_TOKEN = os.environ.get("CRYPTOBOT_API_TOKEN", "").strip()
 # Live payment processing stays disabled independently of the sandbox.
 PAYMENTS_ENABLED = False
 ZIBAL_SANDBOX_ENABLED = env_bool("ZIBAL_SANDBOX_ENABLED")

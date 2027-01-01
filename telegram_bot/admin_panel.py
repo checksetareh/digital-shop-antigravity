@@ -5,6 +5,8 @@ from django.conf import settings
 
 from catalog.models import DiscountCode, RequiredJoinTarget, SupplierProvider, TOMAN_UNIT
 from catalog.selectors import get_storefront_config
+from orders.crypto_gateways import is_ccpayment_ready, is_cryptobot_ready
+from orders.exchange_rates import format_usd_cents, get_usd_exchange_rate_snapshot
 from orders.gateways import (
     get_gateway_runtime_config,
     is_zarinpal_ready,
@@ -47,6 +49,7 @@ from . import (
     admin_alerts,
     admin_broadcast,
     admin_bulk,
+    admin_crypto,
     admin_features,
     admin_joins,
     admin_manual_orders,
@@ -81,6 +84,8 @@ _TOGGLE_MAP = {
     "zarinpal": ("zarinpal_enabled", "درگاه زرین‌پال"),
     "stars": ("stars_enabled", "پرداخت استارز (Stars)"),
     "c2c": ("card_to_card_enabled", "پرداخت کارت‌به‌کارت"),
+    "cryptobot": ("cryptobot_enabled", "درگاه کریپتوبات تلگرام"),
+    "ccpayment": ("ccpayment_enabled", "درگاه کریپتوی CCPayment"),
 }
 
 
@@ -246,9 +251,22 @@ def render_bot_admin_panel(*, viewer_telegram_id: int | None = None, notice: str
         if (cfg.card_to_card_enabled and active_c2c_cards_cnt > 0)
         else ("🟡 فعال (بدون کارت مقصد)" if cfg.card_to_card_enabled else "🔴 غیرفعال")
     )
+    cb_state = (
+        "🟢 فعال"
+        if (cfg.cryptobot_enabled and is_cryptobot_ready(cfg))
+        else ("🟡 روشن (بدون توکن)" if cfg.cryptobot_enabled else "🔴 غیرفعال")
+    )
+    ccp_state = (
+        "🟢 فعال"
+        if (cfg.ccpayment_enabled and is_ccpayment_ready(cfg))
+        else ("🟡 روشن (بدون کلید)" if cfg.ccpayment_enabled else "🔴 غیرفعال")
+    )
+    fx_snap = get_usd_exchange_rate_snapshot(allow_network=False)
 
     summary = (
         f"وضعیت درگاه تومانی · {toman_routing_status_label(cfg)}\n\n"
+        f"• کریپتوبات (@CryptoBot) · {cb_state} | CCPayment · {ccp_state}\n"
+        f"• نرخ پایهٔ دلار · {_number(fx_snap.base_rate_toman)} ت × {_number(fx_snap.toman_price_rate_percent)}٪ = {_number(fx_snap.effective_rate_toman)} ت\n"
         f"• زیبال ({_mode_label(cfg.zibal_mode)}) · {zibal_state}{zibal_ready}\n"
         f"• زرین‌پال ({_mode_label(cfg.zarinpal_mode)}) · {zarinpal_state}{zarinpal_ready}\n"
         f"• کارت‌به‌کارت بانکی · {c2c_state}"
@@ -288,6 +306,12 @@ def render_bot_admin_panel(*, viewer_telegram_id: int | None = None, notice: str
             InlineKeyboardButton(
                 text="🎛️ کلیدهای امکانات ربات",
                 callback_data=admin_features.OPEN_FEATURES_HUB,
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"🪙 درگاه‌های کریپتو و نرخ دلار ({_number(fx_snap.toman_price_rate_percent)}٪)",
+                callback_data=admin_crypto.OPEN_CRYPTO_HUB,
             ),
         ],
         [
@@ -418,6 +442,16 @@ def render_bot_admin_panel(*, viewer_telegram_id: int | None = None, notice: str
         ],
         [
             InlineKeyboardButton(
+                text=("🟢 CryptoBot: فعال" if cfg.cryptobot_enabled else "🔴 CryptoBot: غیرفعال"),
+                callback_data=f"{TOGGLE_PREFIX}cryptobot",
+            ),
+            InlineKeyboardButton(
+                text=("🟢 CCPayment: فعال" if cfg.ccpayment_enabled else "🔴 CCPayment: غیرفعال"),
+                callback_data=f"{TOGGLE_PREFIX}ccpayment",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
                 text=("🟢 درگاه زیبال: فعال (لمس برای غیرفعال‌سازی)" if cfg.zibal_enabled
                       else "🔴 درگاه زیبال: غیرفعال (لمس برای فعال‌سازی)"),
                 callback_data=f"{TOGGLE_PREFIX}zibal",
@@ -468,14 +502,17 @@ def render_bot_financial_report(period_key: str = "30d") -> CatalogMenu:
     zarinpal = gw_map["zarinpal"]
     c2c = gw_map.get("card_to_card")
     stars = gw_map["telegram_stars"]
+    cryptobot = gw_map.get("cryptobot")
+    ccpayment = gw_map.get("ccpayment")
 
     title = f"📊 گزارش مالی فروشگاه · {window.label}"
     sales_lines = [
         "🧾 فروش سفارش‌ها:",
         f"• سفارش‌های قطعی · {_number(rep.confirmed_orders_count)} مورد",
-        f"• ارزش ناخالص · {_number(rep.gross_catalog_sales_toman)} {TOMAN_UNIT}",
+        f"• ارزش ناخالص تومانی · {_number(rep.gross_catalog_sales_toman)} {TOMAN_UNIT}",
         f"• تخفیف اعمال‌شده · {_number(rep.total_discount_toman)} {TOMAN_UNIT}",
-        f"• فروش نهایی · {_number(rep.billed_order_sales_toman)} {TOMAN_UNIT}",
+        f"• فروش نهایی تومانی · {_number(rep.billed_order_sales_toman)} {TOMAN_UNIT}",
+        f"• فروش نهایی دلاری · {format_usd_cents(rep.billed_order_sales_usd_cents)} ({_number(rep.confirmed_usd_orders_count)} سفارش)",
     ]
     if rep.refunded_sales_toman > 0:
         sales_lines.append(f"• مبالغ بازگشتی · {_number(rep.refunded_sales_toman)} {TOMAN_UNIT}")
@@ -490,14 +527,26 @@ def render_bot_financial_report(period_key: str = "30d") -> CatalogMenu:
             else []
         ),
         f"• تلگرام استارز · {_number(stars.native_total)} ⭐ ({_number(stars.total_count)} تراکنش)",
+        *(
+            [f"• کریپتوبات (@CryptoBot) · ${cryptobot.native_total} ({_number(cryptobot.total_count)} تراکنش)"]
+            if cryptobot is not None
+            else []
+        ),
+        *(
+            [f"• درگاه CCPayment · ${ccpayment.native_total} ({_number(ccpayment.total_count)} تراکنش)"]
+            if ccpayment is not None
+            else []
+        ),
         f"• جمع کل تومانی آنلاین · {_number(rep.total_external_toman_inflow)} {TOMAN_UNIT}",
+        f"• جمع کل ورودی کریپتو · {format_usd_cents(rep.total_external_usd_inflow_cents)}",
     ]
 
     wallet_lines = [
-        "👛 وضعیت کیف‌پول:",
-        f"• شارژ درگاهی در بازه · {_number(rep.period_gateway_topups_toman)} {TOMAN_UNIT} ({_number(rep.period_gateway_topups_count)} مورد)",
-        f"• خرید با کیف‌پول در بازه · {_number(rep.period_wallet_purchases_toman)} {TOMAN_UNIT} ({_number(rep.period_wallet_purchases_count)} سفارش)",
-        f"• ماندهٔ کل اعتبار مشتریان · {_number(rep.wallet_liability_toman)} {TOMAN_UNIT} ({_number(rep.positive_wallet_customers_count)} کاربر)",
+        "👛 وضعیت دو کیف‌پول مستقل (تومانی و دلاری):",
+        f"• شارژ درگاهی تومانی در بازه · {_number(rep.period_gateway_topups_toman)} {TOMAN_UNIT} ({_number(rep.period_gateway_topups_count)} مورد)",
+        f"• خرید با کیف‌پول تومانی در بازه · {_number(rep.period_wallet_purchases_toman)} {TOMAN_UNIT} ({_number(rep.period_wallet_purchases_count)} سفارش)",
+        f"• ماندهٔ کل کیف‌پول تومانی مشتریان · {_number(rep.wallet_liability_toman)} {TOMAN_UNIT} ({_number(rep.positive_wallet_customers_count)} کاربر)",
+        f"• ماندهٔ کل کیف‌پول دلاری مشتریان · {format_usd_cents(rep.wallet_liability_usd_cents)} ({_number(rep.positive_usd_wallet_customers_count)} کاربر)",
     ]
 
     sections = ["\n".join(sales_lines), "\n".join(inflow_lines), "\n".join(wallet_lines)]
@@ -566,6 +615,8 @@ def _clear_admin_subpanel_inputs(bot_id: int, chat_id: int, *, keep: str = "") -
         admin_features.clear_pending_admin_backup_input(bot_id, chat_id)
     if keep != "security":
         admin_security.clear_pending_admin_security_input(bot_id, chat_id)
+    if keep != "crypto":
+        admin_crypto.clear_pending_admin_crypto_input(bot_id, chat_id)
 
 
 def handle_bot_admin_callback(
@@ -593,6 +644,16 @@ def handle_bot_admin_callback(
         return admin_security.handle_admin_security_or_operators_callback(
             data,
             viewer_telegram_id=telegram_id,
+            bot_id=bot_id,
+            chat_id=chat_id,
+            message_id=message_id,
+        )
+    if data.startswith(admin_crypto.CRYPTO_ADMIN_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_SUPER):
+            return _deny_menu()
+        _clear_admin_subpanel_inputs(bot_id, chat_id, keep="crypto")
+        return admin_crypto.handle_admin_crypto_callback(
+            data,
             bot_id=bot_id,
             chat_id=chat_id,
             message_id=message_id,

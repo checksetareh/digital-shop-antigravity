@@ -20,6 +20,7 @@ from django.utils import timezone
 
 from catalog.models import ProductPlan, StockUnit, TOMAN_UNIT, normalize_discount_code
 from catalog.validators import is_valid_https_url
+from .exchange_rates import resolve_plan_toman_price
 from .models import Customer, Order, PaymentAttempt, PaymentGatewaySettings
 from .payment_adapters import CreationRejected, CreationUncertain, GatewayResult, quote_amount
 from .payment_attempts import _check_scope, has_applied_verification, reconcile_attempt, start_attempt
@@ -58,6 +59,14 @@ class GatewayRuntimeConfig:
     phone_verification_scope: str = PaymentGatewaySettings.PhoneVerificationScope.FIAT_IRR
     phone_verification_min_toman: Decimal = Decimal(0)
     auto_reconcile_enabled: bool = True
+    ccpayment_enabled: bool = False
+    ccpayment_mode: str = PaymentGatewaySettings.GatewayMode.LIVE
+    cryptobot_enabled: bool = False
+    cryptobot_mode: str = PaymentGatewaySettings.GatewayMode.LIVE
+    cryptobot_accepted_assets: str = "USDT,TON,BTC,ETH,LTC,TRX,USDC,BNB"
+    usd_rate_source: str = PaymentGatewaySettings.UsdRateSource.LIVE_AUTO
+    usd_toman_manual_rate: Decimal = Decimal(90_000)
+    toman_price_rate_percent: int = 110
 
 
 def get_gateway_runtime_config() -> GatewayRuntimeConfig:
@@ -96,6 +105,14 @@ def get_gateway_runtime_config() -> GatewayRuntimeConfig:
         phone_verification_scope=row.phone_verification_scope,
         phone_verification_min_toman=row.phone_verification_min_toman,
         auto_reconcile_enabled=row.auto_reconcile_enabled,
+        ccpayment_enabled=row.ccpayment_enabled,
+        ccpayment_mode=row.ccpayment_mode,
+        cryptobot_enabled=row.cryptobot_enabled,
+        cryptobot_mode=row.cryptobot_mode,
+        cryptobot_accepted_assets=(row.cryptobot_accepted_assets or "USDT,TON,BTC,ETH,LTC,TRX,USDC,BNB").strip(),
+        usd_rate_source=row.usd_rate_source,
+        usd_toman_manual_rate=row.usd_toman_manual_rate,
+        toman_price_rate_percent=int(row.toman_price_rate_percent),
     )
 
 
@@ -109,6 +126,8 @@ def toggle_gateway_flag(flag_name: str) -> PaymentGatewaySettings:
         "phone_verification_enabled",
         "phone_verification_iran_only",
         "auto_reconcile_enabled",
+        "ccpayment_enabled",
+        "cryptobot_enabled",
     }
     if flag_name not in allowed:
         raise ValidationError("گزینهٔ درگاه معتبر نیست.")
@@ -525,6 +544,7 @@ def _reuse_active_web_checkout(
     expected_customer_input: str = "",
     expected_vip_discount_amount: Decimal | None = None,
     expected_quantity: int = 1,
+    expected_unit_price: Decimal | None = None,
 ):
     now = timezone.now()
     active_order = (
@@ -548,6 +568,10 @@ def _reuse_active_web_checkout(
         expected_vip_discount_amount is None
         or active_order.vip_discount_amount == expected_vip_discount_amount
     )
+    price_matches = (
+        expected_unit_price is None
+        or active_order.unit_price_snapshot == expected_unit_price
+    )
     code_matches = active_order.discount_code_text == expected_discount_code
     qty_matches = active_order.quantity == expected_quantity
     open_attempt = (
@@ -558,12 +582,12 @@ def _reuse_active_web_checkout(
         .first()
     )
     if open_attempt is not None:
-        if not vip_matches or not code_matches or not qty_matches:
+        if not vip_matches or not code_matches or not qty_matches or not price_matches:
             return None
         adapter = adapter_for_web_attempt(open_attempt)
         url = adapter.checkout_url(open_attempt)
         return active_order, open_attempt, url or ""
-    if code_matches and vip_matches and qty_matches and not active_order.payment_unknown:
+    if code_matches and vip_matches and qty_matches and price_matches and not active_order.payment_unknown:
         return active_order, None, ""
     if not active_order.payment_unknown:
         cancel_purchase(customer=customer, order_id=active_order.pk)
@@ -598,6 +622,7 @@ def start_toman_gateway_checkout(
         raise ValidationError("درگاه پرداخت آنلاین تومانی در حال حاضر فعال نیست.")
 
     plan = ProductPlan.objects.sellable().select_related("product").filter(pk=plan_id).first()
+    live_toman_price = resolve_plan_toman_price(plan) if plan is not None else None
     if plan is not None:
         validate_pre_purchase_terms_acceptance(
             required=plan.product.require_terms_acceptance,
@@ -605,8 +630,8 @@ def start_toman_gateway_checkout(
             terms_accepted=bool(terms_accepted),
         )
     expected_vip_disc = (
-        evaluate_automatic_vip_discount(customer=fresh_customer, base_price=plan.price * qty).discount_amount
-        if plan is not None
+        evaluate_automatic_vip_discount(customer=fresh_customer, base_price=live_toman_price * qty).discount_amount
+        if live_toman_price is not None
         else None
     )
 
@@ -619,6 +644,7 @@ def start_toman_gateway_checkout(
         cleaned_input,
         expected_vip_discount_amount=expected_vip_disc,
         expected_quantity=qty,
+        expected_unit_price=live_toman_price,
     )
     if reused is not None and reused[1] is not None:
         assert_customer_phone_verified_for_payment(
@@ -638,9 +664,9 @@ def start_toman_gateway_checkout(
             cfg=cfg,
         )
     else:
-        if plan is None:
+        if plan is None or live_toman_price is None:
             raise ValidationError("این پلن در حال حاضر قابل خرید نیست.")
-        if quoted_price is not None and plan.price != Decimal(quoted_price):
+        if quoted_price is not None and live_toman_price != Decimal(quoted_price):
             raise ValidationError("قیمت پلن تغییر کرده است. خلاصهٔ پلن را دوباره باز کنید.")
         payable_toman = estimate_plan_payable_toman(
             customer=fresh_customer,
@@ -806,7 +832,8 @@ def start_stars_checkout(
     plan = ProductPlan.objects.sellable().select_related("product").filter(pk=plan_id).first()
     if plan is None:
         raise ValidationError("این پلن در حال حاضر قابل خرید نیست.")
-    if quoted_price is not None and plan.price != Decimal(quoted_price):
+    live_toman_price = resolve_plan_toman_price(plan)
+    if quoted_price is not None and live_toman_price != Decimal(quoted_price):
         raise ValidationError("قیمت پلن تغییر کرده است. خلاصهٔ پلن را دوباره باز کنید.")
     validate_pre_purchase_terms_acceptance(
         required=plan.product.require_terms_acceptance,
@@ -814,7 +841,7 @@ def start_stars_checkout(
         terms_accepted=bool(terms_accepted),
     )
 
-    gross_toman = plan.price * qty
+    gross_toman = live_toman_price * qty
     expected_vip = evaluate_automatic_vip_discount(customer=fresh_customer, base_price=gross_toman)
 
     # Reuse an active pending Stars order for the same buyer, plan, quantity, VIP quote, discount code, and account input if still valid.

@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from datetime import timedelta
+from decimal import Decimal
 from uuid import uuid4
 
 from django.conf import settings
@@ -15,10 +16,13 @@ from catalog.models import (
     ProductPlan,
     StockUnit,
     SupplierProvider,
+    TOMAN_UNIT,
+    USD_CENTS_UNIT,
 )
 from catalog.selectors import StorefrontConfig, get_storefront_config
 from config.operations import observe
 from .discounts import evaluate_discount_code, lock_discount_by_raw_code
+from .exchange_rates import compute_toman_price_from_usd, get_usd_exchange_rate_snapshot
 from .models import Customer, Order
 from .security_guards import assert_customer_within_reservation_cap, assert_new_sales_allowed
 from .selectors import due_reservations
@@ -79,6 +83,7 @@ def _plan_snapshot_full(plan):
         "supplier_cost_price",
         "product__require_terms_acceptance",
         "product__account_terms_text",
+        "usd_price",
     )
     sql, params = snapshot.query.sql_with_params()
     with connection.cursor() as cursor:
@@ -101,6 +106,7 @@ def _plan_snapshot_full(plan):
         supplier_cost_price,
         require_terms,
         account_terms_text,
+        usd_price,
     ) = row
     supplier_provider_name = ""
     if supplier_provider_id is not None:
@@ -128,6 +134,7 @@ def _plan_snapshot_full(plan):
         supplier_cost_price,
         bool(require_terms),
         account_terms_text or "",
+        usd_price,
     )
 
 
@@ -198,9 +205,12 @@ def start_purchase(
     discount_code: str | None = None,
     customer_input: str = "",
     terms_accepted: bool = False,
+    currency_unit: str = TOMAN_UNIT,
 ):
     if not isinstance(attempt_key, str) or not attempt_key.strip() or len(attempt_key) > 128:
         raise ValidationError("کلید تلاش خرید نامعتبر است.")
+    if currency_unit not in (TOMAN_UNIT, USD_CENTS_UNIT):
+        raise ValidationError("واحد ارزی سفارش معتبر نیست.")
     qty = clean_order_quantity(quantity)
     # Serialize first insertion of an attempt, including before an order row exists.
     locked_customer = Customer.objects.select_for_update(no_key=True).get(pk=customer.pk)
@@ -230,6 +240,7 @@ def start_purchase(
         supplier_cost_price,
         require_terms,
         account_terms_text,
+        usd_price,
     ) = _plan_snapshot_full(plan)
     is_supplier = supplier_provider_id is not None
     if is_supplier:
@@ -243,7 +254,24 @@ def start_purchase(
         terms_accepted=bool(terms_accepted),
         now=now_ts,
     )
-    gross_price = price * qty
+
+    fx_rate_snapshot = None
+    if currency_unit == USD_CENTS_UNIT:
+        if usd_price is None:
+            raise ValidationError("برای این پلن قیمت دلاری تعریف نشده است.")
+        fx_snap = get_usd_exchange_rate_snapshot(allow_network=False)
+        fx_rate_snapshot = fx_snap.base_rate_toman
+        effective_unit_price = Decimal(
+            int((Decimal(usd_price).quantize(Decimal("0.01")) * Decimal(100)).to_integral_value())
+        )
+    elif usd_price is not None:
+        fx_snap = get_usd_exchange_rate_snapshot(allow_network=False)
+        fx_rate_snapshot = fx_snap.base_rate_toman
+        effective_unit_price = compute_toman_price_from_usd(usd_price, snapshot=fx_snap)
+    else:
+        effective_unit_price = price
+
+    gross_price = effective_unit_price * qty
     vip_quote = evaluate_automatic_vip_discount(customer=locked_customer, base_price=gross_price)
     final_amount = vip_quote.price_after_vip
     coupon_discount_amount = 0
@@ -259,6 +287,8 @@ def start_purchase(
             base_price=gross_price,
             locked_discount=locked_discount,
             vip_quote=vip_quote,
+            currency_unit=currency_unit,
+            fx_base_rate_toman=fx_rate_snapshot,
         )
         final_amount = quote.final_price
         coupon_discount_amount = quote.discount_amount
@@ -269,7 +299,8 @@ def start_purchase(
     order = Order.objects.create(
         customer=locked_customer, plan=plan, attempt_key=attempt_key, number=uuid4().hex,
         product_name=product_name, plan_name=plan_name, duration_days=days,
-        quantity=qty, unit_price_snapshot=price,
+        quantity=qty, unit_price_snapshot=effective_unit_price,
+        exchange_rate_toman_snapshot=fx_rate_snapshot,
         amount=final_amount, discount_amount=discount_amount,
         discount_code=applied_discount, discount_code_text=applied_code_text,
         vip_tier_snapshot=vip_quote.source_key,
@@ -285,7 +316,7 @@ def start_purchase(
         customer_input_prompt_snapshot=prompt_snap,
         terms_accepted_at=terms_ts,
         accepted_terms_snapshot=terms_snap,
-        unit=ProductPlan.PRICE_UNIT,
+        unit=currency_unit,
         reserved_until=now_ts + timedelta(minutes=settings.RESERVATION_TTL_MINUTES),
     )
     if not is_manual and not is_supplier:

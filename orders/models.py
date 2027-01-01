@@ -9,7 +9,7 @@ from django.db import models
 from django.db.models.functions import Now
 from django.utils import timezone
 
-from catalog.models import DISCOUNT_CODE_REGEX, TOMAN_UNIT
+from catalog.models import DISCOUNT_CODE_REGEX, TOMAN_UNIT, USD_CENTS_UNIT
 from catalog.validators import is_valid_https_url
 
 
@@ -205,6 +205,7 @@ class WholeAmountField(models.DecimalField):
 
 class CreditEntry(models.Model):
     TOMAN = TOMAN_UNIT
+    USD_CENTS = USD_CENTS_UNIT
 
     class Kind(models.TextChoices):
         TOPUP = "topup", "شارژ کیف‌پول"
@@ -270,6 +271,9 @@ class CreditEntry(models.Model):
         ]
 
     def __str__(self):
+        if self.unit == USD_CENTS_UNIT and self.amount is not None:
+            usd_val = (Decimal(self.amount) / Decimal(100)).quantize(Decimal("0.01"))
+            return f"{self.get_kind_display()} · ${usd_val}"
         return f"{self.get_kind_display()} · {self.amount} {self.unit}"
 
 
@@ -314,6 +318,13 @@ class Order(models.Model):
     unit_price_snapshot = WholeAmountField(
         "قیمت واحد کاتالوگ در زمان سفارش",
         max_digits=18,
+        decimal_places=0,
+        null=True,
+        blank=True,
+    )
+    exchange_rate_toman_snapshot = WholeAmountField(
+        "نرخ پایهٔ دلار به تومان در زمان سفارش",
+        max_digits=12,
         decimal_places=0,
         null=True,
         blank=True,
@@ -625,6 +636,13 @@ class PaymentAttempt(models.Model):
     expected_amount = WholeAmountField("مبلغ مورد انتظار درگاه", max_digits=24, decimal_places=0)
     expected_unit = models.CharField("واحد مورد انتظار درگاه", max_length=32)
     provider_reference = models.CharField("شناسهٔ درخواست درگاه", max_length=160, null=True, blank=True)
+    checkout_url = models.CharField(
+        "لینک مستقیم صفحهٔ پرداخت درگاه",
+        max_length=600,
+        blank=True,
+        default="",
+        db_default="",
+    )
     status = models.CharField("وضعیت تلاش", max_length=16, choices=Status, default=Status.CREATED)
     reason = models.CharField("علت وضعیت", max_length=64, blank=True, default="")
     created_at = models.DateTimeField("زمان ایجاد", auto_now_add=True)
@@ -778,6 +796,10 @@ class PaymentGatewaySettings(models.Model):
         PRIORITY = "priority", "بر اساس ترتیب اولویت و سرریز سقف روزانه"
         RANDOM = "random", "انتخاب تصادفی بین کارت‌های مجاز"
 
+    class UsdRateSource(models.TextChoices):
+        LIVE_AUTO = "live_auto", "استعلام خودکار لحظه‌ای از بازار آنلاین (نوبیتکس / والکس + نرخ پشتیبان)"
+        MANUAL = "manual", "نرخ دستی ثابت تعیین‌شده در پنل"
+
     class PhoneVerificationScope(models.TextChoices):
         FIAT_IRR = "fiat_irr", "پرداخت‌های بانکی ریالی/تومانی (درگاه آنلاین + کارت‌به‌کارت — پیشنهادی ضدتقلب)"
         ALL_PAYMENTS = "all_payments", "همهٔ روش‌های پرداخت (درگاه تومانی، کارت‌به‌کارت، کیف‌پول و استارز)"
@@ -880,6 +902,119 @@ class PaymentGatewaySettings(models.Model):
             "سرور به‌طور خودکار (هنگام لمس بررسی وضعیت و پیش از انقضای رزرو) پرداخت را از درگاه استعلام و تکمیل می‌کند."
         ),
     )
+    ccpayment_enabled = models.BooleanField(
+        "فعال‌بودن درگاه کریپتویی CCPayment",
+        default=False,
+        db_default=False,
+        help_text="امکان پرداخت مستقیم سفارش‌ها و شارژ کیف‌پول دلاری از طریق صفحهٔ پرداخت کریپتوی CCPayment.",
+    )
+    ccpayment_mode = models.CharField(
+        "حالت درگاه CCPayment",
+        max_length=16,
+        choices=GatewayMode,
+        default=GatewayMode.LIVE,
+        db_default="live",
+    )
+    ccpayment_app_id = models.CharField(
+        "App ID درگاه CCPayment",
+        max_length=128,
+        blank=True,
+        default="",
+        db_default="",
+        help_text="شناسهٔ اپلیکیشن CCPayment (یا تنظیم از طریق متغیر CCPAYMENT_APP_ID در .env).",
+    )
+    ccpayment_app_secret_ciphertext = models.TextField(
+        "App Secret رمزنگاری‌شدهٔ CCPayment",
+        blank=True,
+        default="",
+        db_default="",
+        editable=False,
+    )
+    ccpayment_app_secret_hint = models.CharField(
+        "نمای کلید CCPayment",
+        max_length=24,
+        blank=True,
+        default="",
+        db_default="",
+        editable=False,
+    )
+    cryptobot_enabled = models.BooleanField(
+        "فعال‌بودن درگاه کریپتوبات تلگرام (@CryptoBot)",
+        default=False,
+        db_default=False,
+        help_text="امکان پرداخت مستقیم سفارش‌ها و شارژ کیف‌پول دلاری داخل تلگرام از طریق Crypto Pay API (@CryptoBot).",
+    )
+    cryptobot_mode = models.CharField(
+        "حالت درگاه CryptoBot",
+        max_length=16,
+        choices=GatewayMode,
+        default=GatewayMode.LIVE,
+        db_default="live",
+        help_text="حالت واقعی متصل به @CryptoBot و حالت آزمایشی متصل به @CryptoTestnetBot.",
+    )
+    cryptobot_api_token_ciphertext = models.TextField(
+        "توکن رمزنگاری‌شدهٔ Crypto Pay API",
+        blank=True,
+        default="",
+        db_default="",
+        editable=False,
+    )
+    cryptobot_api_token_hint = models.CharField(
+        "نمای توکن CryptoBot",
+        max_length=24,
+        blank=True,
+        default="",
+        db_default="",
+        editable=False,
+    )
+    cryptobot_accepted_assets = models.CharField(
+        "رمزارزهای مجاز در CryptoBot",
+        max_length=160,
+        blank=True,
+        default="USDT,TON,BTC,ETH,LTC,TRX,USDC,BNB",
+        db_default="USDT,TON,BTC,ETH,LTC,TRX,USDC,BNB",
+        help_text="فهرست رمزارزهای قابل پذیرش هنگام صدور فاکتور دلاری در CryptoBot (جداشده با کاما).",
+    )
+    usd_rate_source = models.CharField(
+        "منبع نرخ دلار به تومان",
+        max_length=16,
+        choices=UsdRateSource,
+        default=UsdRateSource.LIVE_AUTO,
+        db_default="live_auto",
+        help_text="در حالت خودکار، نرخ تتر/دلار به‌طور لحظه‌ای استعلام و کش می‌شود و در صورت عدم دسترسی به شبکه، از آخرین نرخ یا نرخ پشتیبان استفاده می‌گردد.",
+    )
+    usd_toman_manual_rate = WholeAmountField(
+        f"نرخ دستی / پشتیبان هر ۱ دلار ({TOMAN_UNIT})",
+        max_digits=12,
+        decimal_places=0,
+        default=Decimal(90000),
+        validators=[MinValueValidator(Decimal(1000)), MaxValueValidator(Decimal(10_000_000))],
+        help_text="نرخ پایهٔ هر ۱ دلار به تومان (در حالت دستی مستقیماً ملاک است و در حالت خودکار به‌عنوان نرخ پشتیبان اولیه عمل می‌کند).",
+    )
+    usd_toman_last_live_rate = WholeAmountField(
+        f"آخرین نرخ لحظه‌ای دریافت‌شده ({TOMAN_UNIT})",
+        max_digits=12,
+        decimal_places=0,
+        null=True,
+        blank=True,
+        editable=False,
+    )
+    usd_toman_rate_updated_at = models.DateTimeField(
+        "زمان آخرین استعلام نرخ لحظه‌ای دلار",
+        null=True,
+        blank=True,
+        editable=False,
+    )
+    toman_price_rate_percent = models.PositiveIntegerField(
+        "درصد ضریب قیمت تومانی نسبت به نرخ لحظه‌ای دلار (٪)",
+        default=110,
+        db_default=110,
+        validators=[MinValueValidator(50), MaxValueValidator(300)],
+        help_text=(
+            "قیمت تومانی محصول = قیمت دلاری × نرخ لحظه‌ای دلار × (این درصد ÷ ۱۰۰). "
+            "مثلاً ۱۰۵ یعنی ۱۰۵٪ نرخ دلار، یا ۱۱۰ یعنی ۱۰٪ مزیت نسبی قیمت برای خرید دلاری/کریپتو."
+        ),
+    )
     updated_at = models.DateTimeField("آخرین ویرایش", auto_now=True)
 
     class Meta:
@@ -891,8 +1026,20 @@ class PaymentGatewaySettings(models.Model):
                 condition=(
                     models.Q(zibal_mode__in=["sandbox", "live"])
                     & models.Q(zarinpal_mode__in=["sandbox", "live"])
+                    & models.Q(ccpayment_mode__in=["sandbox", "live"])
+                    & models.Q(cryptobot_mode__in=["sandbox", "live"])
                 ),
                 name="orders_gateway_modes_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    usd_rate_source__in=["live_auto", "manual"],
+                    usd_toman_manual_rate__gte=1000,
+                    usd_toman_manual_rate__lte=10_000_000,
+                    toman_price_rate_percent__gte=50,
+                    toman_price_rate_percent__lte=300,
+                ),
+                name="orders_gateway_usd_rate_valid",
             ),
             models.CheckConstraint(
                 condition=models.Q(card_to_card_rotation_mode__in=["round_robin", "priority", "random"]),
@@ -907,11 +1054,50 @@ class PaymentGatewaySettings(models.Model):
             ),
         ]
 
+    def set_ccpayment_app_secret(self, raw_secret: str) -> None:
+        from catalog.stock_crypto import mask_api_key_hint, seal_supplier_secret
+
+        cleaned = (raw_secret or "").strip()
+        if not cleaned:
+            self.ccpayment_app_secret_ciphertext = ""
+            self.ccpayment_app_secret_hint = ""
+            return
+        self.ccpayment_app_secret_ciphertext = seal_supplier_secret(cleaned)
+        self.ccpayment_app_secret_hint = mask_api_key_hint(cleaned)
+
+    def get_ccpayment_app_secret(self) -> str:
+        from catalog.stock_crypto import open_supplier_secret
+
+        if self.ccpayment_app_secret_ciphertext:
+            return open_supplier_secret(self.ccpayment_app_secret_ciphertext)
+        return settings.CCPAYMENT_APP_SECRET
+
+    def set_cryptobot_api_token(self, raw_token: str) -> None:
+        from catalog.stock_crypto import mask_api_key_hint, seal_supplier_secret
+
+        cleaned = (raw_token or "").strip()
+        if not cleaned:
+            self.cryptobot_api_token_ciphertext = ""
+            self.cryptobot_api_token_hint = ""
+            return
+        self.cryptobot_api_token_ciphertext = seal_supplier_secret(cleaned)
+        self.cryptobot_api_token_hint = mask_api_key_hint(cleaned)
+
+    def get_cryptobot_api_token(self) -> str:
+        from catalog.stock_crypto import open_supplier_secret
+
+        if self.cryptobot_api_token_ciphertext:
+            return open_supplier_secret(self.cryptobot_api_token_ciphertext)
+        return settings.CRYPTOBOT_API_TOKEN
+
     def clean(self):
         super().clean()
         self.pk = 1
         self.public_base_url = (self.public_base_url or "").strip().rstrip("/")
         self.card_to_card_instructions = (self.card_to_card_instructions or "").strip()
+        self.ccpayment_app_id = (self.ccpayment_app_id or "").strip()
+        raw_assets = [a.strip().upper() for a in (self.cryptobot_accepted_assets or "").split(",") if a.strip()]
+        self.cryptobot_accepted_assets = ",".join(raw_assets) or "USDT,TON,BTC,ETH,LTC,TRX,USDC,BNB"
         if self.public_base_url and not is_valid_https_url(self.public_base_url + "/"):
             raise ValidationError({"public_base_url": "نشانی پایه باید یک آدرس معتبر با پیشوند https:// باشد."})
 
@@ -946,6 +1132,13 @@ class WalletTopUp(models.Model):
     expected_amount = WholeAmountField("مبلغ مورد انتظار درگاه", max_digits=24, decimal_places=0)
     expected_unit = models.CharField("واحد مورد انتظار درگاه", max_length=32)
     provider_reference = models.CharField("شناسهٔ درخواست درگاه", max_length=160, null=True, blank=True)
+    checkout_url = models.CharField(
+        "لینک مستقیم صفحهٔ پرداخت درگاه",
+        max_length=600,
+        blank=True,
+        default="",
+        db_default="",
+    )
     transaction_reference = models.CharField("مرجع تراکنش تأییدشده", max_length=160, null=True, blank=True)
     bank_reference = models.CharField("مرجع بانکی", max_length=160, blank=True, default="", db_default="")
     status = models.CharField("وضعیت شارژ", max_length=16, choices=Status, default=Status.CREATED)

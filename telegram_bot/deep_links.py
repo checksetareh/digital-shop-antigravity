@@ -21,6 +21,7 @@ from catalog.selectors import (
     get_storefront_config,
     normalize_product_search,
 )
+from orders.exchange_rates import format_usd_decimal, resolve_plan_toman_price
 from orders.loyalty import ensure_customer_referral_code, get_loyalty_runtime_config
 from orders.models import Customer
 from .catalog import (
@@ -164,9 +165,11 @@ def render_admin_plan_channel_links_menu(plan_id: int, *, bot_username: str) -> 
         if bot_username
         else "\n⚠️ نکته: TELEGRAM_BOT_USERNAME در تنظیمات خالی است؛ هنگام اتصال زنده به تلگرام، لینک کامل https://t.me/... خودکار ساخته می‌شود."
     )
+    eff_tmn = resolve_plan_toman_price(plan)
+    usd_part = f" · {format_usd_decimal(plan.usd_price, include_persian_unit=False)}" if plan.usd_price is not None else ""
     body = (
         f"محصول · {prod.name}\n"
-        f"پلن · {plan.name} ({_number(plan.duration_days)} روز — {_number(plan.price)} {TOMAN_UNIT})\n\n"
+        f"پلن · {plan.name} ({_number(plan.duration_days)} روز — {_number(eff_tmn)} {TOMAN_UNIT}{usd_part})\n\n"
         f"🎯 لینک مستقیم ورود به همین پلن:\n{plan_url}\n\n"
         f"🛍️ لینک مستقیم صفحهٔ این محصول:\n{prod_url}\n\n"
         f"📂 لینک مستقیم دسته‌بندی ({prod.category.name}):\n{cat_url}"
@@ -213,6 +216,7 @@ def build_channel_promotional_post_sync(plan_id: int, *, bot_username: str) -> C
     else:
         delivery_line = "👨‍💻 تحویل: فعال‌سازی اختصاصی توسط تیم پشتیبانی"
 
+    eff_tmn = resolve_plan_toman_price(plan)
     lines = [
         f"🔥 {prod.name} — {plan.name}",
     ]
@@ -221,14 +225,24 @@ def build_channel_promotional_post_sync(plan_id: int, *, bot_username: str) -> C
     lines.extend([
         "",
         f"⏱️ مدت اعتبار · {_number(plan.duration_days)} روز",
-        f"💳 قیمت · {_number(plan.price)} {TOMAN_UNIT}",
+        *(
+            [f"💵 قیمت دلاری (کریپتو) · {format_usd_decimal(plan.usd_price)}"]
+            if plan.usd_price is not None
+            else []
+        ),
+        f"💳 قیمت تومانی · {_number(eff_tmn)} {TOMAN_UNIT}",
         delivery_line,
         f"🏪 {cfg.store_name}",
     ])
     text = "\n".join(lines)
+    btn_price_lbl = (
+        f"{format_usd_decimal(plan.usd_price, include_persian_unit=False)} / {_number(eff_tmn)} {TOMAN_UNIT}"
+        if plan.usd_price is not None
+        else f"{_number(eff_tmn)} {TOMAN_UNIT}"
+    )
     markup = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=f"🛒 خرید فوری از ربات ({_number(plan.price)} {TOMAN_UNIT})", url=plan_url)]
+            [InlineKeyboardButton(text=f"🛒 خرید فوری از ربات ({btn_price_lbl})", url=plan_url)]
         ]
     )
 
@@ -297,8 +311,10 @@ def build_inline_query_results_sync(
             object_id=plan.pk,
             referral_code=ref_code,
         )
+        eff_tmn = resolve_plan_toman_price(plan)
+        usd_tag = f"{format_usd_decimal(plan.usd_price, include_persian_unit=False)} / " if plan.usd_price is not None else ""
         title = f"{prod.name} — {plan.name}"
-        desc = f"{_number(plan.price)} {TOMAN_UNIT} · {_number(plan.duration_days)} روز · {avail_lbl}"
+        desc = f"{usd_tag}{_number(eff_tmn)} {TOMAN_UNIT} · {_number(plan.duration_days)} روز · {avail_lbl}"
 
         msg_lines = [
             f"🛍️ {prod.name} — {plan.name}",
@@ -307,11 +323,16 @@ def build_inline_query_results_sync(
             msg_lines.append(_shorten(prod.description.strip(), 260))
         msg_lines.extend([
             f"⏱️ مدت · {_number(plan.duration_days)} روز",
-            f"💳 قیمت · {_number(plan.price)} {TOMAN_UNIT} ({avail_lbl})",
+            *(
+                [f"💵 قیمت دلاری (کریپتو) · {format_usd_decimal(plan.usd_price)}"]
+                if plan.usd_price is not None
+                else []
+            ),
+            f"💳 قیمت · {_number(eff_tmn)} {TOMAN_UNIT} ({avail_lbl})",
             f"🏪 {cfg.store_name}",
         ])
         btn_lbl = (
-            f"🛒 مشاهده و خرید فوری ({_number(plan.price)} {TOMAN_UNIT})"
+            f"🛒 مشاهده و خرید فوری ({usd_tag}{_number(eff_tmn)} {TOMAN_UNIT})"
             if is_ready
             else "🔔 مشاهده در ربات (موجود شد خبرم کن)"
         )

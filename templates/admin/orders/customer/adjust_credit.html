@@ -14,7 +14,8 @@
     <p>
       مشتری: <strong><bdi>{{ customer.display_name }}</bdi></strong>
       (شناسهٔ تلگرام: <bdi>{{ customer.telegram_id }}</bdi>) ·
-      موجودی فعلی کیف‌پول: <strong>{{ current_balance }}</strong>
+      موجودی کیف‌پول تومانی: <strong>{{ current_balance }}</strong>
+      {% if current_usd_balance %} · موجودی کیف‌پول دلاری: <strong>{{ current_usd_balance }}</strong>{% endif %}
     </p>
 
     {% if form.errors %}
@@ -26,6 +27,15 @@
       {% csrf_token %}
       {{ form.token }}
       <fieldset class="module aligned">
+        {% if form.currency_unit %}
+        <div class="form-row{% if form.currency_unit.errors %} errors{% endif %}">
+          {{ form.currency_unit.errors }}
+          <div>
+            <label for="{{ form.currency_unit.id_for_label }}">{{ form.currency_unit.label }}:</label>
+            {{ form.currency_unit }}
+          </div>
+        </div>
+        {% endif %}
         <div class="form-row{% if form.operation.errors %} errors{% endif %}">
           {{ form.operation.errors }}
           <div>

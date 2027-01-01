@@ -12,8 +12,9 @@ from django.db.models import F, Q
 from django.db.models.functions import Now
 from django.utils import timezone
 
-from catalog.models import ProductPlan, StockUnit, TOMAN_UNIT
+from catalog.models import ProductPlan, StockUnit, TOMAN_UNIT, USD_CENTS_UNIT
 from catalog.selectors import LOW_STOCK_LIMIT, low_stock_plans
+from .exchange_rates import format_money_amount, resolve_plan_toman_price
 from .models import (
     AdminAlertEvent,
     AdminAlertSettings,
@@ -35,6 +36,8 @@ _PROVIDER_LABELS = {
     "zarinpal": "درگاه آنلاین زرین‌پال",
     "telegram_stars": "تلگرام استارز (Telegram Stars)",
     "card_to_card": "کارت‌به‌کارت بانکی (تأیید اپراتور)",
+    "cryptobot": "کریپتوبات تلگرام (@CryptoBot)",
+    "ccpayment": "درگاه کریپتوی CCPayment",
 }
 
 
@@ -230,7 +233,7 @@ def _payment_method_label(order: Order, receipt: PaymentReceipt) -> str:
             if order.vip_discount_amount > 0 and not order.discount_code_text:
                 return "رایگان با تخفیف ۱۰۰٪ VIP / اختصاصی"
             return "رایگان با کد تخفیف ۱۰۰٪"
-        return "کیف‌پول فروشگاه"
+        return "کیف‌پول دلاری فروشگاه" if order.unit == USD_CENTS_UNIT else "کیف‌پول فروشگاه"
     if order.amount == 0:
         return "رایگان"
     return "ثبت سیستمی / آزمایشی"
@@ -270,25 +273,25 @@ def enqueue_purchase_and_stock_alerts(*, order: Order, receipt: PaymentReceipt) 
             f"شمارهٔ سفارش · {order.number}",
             f"مشتری · {_customer_badge(customer)}",
             f"محصول · {' '.join(order.product_name.split())} — {' '.join(order.plan_name.split())} ({format_persian_amount(order.duration_days)} روز){qty_suffix}",
-            f"مبلغ نهایی · {format_persian_amount(order.amount)} {order.unit}",
+            f"مبلغ نهایی · {format_money_amount(order.amount, order.unit)}",
         ]
         if order.discount_amount > 0:
             coupon_part_amt = max(Decimal(0), order.discount_amount - order.vip_discount_amount)
             if order.vip_discount_amount > 0 and coupon_part_amt > 0:
                 lines.append(
-                    f"تخفیف اعمال‌شده · کل {format_persian_amount(order.discount_amount)} {order.unit} "
+                    f"تخفیف اعمال‌شده · کل {format_money_amount(order.discount_amount, order.unit)} "
                     f"(VIP {format_persian_amount(order.vip_discount_percent_snapshot)}٪: "
-                    f"{format_persian_amount(order.vip_discount_amount)} + کد {order.discount_code_text}: "
-                    f"{format_persian_amount(coupon_part_amt)})"
+                    f"{format_money_amount(order.vip_discount_amount, order.unit)} + کد {order.discount_code_text}: "
+                    f"{format_money_amount(coupon_part_amt, order.unit)})"
                 )
             elif order.vip_discount_amount > 0:
                 lines.append(
-                    f"تخفیف اعمال‌شده · {format_persian_amount(order.vip_discount_amount)} {order.unit} "
+                    f"تخفیف اعمال‌شده · {format_money_amount(order.vip_discount_amount, order.unit)} "
                     f"(تخفیف خودکار VIP / اختصاصی {format_persian_amount(order.vip_discount_percent_snapshot)}٪)"
                 )
             else:
                 code_part = f" (کد {order.discount_code_text})" if order.discount_code_text else ""
-                lines.append(f"تخفیف اعمال‌شده · {format_persian_amount(order.discount_amount)} {order.unit}{code_part}")
+                lines.append(f"تخفیف اعمال‌شده · {format_money_amount(order.discount_amount, order.unit)}{code_part}")
         lines.append(f"روش پرداخت · {_payment_method_label(order, receipt)}")
         if order.is_supplier_fulfillment:
             sup_lbl = order.supplier_provider_name_snapshot or "API خارجی"
@@ -340,7 +343,7 @@ def enqueue_purchase_and_stock_alerts(*, order: Order, receipt: PaymentReceipt) 
             heading,
             f"دسته‌بندی · {' '.join(plan_obj.product.category.name.split())}",
             f"محصول · {' '.join(plan_obj.product.name.split())}",
-            f"پلن · {' '.join(plan_obj.name.split())} ({format_persian_amount(plan_obj.price)} {TOMAN_UNIT})",
+            f"پلن · {' '.join(plan_obj.name.split())} ({format_persian_amount(resolve_plan_toman_price(plan_obj))} {TOMAN_UNIT})",
             stock_line,
             f"حد آستانهٔ تنظیم‌شده در پنل · {format_persian_amount(cfg.low_stock_threshold)} عدد",
         ]
@@ -367,13 +370,14 @@ def enqueue_wallet_topup_alert(*, topup: WalletTopUp, new_balance: Decimal) -> N
     if topup.provider == "telegram_stars":
         method = f"{method} ({format_persian_amount(int(topup.expected_amount))} ⭐)"
 
+    wallet_kind = "کیف‌پول دلاری" if topup.credit_unit == USD_CENTS_UNIT else "کیف‌پول"
     lines = [
-        "💳 شارژ موفق کیف‌پول مشتری",
+        f"💳 شارژ موفق {wallet_kind} مشتری",
         f"شمارهٔ تراکنش · {topup.number}",
         f"مشتری · {_customer_badge(customer)}",
-        f"مبلغ شارژ · {format_persian_amount(topup.credit_amount)} {topup.credit_unit}",
+        f"مبلغ شارژ · {format_money_amount(topup.credit_amount, topup.credit_unit)}",
         f"روش پرداخت · {method}",
-        f"👛 اعتبار فعلی کیف‌پول مشتری · {format_persian_amount(new_balance)} {TOMAN_UNIT}",
+        f"👛 اعتبار فعلی {wallet_kind} مشتری · {format_money_amount(new_balance, topup.credit_unit)}",
     ]
     AdminAlertEvent.objects.get_or_create(
         dedup_key=f"topup:{topup.pk}",
@@ -394,13 +398,14 @@ def enqueue_manual_wallet_topup_alert(*, entry: CreditEntry, customer: Customer,
     if not cfg.enabled or not cfg.target_chat_id or not cfg.notify_wallet_topup:
         return
 
+    wallet_kind = "کیف‌پول دلاری" if entry.unit == USD_CENTS_UNIT else "کیف‌پول"
     lines = [
-        "💳 افزایش دستی اعتبار کیف‌پول توسط مدیر",
+        f"💳 افزایش دستی اعتبار {wallet_kind} توسط مدیر",
         f"مشتری · {_customer_badge(customer)}",
-        f"مبلغ افزوده‌شده · {format_persian_amount(entry.amount)} {entry.unit}",
+        f"مبلغ افزوده‌شده · {format_money_amount(entry.amount, entry.unit)}",
         f"ثبت‌کننده · {actor.get_username()}",
         f"توضیح · {entry.note}",
-        f"👛 اعتبار فعلی کیف‌پول مشتری · {format_persian_amount(new_balance)} {TOMAN_UNIT}",
+        f"👛 اعتبار فعلی {wallet_kind} مشتری · {format_money_amount(new_balance, entry.unit)}",
     ]
     AdminAlertEvent.objects.get_or_create(
         dedup_key=f"manual_topup:{entry.pk}",

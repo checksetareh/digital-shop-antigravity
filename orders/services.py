@@ -46,3 +46,10 @@ def get_credit_balance(customer):
         return None
     confirmed = CreditEntry.objects.filter(customer=customer, confirmed=True, unit=CreditEntry.TOMAN)
     return confirmed.aggregate(balance=Sum("amount", default=Decimal(0)))["balance"]
+
+
+def get_usd_credit_balance(customer) -> int | None:
+    if not get_storefront_config().store_credit_enabled:
+        return None
+    confirmed = CreditEntry.objects.filter(customer=customer, confirmed=True, unit=CreditEntry.USD_CENTS)
+    return int(confirmed.aggregate(balance=Sum("amount", default=Decimal(0)))["balance"])

@@ -28,7 +28,9 @@ from orders.bot_catalog_admin import (
     update_plan_duration_days,
     update_plan_price_toman,
     update_plan_stars_price,
+    update_plan_usd_price,
 )
+from orders.exchange_rates import format_usd_decimal, resolve_plan_toman_price
 from orders.models import StockWaitlistEntry
 from .catalog import CatalogMenu, HOME, HOME_LABEL, _button, _date, _message, _number, _shorten, _text_length
 
@@ -42,6 +44,7 @@ ASK_RESTOCK_CODE_PREFIX = STOCK_ADMIN_PREFIX + "rc:"
 ASK_RESTOCK_SINGLE_PREFIX = STOCK_ADMIN_PREFIX + "rt:"
 ASK_RESTOCK_LINK_PREFIX = STOCK_ADMIN_PREFIX + "rl:"
 ASK_PRICE_PREFIX = STOCK_ADMIN_PREFIX + "pr:"
+ASK_USD_PRICE_PREFIX = STOCK_ADMIN_PREFIX + "usd:"
 ASK_STARS_PREFIX = STOCK_ADMIN_PREFIX + "st:"
 ASK_DAYS_PREFIX = STOCK_ADMIN_PREFIX + "dy:"
 ASK_GUIDE_PREFIX = STOCK_ADMIN_PREFIX + "gd:"
@@ -158,9 +161,11 @@ def render_admin_stock_hub(*, filter_mode: str = "low", page: int = 1, notice: s
         )
         wait_badge = f" · 🔔{_number(p.waiting_customers_cnt)}" if p.waiting_customers_cnt > 0 else ""
         lbl = _shorten(f"{icon} {p.product.name} — {p.name}", 28)
+        eff_tmn = resolve_plan_toman_price(p)
+        usd_tag = f"{format_usd_decimal(p.usd_price, include_persian_unit=False)} / " if p.usd_price is not None else ""
         rows.append([
             InlineKeyboardButton(
-                text=f"{lbl} ({_number(p.price)} ت · {stock_badge}{wait_badge})",
+                text=f"{lbl} ({usd_tag}{_number(eff_tmn)} ت · {stock_badge}{wait_badge})",
                 callback_data=f"{PLAN_VIEW_PREFIX}{p.pk}",
             )
         ])
@@ -201,6 +206,12 @@ def render_admin_plan_detail(plan_id: int, *, notice: str = "") -> CatalogMenu:
         else ("👨‍💻 تحویل دستی اپراتور" if plan.manual_fulfillment else "📦 تحویل خودکار از انبار کد/اکانت")
     )
 
+    eff_tmn = resolve_plan_toman_price(plan)
+    usd_lbl = (
+        f"{format_usd_decimal(plan.usd_price)} (مبنای قیمت لحظه‌ای تومانی و پرداخت کریپتو)"
+        if plan.usd_price is not None
+        else "ثبت‌نشده (فقط قیمت ثابت تومانی)"
+    )
     title = f"⚙️ مدیریت پلن · {_shorten(plan.product.name, 26)}"
     lines = [
         f"دسته‌بندی · {plan.product.category.name}",
@@ -208,7 +219,8 @@ def render_admin_plan_detail(plan_id: int, *, notice: str = "") -> CatalogMenu:
         f"پلن · {plan.name} ({_number(plan.duration_days)} روز)",
         f"وضعیت · {state_lbl}",
         f"نوع تحویل · {mode_lbl}",
-        f"💰 قیمت فعلی · {_number(plan.price)} {TOMAN_UNIT}",
+        f"💵 قیمت دلاری ($) · {usd_lbl}",
+        f"💰 قیمت تومانی مؤثر · {_number(eff_tmn)} {TOMAN_UNIT}",
         f"⭐ قیمت استارز · {stars_lbl}",
     ]
     if not plan.is_on_demand_fulfillment:
@@ -250,11 +262,14 @@ def render_admin_plan_detail(plan_id: int, *, notice: str = "") -> CatalogMenu:
         ])
 
     rows.append([
+        InlineKeyboardButton(text="💵 قیمت دلاری ($)", callback_data=f"{ASK_USD_PRICE_PREFIX}{plan.pk}"),
         InlineKeyboardButton(text="💰 تغییر قیمت تومانی", callback_data=f"{ASK_PRICE_PREFIX}{plan.pk}"),
-        InlineKeyboardButton(text="⭐ تغییر قیمت استارز", callback_data=f"{ASK_STARS_PREFIX}{plan.pk}"),
     ])
     rows.append([
+        InlineKeyboardButton(text="⭐ تغییر قیمت استارز", callback_data=f"{ASK_STARS_PREFIX}{plan.pk}"),
         InlineKeyboardButton(text="⏱️ تغییر مدت (روز)", callback_data=f"{ASK_DAYS_PREFIX}{plan.pk}"),
+    ])
+    rows.append([
         InlineKeyboardButton(text="📖 ویرایش راهنما", callback_data=f"{ASK_GUIDE_PREFIX}{plan.pk}"),
     ])
     rows.append([
@@ -621,6 +636,19 @@ def handle_admin_stock_or_coupon_callback(
             False,
         )
 
+    if data.startswith(ASK_USD_PRICE_PREFIX):
+        pid = int(data[len(ASK_USD_PRICE_PREFIX) :])
+        cache.set(pending_input_key(bot_id, chat_id), ("edit_usd_price", message_id, pid), STATE_TTL)
+        return (
+            _render_prompt(
+                "💵 تنظیم قیمت دلاری ($) پلن",
+                "قیمت پایهٔ دلاری این پلن را وارد کنید (مثلاً 4.99 یا 10؛ قیمت تومانی خودکار بر اساس نرخ لحظه‌ای دلار + درصد پنل محاسبه خواهد شد.\n"
+                "برای حذف قیمت دلاری و بازگشت به قیمت ثابت تومانی، عدد 0 یا - بفرستید):",
+                f"{PLAN_VIEW_PREFIX}{pid}",
+            ),
+            False,
+        )
+
     if data.startswith(ASK_PRICE_PREFIX):
         pid = int(data[len(ASK_PRICE_PREFIX) :])
         cache.set(pending_input_key(bot_id, chat_id), ("edit_price", message_id, pid), STATE_TTL)
@@ -862,6 +890,29 @@ def apply_typed_or_file_admin_stock_input_sync(
                 f"\n📦 موجودی آزاد فعلی · {_number(res.available_after)} عدد{wait_note}"
             )
             return render_admin_plan_detail(target_id, notice=notice), res.waitlist_notified_count > 0
+
+        if mode == "edit_usd_price":
+            try:
+                p = update_plan_usd_price(plan_id=target_id, raw_usd=raw_text)
+            except ValidationError as exc:
+                return (
+                    _render_prompt(
+                        "💵 تنظیم قیمت دلاری ($) پلن",
+                        "مبلغ دلاری معتبر (مثلاً 4.99 یا 10، یا - برای حذف) وارد کنید:",
+                        f"{PLAN_VIEW_PREFIX}{target_id}",
+                        error_notice=" ".join(exc.messages),
+                    ),
+                    False,
+                )
+            clear_pending_input(bot_id, chat_id)
+            if p.usd_price is not None:
+                msg = (
+                    f"✅ قیمت دلاری روی {format_usd_decimal(p.usd_price)} ذخیره شد "
+                    f"(قیمت تومانی فعلی: {_number(resolve_plan_toman_price(p))} {TOMAN_UNIT})."
+                )
+            else:
+                msg = "✅ قیمت دلاری حذف شد و پلن به حالت قیمت ثابت تومانی بازگشت."
+            return render_admin_plan_detail(p.pk, notice=msg), False
 
         if mode == "edit_price":
             try:

@@ -6,7 +6,7 @@ from django.db.models import Count, Exists, OuterRef, Subquery, Sum
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
-from catalog.models import TOMAN_UNIT
+from catalog.models import TOMAN_UNIT, USD_CENTS_UNIT
 from .models import CardToCardSubmission, CreditEntry, Customer, Order, OrderSettlement, PaymentAttempt, PaymentReceipt
 from .vip import customer_net_confirmed_spend_subquery
 
@@ -58,11 +58,18 @@ def order_financial_summary(orders):
 
 
 def customers_with_wallet_summary(customers=None):
-    """Annotate confirmed Toman balance and confirmed order count without Cartesian joins."""
+    """Annotate confirmed Toman & USD balances and confirmed order count without Cartesian joins."""
     if customers is None:
         customers = Customer.objects.all()
     balance_sq = (
         CreditEntry.objects.filter(customer_id=OuterRef("pk"), confirmed=True, unit=TOMAN_UNIT)
+        .order_by()
+        .values("customer_id")
+        .annotate(total=Sum("amount"))
+        .values("total")
+    )
+    usd_balance_sq = (
+        CreditEntry.objects.filter(customer_id=OuterRef("pk"), confirmed=True, unit=USD_CENTS_UNIT)
         .order_by()
         .values("customer_id")
         .annotate(total=Sum("amount"))
@@ -77,6 +84,7 @@ def customers_with_wallet_summary(customers=None):
     )
     return customers.annotate(
         confirmed_balance=Coalesce(Subquery(balance_sq), Decimal(0)),
+        confirmed_usd_balance=Coalesce(Subquery(usd_balance_sq), Decimal(0)),
         confirmed_orders_total=Coalesce(Subquery(orders_sq), 0),
         net_spent_toman=Coalesce(Subquery(customer_net_confirmed_spend_subquery()), Decimal(0)),
     )

@@ -7,17 +7,21 @@ from typing import Protocol
 
 from django.core.exceptions import ValidationError
 
-from catalog.models import TOMAN_UNIT
+from catalog.models import TOMAN_UNIT, USD_CENTS_UNIT
 from .models import Order, PaymentAttempt
 
 
 def quote_amount(amount, source_unit, gateway_unit, *, stars_price=None):
-    if source_unit != TOMAN_UNIT or type(amount) not in (int, Decimal):
+    if source_unit not in (TOMAN_UNIT, USD_CENTS_UNIT) or type(amount) not in (int, Decimal):
         raise ValidationError("مبنای قیمت باید مبلغ صحیح سفارش به تومان باشد.")
     if isinstance(amount, Decimal) and not amount.is_finite():
         raise ValidationError("مبلغ سفارش نامعتبر است.")
     if amount < 0 or amount != int(amount):
         raise ValidationError("مبلغ سفارش نامعتبر است.")
+    if source_unit == USD_CENTS_UNIT:
+        if gateway_unit == USD_CENTS_UNIT:
+            return int(amount)
+        raise ValidationError("برای این واحد، قیمت معتبر درگاه تعیین نشده است.")
     if gateway_unit == TOMAN_UNIT:
         return int(amount)
     if gateway_unit == "ریال":

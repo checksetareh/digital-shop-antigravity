@@ -144,6 +144,7 @@ class StorefrontProductItem:
     plan_price: Decimal
     has_manual_plan: bool = False
     has_supplier_plan: bool = False
+    plan_usd_price: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -452,6 +453,11 @@ def get_home_snapshot() -> HomeSnapshot:
             plan_price=Decimal(str(item["plan_price"])),
             has_manual_plan=bool(item.get("has_manual_plan", False)),
             has_supplier_plan=bool(item.get("has_supplier_plan", False)),
+            plan_usd_price=(
+                Decimal(str(item["plan_usd_price"]))
+                if item.get("plan_usd_price") is not None
+                else None
+            ),
         )
         for item in (raw_products or [])
     ]
@@ -551,6 +557,7 @@ def storefront_products(*, search=None):
             first_plan_id=Min("plans__pk"),
             last_plan_id=Max("plans__pk"),
             plan_price=Min("plans__price"),
+            plan_usd_price=Min("plans__usd_price"),
             has_manual_plan=Coalesce(
                 BoolOr("plans__manual_fulfillment", filter=Q(plans__is_active=True)),
                 Value(False),

@@ -8,7 +8,15 @@ from django.core.exceptions import ValidationError
 from django.db.models import Q
 from django.utils import timezone
 
-from catalog.models import DISCOUNT_CODE_REGEX, DiscountCode, ProductPlan, TOMAN_UNIT, normalize_discount_code
+from catalog.models import (
+    DISCOUNT_CODE_REGEX,
+    DiscountCode,
+    ProductPlan,
+    TOMAN_UNIT,
+    USD_CENTS_UNIT,
+    normalize_discount_code,
+)
+from .exchange_rates import format_usd_cents, get_usd_exchange_rate_snapshot, resolve_plan_toman_price
 from .models import Customer, Order
 from .vip import AutomaticVipQuote, evaluate_automatic_vip_discount
 
@@ -40,16 +48,40 @@ def active_discount_orders_q(now=None) -> Q:
     )
 
 
-def compute_discount_amount(discount: DiscountCode, base_price: Decimal) -> Decimal:
+def _toman_to_usd_cents(toman_val: Decimal | int, fx_base_rate_toman: Decimal | None) -> int:
+    toman_dec = Decimal(toman_val)
+    if toman_dec <= 0:
+        return 0
+    rate = fx_base_rate_toman or get_usd_exchange_rate_snapshot(allow_network=False).base_rate_toman
+    return max(1, int(((toman_dec * Decimal(100)) / Decimal(rate)).to_integral_value()))
+
+
+def compute_discount_amount(
+    discount: DiscountCode,
+    base_price: Decimal,
+    *,
+    currency_unit: str = TOMAN_UNIT,
+    fx_base_rate_toman: Decimal | None = None,
+) -> Decimal:
     whole_base = int(base_price)
     if whole_base <= 0:
         return Decimal(0)
     if discount.kind == DiscountCode.Kind.PERCENT:
         raw = (whole_base * int(discount.value)) // 100
         if discount.max_discount_amount is not None:
-            raw = min(raw, int(discount.max_discount_amount))
+            cap = (
+                _toman_to_usd_cents(discount.max_discount_amount, fx_base_rate_toman)
+                if currency_unit == USD_CENTS_UNIT
+                else int(discount.max_discount_amount)
+            )
+            raw = min(raw, cap)
         return Decimal(min(whole_base, raw))
-    return Decimal(min(whole_base, int(discount.value)))
+    fixed_val = (
+        _toman_to_usd_cents(discount.value, fx_base_rate_toman)
+        if currency_unit == USD_CENTS_UNIT
+        else int(discount.value)
+    )
+    return Decimal(min(whole_base, fixed_val))
 
 
 def lock_discount_by_raw_code(raw_code: str) -> DiscountCode | None:
@@ -70,6 +102,8 @@ def evaluate_discount_code(
     base_price: Decimal,
     locked_discount: DiscountCode | None = None,
     vip_quote: AutomaticVipQuote | None = None,
+    currency_unit: str = TOMAN_UNIT,
+    fx_base_rate_toman: Decimal | None = None,
     lock: bool = False,
     now=None,
 ) -> DiscountQuote:
@@ -116,7 +150,13 @@ def evaluate_discount_code(
     ):
         raise ValidationError("این کد تخفیف شامل این محصول یا پلن نمی‌شود.")
 
-    if base_price < discount.min_order_amount:
+    if currency_unit == USD_CENTS_UNIT:
+        min_required = _toman_to_usd_cents(discount.min_order_amount, fx_base_rate_toman)
+        if min_required > 0 and base_price < min_required:
+            raise ValidationError(
+                f"این کد تخفیف فقط برای سفارش‌های حداقل {format_usd_cents(min_required)} فعال است."
+            )
+    elif base_price < discount.min_order_amount:
         minimum = _format_toman(discount.min_order_amount)
         raise ValidationError(f"این کد تخفیف فقط برای پلن‌های حداقل {minimum} {TOMAN_UNIT} فعال است.")
 
@@ -138,7 +178,12 @@ def evaluate_discount_code(
         if code_uses.filter(customer=customer).count() >= discount.max_uses_per_customer:
             raise ValidationError("شما قبلاً به سقف مجاز از این کد تخفیف استفاده کرده‌اید.")
 
-    discount_amount = compute_discount_amount(discount, price_after_vip)
+    discount_amount = compute_discount_amount(
+        discount,
+        price_after_vip,
+        currency_unit=currency_unit,
+        fx_base_rate_toman=fx_base_rate_toman,
+    )
     if discount_amount <= 0:
         raise ValidationError("مقدار تخفیف روی این پلن صفر است.")
 
@@ -157,24 +202,31 @@ def preview_discount_for_plan(
     customer: Customer | None,
     plan_id: int,
     quantity: int = 1,
+    currency_unit: str = TOMAN_UNIT,
 ) -> DiscountQuote:
     if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1:
         raise ValidationError("تعداد انتخابی معتبر نیست.")
     plan = (
         ProductPlan.objects.sellable()
         .select_related("product")
-        .only("id", "price", "product_id", "product__category_id")
+        .only("id", "price", "usd_price", "product_id", "product__category_id")
         .filter(pk=plan_id)
         .first()
     )
     if plan is None:
         raise ValidationError("این پلن در حال حاضر قابل فروش نیست.")
+    if currency_unit == USD_CENTS_UNIT and plan.usd_price is not None:
+        unit_price = Decimal(int((Decimal(plan.usd_price).quantize(Decimal("0.01")) * Decimal(100)).to_integral_value()))
+    else:
+        unit_price = resolve_plan_toman_price(plan)
+        currency_unit = TOMAN_UNIT
     return evaluate_discount_code(
         raw_code=raw_code,
         customer=customer,
         plan_id=plan.pk,
         product_id=plan.product_id,
         category_id=plan.product.category_id,
-        base_price=plan.price * quantity,
+        base_price=unit_price * quantity,
+        currency_unit=currency_unit,
         lock=False,
     )

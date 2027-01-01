@@ -18,6 +18,8 @@ from .validators import (
 
 
 TOMAN_UNIT = "تومان"
+USD_CENTS_UNIT = "سنت دلار"
+USD_DISPLAY_UNIT = "دلار"
 DEFAULT_STOREFRONT_TAGLINE = "اشتراک‌های هوش مصنوعی و محصولات دیجیتال"
 DEFAULT_STOREFRONT_WELCOME = "برای دیدن قیمت و مدت، محصول دلخواهت را انتخاب کن."
 DEFAULT_EMPTY_CATALOG_MESSAGE = "فعلاً محصولی برای نمایش نداریم"
@@ -488,11 +490,24 @@ class ProductPlan(CatalogRecord):
         related_name="plans",
     )
     name = models.CharField("نام پلن", max_length=150)
+    usd_price = models.DecimalField(
+        f"قیمت پایه به {USD_DISPLAY_UNIT} ($ USD)",
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal("0"))],
+        help_text=(
+            "در صورت ثبت قیمت دلاری (مثلاً 4.99 یا 10)، پرداخت‌های کریپتو و کیف‌پول دلاری دقیقاً با همین مبلغ دلاری انجام می‌شوند "
+            "و قیمت تومانی پلن به‌طور خودکار بر اساس «نرخ لحظه‌ای دلار × ضریب درصدی پنل» (مثلاً ۱۰۵٪ یا ۱۱۰٪) محاسبه می‌گردد."
+        ),
+    )
     price = models.DecimalField(
         f"قیمت ({PRICE_UNIT})",
         max_digits=12,
         decimal_places=0,
         validators=[MinValueValidator(Decimal("0"))],
+        help_text="اگر قیمت پایهٔ دلاری بالا ثبت شود، قیمت تومانی در فروشگاه به‌صورت لحظه‌ای از نرخ دلار محاسبه می‌شود.",
     )
     duration_days = models.PositiveIntegerField(
         "مدت اشتراک (روز)", validators=[MinValueValidator(1)]
@@ -573,6 +588,10 @@ class ProductPlan(CatalogRecord):
         constraints = [
             models.CheckConstraint(
                 condition=models.Q(price__gte=0), name="catalog_plan_price_nonnegative"
+            ),
+            models.CheckConstraint(
+                condition=models.Q(usd_price__isnull=True) | models.Q(usd_price__gte=0),
+                name="catalog_plan_usd_price_nonnegative",
             ),
             models.CheckConstraint(
                 condition=models.Q(duration_days__gte=1),

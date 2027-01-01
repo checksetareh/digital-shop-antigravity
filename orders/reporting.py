@@ -10,9 +10,10 @@ from django.db.models import Count, DecimalField, F, OuterRef, Q, Subquery, Sum,
 from django.db.models.functions import Coalesce, TruncDate
 from django.utils import formats, timezone
 
-from catalog.models import TOMAN_UNIT
+from catalog.models import TOMAN_UNIT, USD_CENTS_UNIT
 from catalog.selectors import low_stock_plans
 from .delivery import delayed_deliveries
+from .exchange_rates import cents_to_api_usd_str, get_usd_exchange_rate_snapshot
 from .models import (
     CreditEntry,
     Customer,
@@ -134,6 +135,9 @@ class OverviewFinanceStrip:
     month_gateway_topups_toman: Decimal
     wallet_liability_toman: Decimal
     review_items_count: int
+    today_usd_sales_cents: Decimal = _ZERO
+    month_usd_sales_cents: Decimal = _ZERO
+    wallet_liability_usd_cents: Decimal = _ZERO
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +185,12 @@ class FinancialDashboardReport:
     delayed_deliveries_count: int
     low_stock_plans_count: int
     review_receipt_totals: list[tuple[str, Decimal]]
+    # Dual-Currency USD & Crypto Metrics
+    confirmed_usd_orders_count: int = 0
+    billed_order_sales_usd_cents: Decimal = _ZERO
+    total_external_usd_inflow_cents: Decimal = _ZERO
+    wallet_liability_usd_cents: Decimal = _ZERO
+    positive_usd_wallet_customers_count: int = 0
 
 
 def resolve_report_window(
@@ -256,10 +266,28 @@ def build_overview_finance_strip() -> OverviewFinanceStrip:
     today_start = timezone.make_aware(datetime.combine(today, time.min), tz)
     month_start = timezone.make_aware(datetime.combine(today - timedelta(days=29), time.min), tz)
 
-    order_agg = Order.objects.filter(status=Order.Status.CONFIRMED, unit=TOMAN_UNIT).aggregate(
-        today_sales=Coalesce(Sum("amount", filter=Q(placed_at__gte=today_start)), _ZERO, output_field=_DEC_FIELD),
+    order_agg = Order.objects.filter(status=Order.Status.CONFIRMED).aggregate(
+        today_sales=Coalesce(
+            Sum("amount", filter=Q(placed_at__gte=today_start, unit=TOMAN_UNIT)),
+            _ZERO,
+            output_field=_DEC_FIELD,
+        ),
         today_count=Count("pk", filter=Q(placed_at__gte=today_start)),
-        month_sales=Coalesce(Sum("amount", filter=Q(placed_at__gte=month_start)), _ZERO, output_field=_DEC_FIELD),
+        month_sales=Coalesce(
+            Sum("amount", filter=Q(placed_at__gte=month_start, unit=TOMAN_UNIT)),
+            _ZERO,
+            output_field=_DEC_FIELD,
+        ),
+        today_usd_cents=Coalesce(
+            Sum("amount", filter=Q(placed_at__gte=today_start, unit=USD_CENTS_UNIT)),
+            _ZERO,
+            output_field=_DEC_FIELD,
+        ),
+        month_usd_cents=Coalesce(
+            Sum("amount", filter=Q(placed_at__gte=month_start, unit=USD_CENTS_UNIT)),
+            _ZERO,
+            output_field=_DEC_FIELD,
+        ),
     )
     topup_agg = WalletTopUp.objects.filter(
         status=WalletTopUp.Status.CONFIRMED,
@@ -268,8 +296,9 @@ def build_overview_finance_strip() -> OverviewFinanceStrip:
     ).aggregate(
         month_topups=Coalesce(Sum("credit_amount"), _ZERO, output_field=_DEC_FIELD),
     )
-    credit_agg = CreditEntry.objects.filter(confirmed=True, unit=TOMAN_UNIT).aggregate(
-        liability=Coalesce(Sum("amount"), _ZERO, output_field=_DEC_FIELD),
+    credit_agg = CreditEntry.objects.filter(confirmed=True).aggregate(
+        liability=Coalesce(Sum("amount", filter=Q(unit=TOMAN_UNIT)), _ZERO, output_field=_DEC_FIELD),
+        usd_liability=Coalesce(Sum("amount", filter=Q(unit=USD_CENTS_UNIT)), _ZERO, output_field=_DEC_FIELD),
     )
     review_count = (
         financial_review_order_ids().count()
@@ -282,6 +311,9 @@ def build_overview_finance_strip() -> OverviewFinanceStrip:
         month_gateway_topups_toman=topup_agg["month_topups"],
         wallet_liability_toman=credit_agg["liability"],
         review_items_count=review_count,
+        today_usd_sales_cents=order_agg["today_usd_cents"],
+        month_usd_sales_cents=order_agg["month_usd_cents"],
+        wallet_liability_usd_cents=credit_agg["usd_liability"],
     )
 
 
@@ -498,12 +530,77 @@ def build_financial_dashboard_report(window: ReportWindow) -> FinancialDashboard
     raw_c2c = _build_inflow("card_to_card", "کارت‌به‌کارت بانکی (تأیید اپراتور)", TOMAN_UNIT)
     raw_stars = _build_inflow("telegram_stars", "تلگرام استارز (Telegram Stars)", "XTR")
 
+    # Crypto USD direct orders & USD wallet top-ups
+    fx_base = get_usd_exchange_rate_snapshot(allow_network=False).base_rate_toman
+    crypto_direct_rows = {
+        row["provider"]: row
+        for row in PaymentReceipt.objects.filter(
+            _range_q("settled_at", window),
+            outcome=PaymentReceipt.Outcome.APPLIED,
+            provider__in=("cryptobot", "ccpayment"),
+            unit=USD_CENTS_UNIT,
+        )
+        .values("provider")
+        .annotate(
+            cnt=Count("pk"),
+            cents=Coalesce(Sum("amount"), _ZERO, output_field=_DEC_FIELD),
+        )
+        .order_by()
+    }
+    crypto_topup_rows = {
+        row["provider"]: row
+        for row in WalletTopUp.objects.filter(
+            _range_q("settled_at", window),
+            status=WalletTopUp.Status.CONFIRMED,
+            credit_unit=USD_CENTS_UNIT,
+            provider__in=("cryptobot", "ccpayment"),
+        )
+        .values("provider")
+        .annotate(
+            cnt=Count("pk"),
+            cents=Coalesce(Sum("credit_amount"), _ZERO, output_field=_DEC_FIELD),
+        )
+        .order_by()
+    }
+
+    def _build_crypto_inflow(provider: str, label: str) -> tuple[dict, Decimal]:
+        d = crypto_direct_rows.get(provider)
+        w = crypto_topup_rows.get(provider)
+        d_cnt = d["cnt"] if d else 0
+        d_cents = d["cents"] if d else _ZERO
+        w_cnt = w["cnt"] if w else 0
+        w_cents = w["cents"] if w else _ZERO
+        d_tmn = ((d_cents * fx_base) / Decimal(100)).quantize(Decimal("1"))
+        w_tmn = ((w_cents * fx_base) / Decimal(100)).quantize(Decimal("1"))
+        tot_cents = d_cents + w_cents
+        return (
+            {
+                "provider": provider,
+                "label": label,
+                "direct_orders_count": d_cnt,
+                "direct_toman": d_tmn,
+                "topups_count": w_cnt,
+                "topups_toman": w_tmn,
+                "total_count": d_cnt + w_cnt,
+                "total_toman": d_tmn + w_tmn,
+                "native_total": (tot_cents / Decimal(100)).quantize(Decimal("0.01")),
+                "native_unit": "USD",
+            },
+            tot_cents,
+        )
+
+    raw_cryptobot, cb_cents = _build_crypto_inflow("cryptobot", "کریپتوبات تلگرام (@CryptoBot)")
+    raw_ccpayment, ccp_cents = _build_crypto_inflow("ccpayment", "درگاه کریپتوی CCPayment")
+    total_external_usd_inflow_cents = cb_cents + ccp_cents
+
     online_toman_pool = raw_zibal["total_toman"] + raw_zarinpal["total_toman"] + raw_c2c["total_toman"]
     gateway_inflows = [
         GatewayInflowRow(**raw_zibal, toman_share_percent=_pct(raw_zibal["total_toman"], online_toman_pool)),
         GatewayInflowRow(**raw_zarinpal, toman_share_percent=_pct(raw_zarinpal["total_toman"], online_toman_pool)),
         GatewayInflowRow(**raw_c2c, toman_share_percent=_pct(raw_c2c["total_toman"], online_toman_pool)),
         GatewayInflowRow(**raw_stars, toman_share_percent=0),
+        GatewayInflowRow(**raw_cryptobot, toman_share_percent=0),
+        GatewayInflowRow(**raw_ccpayment, toman_share_percent=0),
     ]
     total_external_toman_inflow = online_toman_pool
     total_external_stars_inflow = int(raw_stars["native_total"])
@@ -666,6 +763,27 @@ def build_financial_dashboard_report(window: ReportWindow) -> FinancialDashboard
         .order_by("settled_unit")
     ]
 
+    # USD Sales & USD Wallet Liability
+    usd_orders_agg = orders_in_window.filter(status=Order.Status.CONFIRMED, unit=USD_CENTS_UNIT).aggregate(
+        cnt=Count("pk"),
+        billed_cents=Coalesce(Sum("amount"), _ZERO, output_field=_DEC_FIELD),
+    )
+    wallet_liability_usd_cents = CreditEntry.objects.filter(confirmed=True, unit=USD_CENTS_UNIT).aggregate(
+        total=Coalesce(Sum("amount"), _ZERO, output_field=_DEC_FIELD),
+    )["total"]
+    cust_usd_sq = (
+        CreditEntry.objects.filter(customer_id=OuterRef("pk"), confirmed=True, unit=USD_CENTS_UNIT)
+        .order_by()
+        .values("customer_id")
+        .annotate(b=Sum("amount"))
+        .values("b")
+    )
+    positive_usd_wallets_count = (
+        Customer.objects.annotate(ubal=Coalesce(Subquery(cust_usd_sq), _ZERO, output_field=_DEC_FIELD))
+        .filter(ubal__gt=0)
+        .count()
+    )
+
     return FinancialDashboardReport(
         window=window,
         confirmed_orders_count=status_counts.get(Order.Status.CONFIRMED, 0),
@@ -704,6 +822,11 @@ def build_financial_dashboard_report(window: ReportWindow) -> FinancialDashboard
         delayed_deliveries_count=delayed_deliveries().count(),
         low_stock_plans_count=low_stock_plans().count(),
         review_receipt_totals=review_receipts,
+        confirmed_usd_orders_count=usd_orders_agg["cnt"],
+        billed_order_sales_usd_cents=usd_orders_agg["billed_cents"],
+        total_external_usd_inflow_cents=total_external_usd_inflow_cents,
+        wallet_liability_usd_cents=wallet_liability_usd_cents,
+        positive_usd_wallet_customers_count=positive_usd_wallets_count,
     )
 
 
@@ -732,7 +855,10 @@ def render_financial_report_csv(report: FinancialDashboardReport) -> str:
     writer.writerow(["تسویهٔ خالص سفارش‌ها", report.net_settled_sales_toman, TOMAN_UNIT])
     writer.writerow(["ورودی نقدی کل درگاه‌های تومانی (سفارش + شارژ کیف‌پول)", report.total_external_toman_inflow, TOMAN_UNIT])
     writer.writerow(["ورودی کل استارز تلگرام (سفارش + شارژ کیف‌پول)", report.total_external_stars_inflow, "XTR"])
-    writer.writerow(["ماندهٔ کل اعتبار کیف‌پول مشتریان (تعهد جاری)", report.wallet_liability_toman, TOMAN_UNIT])
+    writer.writerow(["فروش دلاری سفارش‌ها (کریپتو و کیف‌پول دلاری)", cents_to_api_usd_str(report.billed_order_sales_usd_cents), "USD"])
+    writer.writerow(["ورودی کل کریپتو (CryptoBot + CCPayment)", cents_to_api_usd_str(report.total_external_usd_inflow_cents), "USD"])
+    writer.writerow(["ماندهٔ کل اعتبار کیف‌پول تومانی مشتریان (تعهد جاری)", report.wallet_liability_toman, TOMAN_UNIT])
+    writer.writerow(["ماندهٔ کل اعتبار کیف‌پول دلاری مشتریان (تعهد جاری)", cents_to_api_usd_str(report.wallet_liability_usd_cents), "USD"])
     writer.writerow([])
 
     writer.writerow([

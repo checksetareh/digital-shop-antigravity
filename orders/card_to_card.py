@@ -20,6 +20,7 @@ from catalog.models import ProductPlan, TOMAN_UNIT, normalize_discount_code
 from catalog.selectors import get_storefront_config
 from config.operations import observe
 from .bot_permissions import SCOPE_C2C_REVIEW, authorized_chat_ids_for_scope
+from .exchange_rates import resolve_plan_toman_price
 from .gateways import get_gateway_runtime_config
 from .models import (
     CardToCardSubmission,
@@ -369,7 +370,8 @@ def start_order_card_to_card_checkout(
     plan = ProductPlan.objects.sellable().select_related("product").filter(pk=plan_id).first()
     if plan is None:
         raise ValidationError("این پلن در حال حاضر قابل خرید نیست.")
-    if quoted_price is not None and plan.price != Decimal(quoted_price):
+    live_toman_price = resolve_plan_toman_price(plan)
+    if quoted_price is not None and live_toman_price != Decimal(quoted_price):
         raise ValidationError("قیمت این پلن تغییر کرده است. لطفاً دوباره جزئیات پلن را مشاهده کنید.")
 
     cleaned_input = clean_customer_account_input(customer_input, required=plan.requires_customer_input)
@@ -391,7 +393,7 @@ def start_order_card_to_card_checkout(
             status=CardToCardSubmission.Status.AWAITING_RECEIPT,
             order__plan_id=plan.pk,
             order__quantity=qty,
-            order__unit_price_snapshot=plan.price,
+            order__unit_price_snapshot=live_toman_price,
             order__discount_code_text=normalized_code,
             order__customer_input=cleaned_input,
             order__status=Order.Status.PENDING,

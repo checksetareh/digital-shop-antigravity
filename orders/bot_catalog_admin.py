@@ -26,6 +26,7 @@ from catalog.models import (
 from catalog.services import archive_discount_codes, archive_plans, restore_discount_codes, restore_plans
 from catalog.stock import _build_stock_unit, insert_stock_codes
 from catalog.validators import is_valid_https_url
+from .exchange_rates import cents_to_usd_decimal, compute_toman_price_from_usd, usd_decimal_to_cents
 from .models import Order, StockWaitlistEntry
 from .reporting import format_persian_amount
 from .waitlist import dispatch_back_in_stock_alerts_for_plan
@@ -208,6 +209,27 @@ def update_plan_price_toman(*, plan_id: int, raw_price) -> ProductPlan:
 
 
 @transaction.atomic
+def update_plan_usd_price(*, plan_id: int, raw_usd) -> ProductPlan:
+    """Set or clear a plan's USD base price (and sync cached `plan.price` from live FX rate when set)."""
+    plan = ProductPlan.objects.select_for_update().filter(pk=plan_id).first()
+    if plan is None:
+        raise ValidationError("پلن مورد نظر یافت نشد.")
+    cleaned_str = str(raw_usd or "").strip()
+    if cleaned_str in ("-", "0", "۰", "حذف", "تومانی", "clear", "none"):
+        plan.usd_price = None
+        plan.full_clean()
+        plan.save(update_fields=["usd_price", "updated_at"])
+    else:
+        cents = usd_decimal_to_cents(raw_usd, allow_zero=False, field_label="قیمت دلاری پلن ($)")
+        usd_dec = cents_to_usd_decimal(cents)
+        plan.usd_price = usd_dec
+        plan.price = compute_toman_price_from_usd(usd_dec)
+        plan.full_clean()
+        plan.save(update_fields=["usd_price", "price", "updated_at"])
+    return ProductPlan.objects.select_related("product__category").get(pk=plan.pk)
+
+
+@transaction.atomic
 def update_plan_stars_price(*, plan_id: int, raw_stars) -> ProductPlan:
     plan = ProductPlan.objects.select_for_update().filter(pk=plan_id).first()
     if plan is None:
@@ -361,7 +383,14 @@ def create_auto_stock_plan_from_spec(raw_text: str) -> ProductPlan:
     guide = parts[5] if len(parts) >= 6 else ""
 
     days = _clean_int_token(raw_days, field_label="مدت اشتراک (روز)", min_val=1, max_val=36500)
-    price = _clean_int_token(raw_price, field_label=f"قیمت ({TOMAN_UNIT})", min_val=0, max_val=999_999_999_999)
+    raw_price_str = raw_price.strip()
+    usd_price_val = None
+    if raw_price_str.startswith("$") or raw_price_str.lower().endswith(("usd", "$")) or "." in raw_price_str.translate(_DIGIT_MAP):
+        cents = usd_decimal_to_cents(raw_price_str, allow_zero=False, field_label="قیمت دلاری پلن")
+        usd_price_val = cents_to_usd_decimal(cents)
+        price = int(compute_toman_price_from_usd(usd_price_val))
+    else:
+        price = _clean_int_token(raw_price_str, field_label=f"قیمت ({TOMAN_UNIT})", min_val=0, max_val=999_999_999_999)
 
     category = Category.objects.filter(name__iexact=cat_name).first()
     if category is None:
@@ -395,6 +424,7 @@ def create_auto_stock_plan_from_spec(raw_text: str) -> ProductPlan:
         name=plan_name[:150],
         duration_days=days,
         price=Decimal(price),
+        usd_price=usd_price_val,
         activation_guide=guide[:3500],
         manual_fulfillment=False,
         requires_customer_input=False,

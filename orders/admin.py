@@ -20,11 +20,19 @@ from django.utils import formats, timezone
 from django.utils.html import format_html
 
 from catalog.admin import PriceInput
-from catalog.models import TOMAN_UNIT
+from catalog.models import TOMAN_UNIT, USD_CENTS_UNIT
 from catalog.selectors import get_storefront_config
 from .admin_filters import DueReservationFilter, OrderPeriodProductFilter
 from .alerts import enqueue_test_group_alert, get_alert_runtime_config
 from .backups import resolve_backup_target_chat_id
+from .crypto_gateways import is_ccpayment_ready, is_cryptobot_ready
+from .exchange_rates import (
+    format_money_amount,
+    format_usd_cents,
+    get_usd_exchange_rate_snapshot,
+    refresh_live_usd_toman_rate,
+    usd_decimal_to_cents,
+)
 from .bot_permissions import (
     ROLE_SHORT_LABELS,
     bot_role_display_label,
@@ -104,7 +112,7 @@ from .vip import (
     set_customer_personal_discount,
     unban_customer,
 )
-from .wallet import adjust_customer_credit, confirmed_toman_balance
+from .wallet import adjust_customer_credit, confirmed_toman_balance, confirmed_usd_cents_balance
 from .waitlist import dispatch_back_in_stock_alerts_for_plans
 from .warranty import inspect_order_warranty, issue_warranty_stock_replacement
 
@@ -350,13 +358,13 @@ class OrderAdmin(SalesReadOnlyAdmin):
         if obj.unit_price_snapshot is not None:
             return (
                 f"{display_amount(obj.quantity)} عدد "
-                f"(قیمت واحد کاتالوگ در زمان سفارش: {display_amount(obj.unit_price_snapshot)} {obj.unit})"
+                f"(قیمت واحد کاتالوگ در زمان سفارش: {format_money_amount(obj.unit_price_snapshot, obj.unit)})"
             )
         return f"{display_amount(obj.quantity)} عدد"
 
     @admin.display(description="مبلغ سفارش", ordering="amount")
     def order_amount(self, obj):
-        return f"{display_amount(obj.amount)} {obj.unit}"
+        return format_money_amount(obj.amount, obj.unit)
 
     @admin.display(description="تخفیف ثبت‌شده")
     def discount_display(self, obj):
@@ -367,16 +375,16 @@ class OrderAdmin(SalesReadOnlyAdmin):
             tier_lbl = TIER_METADATA.get(obj.vip_tier_snapshot, ("VIP", "VIP"))[1]
             if coupon_part > 0 and obj.discount_code_text:
                 return (
-                    f"{display_amount(obj.discount_amount)} {obj.unit} "
+                    f"{format_money_amount(obj.discount_amount, obj.unit)} "
                     f"(VIP {tier_lbl} {display_amount(obj.vip_discount_percent_snapshot)}٪: "
-                    f"{display_amount(obj.vip_discount_amount)} + کد {obj.discount_code_text}: "
-                    f"{display_amount(coupon_part)})"
+                    f"{format_money_amount(obj.vip_discount_amount, obj.unit)} + کد {obj.discount_code_text}: "
+                    f"{format_money_amount(coupon_part, obj.unit)})"
                 )
             return (
-                f"{display_amount(obj.vip_discount_amount)} {obj.unit} "
+                f"{format_money_amount(obj.vip_discount_amount, obj.unit)} "
                 f"(تخفیف خودکار {tier_lbl} · {display_amount(obj.vip_discount_percent_snapshot)}٪)"
             )
-        base = f"{display_amount(obj.discount_amount)} {obj.unit}"
+        base = format_money_amount(obj.discount_amount, obj.unit)
         if obj.discount_code_text:
             return f"{base} (کد {obj.discount_code_text})"
         return base
@@ -407,8 +415,10 @@ class OrderAdmin(SalesReadOnlyAdmin):
     def settlement_info(self, obj):
         settlement = getattr(obj, "settlement", None)
         if settlement:
-            return (f"{local_datetime(settlement.settled_at)} · پرداخت‌شده {display_amount(settlement.amount)} {obj.unit}"
-                    f" · بازگشتی {display_amount(settlement.refunded_amount)} {obj.unit}")
+            return (
+                f"{local_datetime(settlement.settled_at)} · پرداخت‌شده {format_money_amount(settlement.amount, obj.unit)}"
+                f" · بازگشتی {format_money_amount(settlement.refunded_amount, obj.unit)}"
+            )
 
     @admin.display(description="آخرین رخداد بررسی مالی")
     def review_info(self, obj):
@@ -836,6 +846,15 @@ class DeliveryJobAdmin(SalesReadOnlyAdmin):
 
 
 class WalletAdjustmentForm(forms.Form):
+    currency_unit = forms.ChoiceField(
+        label="کیف‌پول هدف (غیرقابل تبدیل به یکدیگر)",
+        required=False,
+        choices=(
+            (TOMAN_UNIT, "💳 کیف‌پول تومانی (تومان)"),
+            (USD_CENTS_UNIT, "💵 کیف‌پول دلاری (دلار $ — کریپتو)"),
+        ),
+        initial=TOMAN_UNIT,
+    )
     operation = forms.ChoiceField(
         label="نوع عملیات",
         choices=(
@@ -843,12 +862,13 @@ class WalletAdjustmentForm(forms.Form):
             ("deduction", "➖ کسر دستی اعتبار از کیف‌پول"),
         ),
     )
-    amount = forms.IntegerField(
+    amount = forms.DecimalField(
         label="مبلغ تغییر",
-        min_value=1,
-        max_value=10**12,
-        widget=PriceInput,
-        help_text="مبلغ صحیح به تومان وارد شود.",
+        min_value=Decimal("0.01"),
+        max_value=Decimal(10**12),
+        max_digits=15,
+        decimal_places=2,
+        help_text="برای کیف‌پول تومانی عدد صحیح تومان (مثلاً 50000) و برای کیف‌پول دلاری مبلغ به دلار (مثلاً 10 یا 4.99) وارد کنید.",
     )
     note = forms.CharField(
         label="توضیح / شماره پیگیری",
@@ -857,6 +877,21 @@ class WalletAdjustmentForm(forms.Form):
         help_text="علت شارژ یا کسر اعتبار در دفتر کل مالی ثبت می‌شود.",
     )
     token = forms.CharField(widget=forms.HiddenInput)
+
+    def clean(self):
+        cleaned = super().clean()
+        unit = cleaned.get("currency_unit") or TOMAN_UNIT
+        cleaned["currency_unit"] = unit
+        raw_amt = cleaned.get("amount")
+        if raw_amt is not None:
+            if unit == USD_CENTS_UNIT:
+                cleaned["ledger_amount"] = usd_decimal_to_cents(raw_amt, allow_zero=False)
+            else:
+                if raw_amt != int(raw_amt) or int(raw_amt) < 1:
+                    self.add_error("amount", "مبلغ تومانی باید یک عدد صحیح بزرگ‌تر از صفر باشد.")
+                else:
+                    cleaned["ledger_amount"] = int(raw_amt)
+        return cleaned
 
 
 class BannedCustomerFilter(admin.SimpleListFilter):
@@ -1024,7 +1059,7 @@ class CustomerAdmin(SalesReadOnlyAdmin):
             "vip_status_display",
         ]
         if self._can_view_wallet(request.user):
-            columns.append("wallet_balance")
+            columns.extend(["wallet_balance", "usd_wallet_balance"])
         columns.extend(["confirmed_orders", "net_spent_display", "bot_role_badge", "joined_at"])
         if request.user.has_perm("orders.add_creditentry"):
             columns.append("adjust_credit_action")
@@ -1040,7 +1075,7 @@ class CustomerAdmin(SalesReadOnlyAdmin):
             "joined_at", "confirmed_orders", "net_spent_display",
         ]
         if self._can_view_wallet(request.user):
-            fields.append("wallet_balance")
+            fields.extend(["wallet_balance", "usd_wallet_balance"])
         if request.user.has_perm("orders.view_creditentry"):
             fields.append("ledger_link")
         if request.user.has_perm("orders.add_creditentry"):
@@ -1067,12 +1102,19 @@ class CustomerAdmin(SalesReadOnlyAdmin):
     def telegram_username(self, obj):
         return f"@{obj.username}" if obj.username else "—"
 
-    @admin.display(description="اعتبار کیف‌پول", ordering="confirmed_balance")
+    @admin.display(description="اعتبار کیف‌پول تومانی", ordering="confirmed_balance")
     def wallet_balance(self, obj):
         balance = getattr(obj, "confirmed_balance", None)
         if balance is None:
             balance = confirmed_toman_balance(obj.pk)
         return f"{display_amount(balance)} {TOMAN_UNIT}"
+
+    @admin.display(description="اعتبار کیف‌پول دلاری ($)", ordering="confirmed_usd_balance")
+    def usd_wallet_balance(self, obj):
+        usd_cents = getattr(obj, "confirmed_usd_balance", None)
+        if usd_cents is None:
+            usd_cents = confirmed_usd_cents_balance(obj.pk)
+        return format_usd_cents(usd_cents)
 
     @admin.display(description="خریدهای تأییدشده", ordering="confirmed_orders_total")
     def confirmed_orders(self, obj):
@@ -1387,7 +1429,8 @@ class CustomerAdmin(SalesReadOnlyAdmin):
                     isinstance(nonce, str) and len(nonce) == 24 and nonce.isalnum()
                 ):
                     raise PermissionDenied
-                signed_amount = form.cleaned_data["amount"]
+                target_unit = form.cleaned_data["currency_unit"]
+                signed_amount = form.cleaned_data["ledger_amount"]
                 if form.cleaned_data["operation"] == "deduction":
                     signed_amount = -signed_amount
                 reference = f"admin-credit:{customer.pk}:{nonce}"
@@ -1399,11 +1442,12 @@ class CustomerAdmin(SalesReadOnlyAdmin):
                             note=form.cleaned_data["note"],
                             reference=reference,
                             actor=request.user,
+                            unit=target_unit,
                         )
                         self.log_change(
                             request,
                             customer,
-                            f"{entry.get_kind_display()} · {display_amount(abs(entry.amount))} {TOMAN_UNIT} · {entry.note}",
+                            f"{entry.get_kind_display()} · {format_money_amount(abs(entry.amount), entry.unit)} · {entry.note}",
                         )
                 except ValidationError as exc:
                     for msg in exc.messages:
@@ -1411,8 +1455,8 @@ class CustomerAdmin(SalesReadOnlyAdmin):
                 else:
                     self.message_user(
                         request,
-                        f"{entry.get_kind_display()} به مبلغ {display_amount(abs(entry.amount))} {TOMAN_UNIT} ثبت شد. "
-                        f"ماندهٔ فعلی: {display_amount(new_balance)} {TOMAN_UNIT}.",
+                        f"{entry.get_kind_display()} به مبلغ {format_money_amount(abs(entry.amount), entry.unit)} ثبت شد. "
+                        f"ماندهٔ فعلی آن کیف‌پول: {format_money_amount(new_balance, entry.unit)}.",
                         messages.SUCCESS,
                     )
                     return redirect(detail)
@@ -1426,6 +1470,7 @@ class CustomerAdmin(SalesReadOnlyAdmin):
                 "opts": self.opts,
                 "customer": customer,
                 "current_balance": f"{display_amount(confirmed_toman_balance(customer.pk))} {TOMAN_UNIT}",
+                "current_usd_balance": format_usd_cents(confirmed_usd_cents_balance(customer.pk)),
                 "detail": detail,
                 "form": form,
             },
@@ -1474,6 +1519,8 @@ class CreditEntryAdmin(SalesReadOnlyAdmin):
     @admin.display(description="مبلغ گردش", ordering="amount")
     def formatted_amount(self, obj):
         sign = "+" if obj.amount > 0 else ("−" if obj.amount < 0 else "")
+        if obj.unit == USD_CENTS_UNIT:
+            return f"{sign}{format_usd_cents(abs(obj.amount))}"
         unit = obj.unit or "—"
         return f"{sign}{display_amount(abs(obj.amount))} {unit}"
 
@@ -1571,11 +1618,11 @@ class WalletTopUpAdmin(SalesReadOnlyAdmin):
 
     @admin.display(description="مبلغ شارژ کیف‌پول", ordering="credit_amount")
     def formatted_credit_amount(self, obj):
-        return f"{display_amount(obj.credit_amount)} {obj.credit_unit}"
+        return format_money_amount(obj.credit_amount, obj.credit_unit)
 
     @admin.display(description="مبلغ درگاه", ordering="expected_amount")
     def formatted_gateway_amount(self, obj):
-        return f"{display_amount(obj.expected_amount)} {obj.expected_unit}"
+        return format_money_amount(obj.expected_amount, obj.expected_unit)
 
     @admin.display(description="سند گردش اعتبار")
     def credit_entry_link(self, obj):
@@ -1625,11 +1672,46 @@ class WalletTopUpAdmin(SalesReadOnlyAdmin):
 
 
 class PaymentGatewaySettingsAdminForm(forms.ModelForm):
+    new_cryptobot_api_token = forms.CharField(
+        label="توکن جدید API کریپتوبات (@CryptoBot)",
+        required=False,
+        widget=forms.PasswordInput(
+            render_value=False,
+            attrs={"autocomplete": "new-password", "style": "max-width: 420px;", "dir": "ltr"},
+        ),
+        help_text="فقط برای ثبت یا تغییر توکن وارد کنید (به‌صورت رمزنگاری‌شده ذخیره می‌شود). خالی گذاشتن یعنی حفظ توکن فعلی.",
+    )
+    clear_cryptobot_token = forms.BooleanField(
+        label="پاک کردن توکن ذخیره‌شدهٔ CryptoBot از دیتابیس",
+        required=False,
+    )
+    new_ccpayment_app_secret = forms.CharField(
+        label="کلید محرمانهٔ جدید CCPayment (App Secret)",
+        required=False,
+        widget=forms.PasswordInput(
+            render_value=False,
+            attrs={"autocomplete": "new-password", "style": "max-width: 420px;", "dir": "ltr"},
+        ),
+        help_text="فقط برای ثبت یا تغییر App Secret وارد کنید (به‌صورت رمزنگاری‌شده ذخیره می‌شود). خالی گذاشتن یعنی حفظ کلید فعلی.",
+    )
+    clear_ccpayment_secret = forms.BooleanField(
+        label="پاک کردن App Secret ذخیره‌شدهٔ CCPayment از دیتابیس",
+        required=False,
+    )
+
     class Meta:
         model = PaymentGatewaySettings
-        fields = "__all__"
+        exclude = (
+            "ccpayment_app_secret_ciphertext",
+            "ccpayment_app_secret_hint",
+            "cryptobot_api_token_ciphertext",
+            "cryptobot_api_token_hint",
+            "usd_toman_last_live_rate",
+            "usd_toman_rate_updated_at",
+        )
         widgets = {
             "phone_verification_min_toman": PriceInput,
+            "usd_toman_manual_rate": PriceInput,
         }
 
     def __init__(self, *args, **kwargs):
@@ -1638,6 +1720,12 @@ class PaymentGatewaySettingsAdminForm(forms.ModelForm):
             "card_to_card_rotation_mode",
             "phone_verification_scope",
             "phone_verification_min_toman",
+            "ccpayment_mode",
+            "cryptobot_mode",
+            "cryptobot_accepted_assets",
+            "usd_rate_source",
+            "usd_toman_manual_rate",
+            "toman_price_rate_percent",
         ):
             if optional_field in self.fields:
                 self.fields[optional_field].required = False
@@ -1666,12 +1754,113 @@ class PaymentGatewaySettingsAdminForm(forms.ModelForm):
             return Decimal(0)
         return val
 
+    def clean_ccpayment_mode(self):
+        val = self.cleaned_data.get("ccpayment_mode")
+        if not val:
+            if self.instance and self.instance.pk and self.instance.ccpayment_mode:
+                return self.instance.ccpayment_mode
+            return PaymentGatewaySettings.GatewayMode.LIVE
+        return val
+
+    def clean_cryptobot_mode(self):
+        val = self.cleaned_data.get("cryptobot_mode")
+        if not val:
+            if self.instance and self.instance.pk and self.instance.cryptobot_mode:
+                return self.instance.cryptobot_mode
+            return PaymentGatewaySettings.GatewayMode.LIVE
+        return val
+
+    def clean_cryptobot_accepted_assets(self):
+        val = (self.cleaned_data.get("cryptobot_accepted_assets") or "").strip()
+        if not val:
+            if self.instance and self.instance.pk and self.instance.cryptobot_accepted_assets:
+                return self.instance.cryptobot_accepted_assets
+            return "USDT,TON,BTC,ETH,LTC,TRX,USDC,BNB"
+        return val
+
+    def clean_usd_rate_source(self):
+        val = self.cleaned_data.get("usd_rate_source")
+        if not val:
+            if self.instance and self.instance.pk and self.instance.usd_rate_source:
+                return self.instance.usd_rate_source
+            return PaymentGatewaySettings.UsdRateSource.LIVE_AUTO
+        return val
+
+    def clean_usd_toman_manual_rate(self):
+        val = self.cleaned_data.get("usd_toman_manual_rate")
+        if val is None or val == "":
+            if self.instance and self.instance.pk and self.instance.usd_toman_manual_rate:
+                return self.instance.usd_toman_manual_rate
+            return Decimal(90_000)
+        return val
+
+    def clean_toman_price_rate_percent(self):
+        val = self.cleaned_data.get("toman_price_rate_percent")
+        if val is None or val == "":
+            if self.instance and self.instance.pk and self.instance.toman_price_rate_percent:
+                return self.instance.toman_price_rate_percent
+            return 110
+        return val
+
+    def save(self, commit=True):
+        instance = super().save(commit=False)
+        if self.cleaned_data.get("clear_cryptobot_token"):
+            instance.set_cryptobot_api_token("")
+        elif (self.cleaned_data.get("new_cryptobot_api_token") or "").strip():
+            instance.set_cryptobot_api_token(self.cleaned_data["new_cryptobot_api_token"])
+        if self.cleaned_data.get("clear_ccpayment_secret"):
+            instance.set_ccpayment_app_secret("")
+        elif (self.cleaned_data.get("new_ccpayment_app_secret") or "").strip():
+            instance.set_ccpayment_app_secret(self.cleaned_data["new_ccpayment_app_secret"])
+        if commit:
+            instance.save()
+            self.save_m2m()
+        return instance
+
 
 @admin.register(PaymentGatewaySettings)
 class PaymentGatewaySettingsAdmin(admin.ModelAdmin):
     form = PaymentGatewaySettingsAdminForm
-    readonly_fields = ("routing_status", "c2c_status_overview", "phone_verif_status_overview", "updated_at")
+    readonly_fields = (
+        "routing_status",
+        "crypto_gateways_overview",
+        "usd_fx_status_overview",
+        "c2c_status_overview",
+        "phone_verif_status_overview",
+        "updated_at",
+    )
     fieldsets = (
+        ("درگاه‌های پرداخت و شارژ دلاری کریپتو (CryptoBot تلگرام و CCPayment)", {
+            "fields": (
+                "crypto_gateways_overview",
+                "cryptobot_enabled",
+                "cryptobot_mode",
+                "new_cryptobot_api_token",
+                "clear_cryptobot_token",
+                "cryptobot_accepted_assets",
+                "ccpayment_enabled",
+                "ccpayment_mode",
+                "ccpayment_app_id",
+                "new_ccpayment_app_secret",
+                "clear_ccpayment_secret",
+            ),
+            "description": (
+                "هر یک از دو درگاه CryptoBot (@CryptoBot) و CCPayment را می‌توانید به‌طور مستقل فعال یا غیرفعال کنید. "
+                "شارژ کیف‌پول از این درگاه‌ها فقط «کیف‌پول دلاری» مشتری را شارژ می‌کند."
+            ),
+        }),
+        ("نرخ لحظه‌ای دلار به تومان و ضریب مزیت قیمتی پرداخت دلاری", {
+            "fields": (
+                "usd_fx_status_overview",
+                "usd_rate_source",
+                "usd_toman_manual_rate",
+                "toman_price_rate_percent",
+            ),
+            "description": (
+                "برای محصولاتی که «قیمت دلاری ($)» دارند، قیمت تومانی محصول از حاصل‌ضرب نرخ دلار در این درصد محاسبه می‌شود "
+                "(مثلاً با ثبت ۱۱۰٪، پرداخت تومانی ۱۰٪ گران‌تر از قیمت پایهٔ دلاری خواهد بود تا مشتری تشویق به پرداخت کریپتو شود)."
+            ),
+        }),
         ("درگاه آنلاین تومانی (چرخش تصادفی هوشمند بین زیبال و زرین‌پال)", {
             "fields": (
                 "routing_status",
@@ -1712,6 +1901,71 @@ class PaymentGatewaySettingsAdmin(admin.ModelAdmin):
             "fields": ("stars_enabled", "toman_per_star", "updated_at"),
         }),
     )
+
+    def get_urls(self):
+        return [
+            path(
+                "refresh-usd-rate/",
+                self.admin_site.admin_view(self.refresh_usd_rate_view),
+                name="orders_paymentgatewaysettings_refresh_usd_rate",
+            ),
+        ] + super().get_urls()
+
+    def refresh_usd_rate_view(self, request):
+        if not self.has_change_permission(request):
+            raise PermissionDenied
+        fetched = refresh_live_usd_toman_rate(force_network=True)
+        if fetched is not None:
+            self.message_user(
+                request,
+                f"✅ نرخ لحظه‌ای دلار/تتر از بازار آنلاین استعلام و ذخیره شد: هر دلار = {display_amount(fetched)} {TOMAN_UNIT}.",
+                level=messages.SUCCESS,
+            )
+        else:
+            self.message_user(
+                request,
+                "⚠️ ارتباط لحظه‌ای با وب‌سرویس نرخ ارز برقرار نشد؛ سیستم از آخرین نرخ کش‌شده یا نرخ پشتیبان پنل استفاده می‌کند.",
+                level=messages.WARNING,
+            )
+        return redirect(reverse("admin:orders_paymentgatewaysettings_changelist"))
+
+    @admin.display(description="وضعیت درگاه‌های کریپتو")
+    def crypto_gateways_overview(self, obj=None):
+        cfg = get_gateway_runtime_config()
+        row = obj or PaymentGatewaySettings.objects.filter(pk=1).first()
+        cb_ready = is_cryptobot_ready(cfg)
+        ccp_ready = is_ccpayment_ready(cfg)
+        cb_hint = (row.cryptobot_api_token_hint if row else "") or ("تنظیم‌شده در .env" if settings.CRYPTOBOT_API_TOKEN else "تنظیم‌نشده")
+        ccp_hint = (row.ccpayment_app_secret_hint if row else "") or ("تنظیم‌شده در .env" if settings.CCPAYMENT_APP_SECRET else "تنظیم‌نشده")
+        cb_lbl = "🟢 فعال" if (cfg.cryptobot_enabled and cb_ready) else ("🟡 روشن (بدون توکن)" if cfg.cryptobot_enabled else "🔴 غیرفعال")
+        ccp_lbl = "🟢 فعال" if (cfg.ccpayment_enabled and ccp_ready) else ("🟡 روشن (بدون کلید)" if cfg.ccpayment_enabled else "🔴 غیرفعال")
+        base = (cfg.public_base_url or "").rstrip("/")
+        wh_info = (
+            f"وب‌هوک‌ها: {base}/payments/webhook/cryptobot/ · {base}/payments/webhook/ccpayment/"
+            if base
+            else "برای دریافت وب‌هوک آنی، دامنهٔ HTTPS عمومی را ثبت کنید (دکمهٔ استعلام در ربات هم فعال است)."
+        )
+        return f"CryptoBot: {cb_lbl} (توکن: {cb_hint}) | CCPayment: {ccp_lbl} (کلید: {ccp_hint}) | {wh_info}"
+
+    @admin.display(description="نرخ دلار و ضریب قیمت تومانی")
+    def usd_fx_status_overview(self, obj=None):
+        snap = get_usd_exchange_rate_snapshot(allow_network=False)
+        src_lbl = "📡 نرخ لحظه‌ای خودکار بازار (USDT/تومان)" if snap.source_mode == "live_auto" else "✍️ نرخ دستی ثابت پنل"
+        refresh_url = reverse("admin:orders_paymentgatewaysettings_refresh_usd_rate")
+        stamp = f" (آخرین بروزرسانی زنده: {local_datetime(snap.updated_at)})" if snap.updated_at else ""
+        return format_html(
+            "{}{} · نرخ پایهٔ ۱ دلار: <strong>{} {}</strong> · ضریب قیمت تومانی: <strong>{}٪</strong> "
+            "← قیمت مؤثر هر ۱ دلار برای خرید تومانی: <strong>{} {}</strong> | "
+            '<a class="button" style="padding: 3px 10px;" href="{}">🔄 استعلام و بروزرسانی نرخ لحظه‌ای دلار</a>',
+            src_lbl,
+            stamp,
+            display_amount(snap.base_rate_toman),
+            TOMAN_UNIT,
+            display_amount(snap.toman_price_rate_percent),
+            display_amount(snap.effective_rate_toman),
+            TOMAN_UNIT,
+            refresh_url,
+        )
 
     @admin.display(description="وضعیت فعلی مسیریابی تومانی")
     def routing_status(self, obj=None):

@@ -9,6 +9,7 @@ from django.utils import timezone
 
 from catalog.models import ProductPlan, TOMAN_UNIT
 from .discounts import evaluate_discount_code
+from .exchange_rates import resolve_plan_toman_price
 from .models import Customer, PaymentGatewaySettings
 from .vip import evaluate_automatic_vip_discount
 
@@ -44,12 +45,12 @@ _STRIP_CHARS = (
 
 SCOPE_SHORT_LABELS: dict[str, str] = {
     PaymentGatewaySettings.PhoneVerificationScope.FIAT_IRR: "درگاه تومانی + کارت‌به‌کارت (پیشنهادی ضدتقلب)",
-    PaymentGatewaySettings.PhoneVerificationScope.ALL_PAYMENTS: "همهٔ پرداخت‌ها (تومانی، کارت‌به‌کارت، کیف‌پول و استارز)",
+    PaymentGatewaySettings.PhoneVerificationScope.ALL_PAYMENTS: "همهٔ پرداخت‌ها (تومانی، کارت‌به‌کارت، کریپتو، کیف‌پول و استارز)",
     PaymentGatewaySettings.PhoneVerificationScope.GATEWAY_ONLY: "فقط درگاه آنلاین شاپرک (زیبال / زرین‌پال)",
     PaymentGatewaySettings.PhoneVerificationScope.C2C_ONLY: "فقط پرداخت کارت‌به‌کارت",
 }
 
-VALID_PAYMENT_CHANNELS = frozenset({"toman_gateway", "card_to_card", "stars", "wallet"})
+VALID_PAYMENT_CHANNELS = frozenset({"toman_gateway", "card_to_card", "stars", "wallet", "crypto"})
 
 
 def _fmt_toman(amount: int | Decimal) -> str:
@@ -200,7 +201,7 @@ def estimate_plan_payable_toman(
 ) -> Decimal:
     """Compute payable Toman amount for pre-checkout policy guard before reserving inventory."""
     qty = max(1, int(quantity))
-    gross = plan.price * qty
+    gross = resolve_plan_toman_price(plan) * qty
     vip_quote = evaluate_automatic_vip_discount(customer=customer, base_price=gross)
     final_price = vip_quote.price_after_vip
     if discount_code:

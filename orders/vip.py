@@ -9,11 +9,11 @@ from decimal import Decimal
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Count, DecimalField, F, OuterRef, Q, Subquery, Sum
+from django.db.models import Case, Count, DecimalField, F, Func, OuterRef, Q, Subquery, Sum, Value, When
 from django.db.models.functions import Coalesce
 from django.utils import formats, timezone
 
-from catalog.models import TOMAN_UNIT
+from catalog.models import TOMAN_UNIT, USD_CENTS_UNIT
 from .models import Customer, CustomerNotification, Order, OrderSettlement, VipProgramSettings
 
 
@@ -163,8 +163,24 @@ def get_customer_ban_notice_by_telegram_id(telegram_id: int) -> str:
     return format_customer_ban_message(customer)
 
 
+def _net_order_toman_expr(refunded_sq):
+    net_native = F("amount") - Coalesce(Subquery(refunded_sq), _ZERO, output_field=_DEC_FIELD)
+    fx_rate = Coalesce(F("exchange_rate_toman_snapshot"), Value(Decimal(90_000)), output_field=_DEC_FIELD)
+    usd_to_toman = Func(
+        (net_native * fx_rate) / Value(Decimal(100)),
+        Value(0),
+        function="ROUND",
+        output_field=_DEC_FIELD,
+    )
+    return Case(
+        When(unit=USD_CENTS_UNIT, then=usd_to_toman),
+        default=net_native,
+        output_field=_DEC_FIELD,
+    )
+
+
 def customer_net_confirmed_spend_subquery():
-    """Correlated Subquery returning net confirmed Toman spend (amount - refunded_amount) for OuterRef('pk')."""
+    """Correlated Subquery returning net confirmed Toman spend (including USD orders converted at snapshot FX) for OuterRef('pk')."""
     refunded_sq = (
         OrderSettlement.objects.filter(order_id=OuterRef("pk"))
         .values("refunded_amount")[:1]
@@ -173,13 +189,13 @@ def customer_net_confirmed_spend_subquery():
         Order.objects.filter(
             customer_id=OuterRef("pk"),
             status=Order.Status.CONFIRMED,
-            unit=TOMAN_UNIT,
+            unit__in=(TOMAN_UNIT, USD_CENTS_UNIT),
         )
         .order_by()
         .values("customer_id")
         .annotate(
             net_total=Sum(
-                F("amount") - Coalesce(Subquery(refunded_sq), _ZERO, output_field=_DEC_FIELD),
+                _net_order_toman_expr(refunded_sq),
                 output_field=_DEC_FIELD,
             )
         )
@@ -195,11 +211,11 @@ def get_customer_net_confirmed_spend_toman(customer_id: int) -> Decimal:
     agg = Order.objects.filter(
         customer_id=customer_id,
         status=Order.Status.CONFIRMED,
-        unit=TOMAN_UNIT,
+        unit__in=(TOMAN_UNIT, USD_CENTS_UNIT),
     ).aggregate(
         net=Coalesce(
             Sum(
-                F("amount") - Coalesce(Subquery(refunded_sq), _ZERO, output_field=_DEC_FIELD),
+                _net_order_toman_expr(refunded_sq),
                 output_field=_DEC_FIELD,
             ),
             _ZERO,
@@ -373,7 +389,7 @@ def evaluate_automatic_vip_discount(
 
 def notify_customer_if_vip_tier_upgraded(*, order: Order) -> None:
     """Enqueue a celebratory push notification when a confirmed order promotes an AUTO-tier buyer to a higher VIP tier."""
-    if order.status != Order.Status.CONFIRMED or order.unit != TOMAN_UNIT or order.amount <= 0:
+    if order.status != Order.Status.CONFIRMED or order.unit not in (TOMAN_UNIT, USD_CENTS_UNIT) or order.amount <= 0:
         return
     cfg = get_vip_runtime_config()
     if not cfg.vip_tiers_enabled:
@@ -384,7 +400,12 @@ def notify_customer_if_vip_tier_upgraded(*, order: Order) -> None:
         return
 
     new_spend = get_customer_net_confirmed_spend_toman(buyer.pk)
-    previous_spend = max(_ZERO, new_spend - Decimal(order.amount))
+    if order.unit == USD_CENTS_UNIT:
+        fx = Decimal(order.exchange_rate_toman_snapshot or 90_000)
+        order_toman_val = ((Decimal(order.amount) * fx) / Decimal(100)).quantize(Decimal("1"))
+    else:
+        order_toman_val = Decimal(order.amount)
+    previous_spend = max(_ZERO, new_spend - order_toman_val)
 
     old_profile = resolve_customer_vip_profile(buyer, cfg=cfg, precomputed_net_spend=previous_spend)
     new_profile = resolve_customer_vip_profile(buyer, cfg=cfg, precomputed_net_spend=new_spend)

@@ -8,7 +8,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
-from catalog.models import StockUnit, TOMAN_UNIT
+from catalog.models import StockUnit, TOMAN_UNIT, USD_CENTS_UNIT
 from config.operations import observe
 from .alerts import enqueue_purchase_and_stock_alerts
 from .loyalty import apply_order_loyalty_rewards
@@ -37,7 +37,7 @@ class ReceiptConflict(ValidationError):
 def _review_reason(order, stocks, event):
     if event["reported_customer_id"] != order.customer_id:
         return "customer_mismatch"
-    if event["unit"] != TOMAN_UNIT or order.unit != TOMAN_UNIT or event["amount"] != order.amount:
+    if order.unit not in (TOMAN_UNIT, USD_CENTS_UNIT) or event["unit"] != order.unit or event["amount"] != order.amount:
         return "order_amount_mismatch"
     if order.status == Order.Status.CONFIRMED:
         return "already_confirmed"

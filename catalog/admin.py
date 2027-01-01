@@ -69,6 +69,10 @@ class PriceInput(UnitSuffixMixin, forms.NumberInput):
     unit = ProductPlan.PRICE_UNIT
 
 
+class UsdPriceInput(UnitSuffixMixin, forms.NumberInput):
+    unit = "دلار ($)"
+
+
 class DurationInput(UnitSuffixMixin, AdminIntegerFieldWidget):
     unit = "روز"
 
@@ -115,10 +119,33 @@ class ProductPlanAdminForm(forms.ModelForm):
         model = ProductPlan
         fields = "__all__"
         widgets = {
+            "usd_price": UsdPriceInput(attrs={"step": "0.01", "min": "0"}),
             "price": PriceInput,
             "supplier_cost_price": PriceInput,
             "duration_days": DurationInput,
         }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if "price" in self.fields:
+            self.fields["price"].required = False
+            self.fields["price"].help_text = (
+                "در صورت ثبت «قیمت دلاری ($)»، قیمت تومانی فروشگاه به‌صورت لحظه‌ای بر اساس نرخ ارز + درصد پنل محاسبه می‌شود "
+                "و می‌توانید این فیلد را خالی بگذارید."
+            )
+
+    def clean(self):
+        cleaned = super().clean()
+        usd_val = cleaned.get("usd_price")
+        toman_val = cleaned.get("price")
+        if usd_val is not None:
+            from orders.exchange_rates import compute_toman_price_from_usd
+
+            if toman_val in (None, "") or "usd_price" in self.changed_data:
+                cleaned["price"] = compute_toman_price_from_usd(usd_val)
+        elif toman_val in (None, ""):
+            self.add_error("price", "لطفاً قیمت دلاری ($) یا قیمت تومانی پلن را وارد کنید.")
+        return cleaned
 
 
 class ArchiveStatusFilter(admin.SimpleListFilter):
@@ -243,6 +270,7 @@ class ProductPlanInline(admin.StackedInline):
     show_change_link = True
     fields = (
         "name",
+        "usd_price",
         "price",
         "stars_price",
         "duration_days",
@@ -478,7 +506,8 @@ class PlanStockChangeList(ChangeList):
 class ProductPlanAdmin(CatalogAdmin):
     form = ProductPlanAdminForm
     list_display = (
-        "name", "product", "price", "duration_days", "fulfillment_mode_label", "status_badge", "sort_order",
+        "name", "product", "usd_price_display", "live_toman_price_display", "price", "duration_days",
+        "fulfillment_mode_label", "status_badge", "sort_order",
         "updated_at",
     )
     search_fields = ("name", "product__name", "product__slug", "supplier_service_id", "supplier_provider__name")
@@ -498,6 +527,7 @@ class ProductPlanAdmin(CatalogAdmin):
     fields = (
         "product",
         "name",
+        "usd_price",
         "price",
         "stars_price",
         "duration_days",
@@ -517,6 +547,23 @@ class ProductPlanAdmin(CatalogAdmin):
     )
     readonly_fields = ("telegram_deep_link_display", "created_at", "updated_at")
     actions = ("archive_selected", "restore_selected")
+
+    @admin.display(description="قیمت دلاری ($)", ordering="usd_price")
+    def usd_price_display(self, obj):
+        if obj.usd_price is None:
+            return "— (فقط تومانی)"
+        from orders.exchange_rates import format_usd_decimal
+
+        return format_usd_decimal(obj.usd_price, include_persian_unit=False)
+
+    @admin.display(description="قیمت تومانی مؤثر (لحظه‌ای)")
+    def live_toman_price_display(self, obj):
+        from orders.exchange_rates import resolve_plan_toman_price
+        from orders.reporting import format_persian_amount
+
+        val = resolve_plan_toman_price(obj)
+        suffix = " (از نرخ دلار)" if obj.usd_price is not None else ""
+        return f"{format_persian_amount(val)} {TOMAN_UNIT}{suffix}"
 
     @admin.display(description="لینک مستقیم خرید این پلن در کانال/ربات")
     def telegram_deep_link_display(self, obj):

@@ -6,6 +6,12 @@ from django.db import connection
 from django.db.models import Q
 from django.utils import timezone
 
+from .crypto_gateways import (
+    CRYPTO_PROVIDERS,
+    adapter_for_crypto_attempt,
+    has_applied_usd_topup_credit,
+    reconcile_crypto_wallet_topup,
+)
 from .gateways import GatewayRuntimeConfig, adapter_for_web_attempt, get_gateway_runtime_config
 from .models import Order, PaymentAttempt, WalletTopUp
 from .payment_adapters import GatewayResult
@@ -14,6 +20,7 @@ from .wallet_topups import RETRYABLE_TOPUP_REASONS, has_applied_topup_credit, re
 
 
 WEB_SHAPARAK_PROVIDERS = ("zibal", "zarinpal")
+AUTO_RECONCILE_PROVIDERS = WEB_SHAPARAK_PROVIDERS + CRYPTO_PROVIDERS
 BACKGROUND_TOPUP_LOOKBACK = timedelta(hours=6)
 BACKGROUND_MIN_AGE = timedelta(seconds=15)
 
@@ -76,8 +83,7 @@ def auto_reconcile_order_if_needed(
         PaymentAttempt.objects.select_related("order")
         .filter(
             order_id=order.pk,
-            channel=PaymentAttempt.Channel.WEB,
-            provider__in=WEB_SHAPARAK_PROVIDERS,
+            provider__in=AUTO_RECONCILE_PROVIDERS,
         )
         .exclude(provider_reference__isnull=True)
         .exclude(provider_reference="")
@@ -91,7 +97,11 @@ def auto_reconcile_order_if_needed(
     if open_attempt is None or has_applied_verification(open_attempt):
         return order
 
-    base_adapter = adapter_for_web_attempt(open_attempt, cfg)
+    base_adapter = (
+        adapter_for_crypto_attempt(open_attempt, cfg)
+        if open_attempt.provider in CRYPTO_PROVIDERS
+        else adapter_for_web_attempt(open_attempt, cfg)
+    )
     reconcile_attempt(attempt_id=open_attempt.pk, adapter=SafeAutoReconcileAdapter(base_adapter))
     return Order.objects.select_related("customer").filter(pk=order_id).first()
 
@@ -101,23 +111,24 @@ def auto_reconcile_topup_if_needed(
     *,
     cfg: GatewayRuntimeConfig | None = None,
 ) -> WalletTopUp | None:
-    """Actively inquire Zibal/Zarinpal for a pending web wallet top-up when auto-reconcile is enabled."""
+    """Actively inquire Zibal/Zarinpal/CryptoBot/CCPayment for a pending wallet top-up when auto-reconcile is enabled."""
     if connection.in_atomic_block or not connection.get_autocommit():
         raise RuntimeError("Run server-side wallet top-up auto-reconciliation outside a database transaction.")
     cfg = get_gateway_runtime_config() if cfg is None else cfg
     topup = WalletTopUp.objects.select_related("customer").filter(pk=topup_id).first()
-    if topup is None or not cfg.auto_reconcile_enabled or has_applied_topup_credit(topup):
+    if topup is None or not cfg.auto_reconcile_enabled:
         return topup
-    if (
-        topup.channel != PaymentAttempt.Channel.WEB
-        or topup.provider not in WEB_SHAPARAK_PROVIDERS
-        or not topup.provider_reference
-    ):
+    if has_applied_topup_credit(topup) or has_applied_usd_topup_credit(topup):
+        return topup
+    if topup.provider not in AUTO_RECONCILE_PROVIDERS or not topup.provider_reference:
         return topup
     retryable_review = topup.status == WalletTopUp.Status.REVIEW and topup.reason in RETRYABLE_TOPUP_REASONS
     if topup.status != WalletTopUp.Status.PENDING and not retryable_review:
         return topup
 
+    if topup.provider in CRYPTO_PROVIDERS:
+        updated, _ = reconcile_crypto_wallet_topup(topup_id=topup.pk, non_destructive_unpaid=True)
+        return updated
     updated, _ = reconcile_toman_wallet_topup(topup_id=topup.pk, non_destructive_unpaid=True)
     return updated
 
@@ -147,9 +158,12 @@ def reconcile_due_pending_web_transactions(
     candidate_order_ids = list(
         Order.objects.filter(
             status=Order.Status.PENDING,
-            attempt_key__startswith="web-toman:",
-            payment_attempts__channel=PaymentAttempt.Channel.WEB,
-            payment_attempts__provider__in=WEB_SHAPARAK_PROVIDERS,
+            payment_attempts__provider__in=AUTO_RECONCILE_PROVIDERS,
+        )
+        .filter(
+            Q(attempt_key__startswith="web-toman:")
+            | Q(attempt_key__startswith="crypto-cryptobot:")
+            | Q(attempt_key__startswith="crypto-ccpayment:")
         )
         .exclude(payment_attempts__provider_reference__isnull=True)
         .exclude(payment_attempts__provider_reference="")
@@ -171,8 +185,7 @@ def reconcile_due_pending_web_transactions(
     topup_since = ref_now - BACKGROUND_TOPUP_LOOKBACK
     candidate_topup_ids = list(
         WalletTopUp.objects.filter(
-            channel=PaymentAttempt.Channel.WEB,
-            provider__in=WEB_SHAPARAK_PROVIDERS,
+            provider__in=AUTO_RECONCILE_PROVIDERS,
             created_at__gte=topup_since,
             created_at__lte=age_cutoff,
         )
@@ -188,7 +201,9 @@ def reconcile_due_pending_web_transactions(
     for tid in candidate_topup_ids:
         stats["topups_checked"] += 1
         refreshed_topup = auto_reconcile_topup_if_needed(tid, cfg=cfg)
-        if refreshed_topup is not None and has_applied_topup_credit(refreshed_topup):
+        if refreshed_topup is not None and (
+            has_applied_topup_credit(refreshed_topup) or has_applied_usd_topup_credit(refreshed_topup)
+        ):
             stats["topups_confirmed"] += 1
 
     return stats

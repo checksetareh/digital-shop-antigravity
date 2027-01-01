@@ -60,6 +60,7 @@ from . import (
     admin_alerts,
     admin_broadcast,
     admin_bulk,
+    admin_crypto,
     admin_features,
     admin_joins,
     admin_manual_orders,
@@ -255,6 +256,10 @@ def _read_menu(
             if not has_bot_permission(owner.id, SCOPE_SUPER):
                 return None
             return admin_security.render_admin_security_hub()
+        if data == "__bot_crypto_command__" and owner is not None:
+            if not has_bot_permission(owner.id, SCOPE_SUPER):
+                return None
+            return admin_crypto.render_admin_crypto_hub()
         if data == "__bot_operators_command__" and owner is not None:
             if not has_bot_permission(owner.id, SCOPE_SUPER):
                 return None
@@ -515,6 +520,15 @@ def _read_menu(
                 chat_id=user.id,
                 message_id=message_id,
             )
+        if data.startswith(wallet_topup.USD_PREFIX) and wallet_context is not None:
+            user, bot_id, message_id, _ = wallet_context
+            return wallet_topup.handle_usd_topup_menu_callback(
+                data,
+                user=user,
+                bot_id=bot_id,
+                chat_id=user.id,
+                message_id=message_id,
+            )
         if quantity_input_args is not None:
             raw_text, user, bot_id, chat_id, target_msg_id, plan_id, summary_cb = quantity_input_args
             menu, applied_cb, flash = quantity_checkout.apply_typed_quantity(
@@ -750,7 +764,7 @@ async def _observe_handler(handler, event, data):
         operation = "bot.c2c_receipt"
     elif data["handler"].callback in (buyer_contact_verification_input, buyer_phone_text_guard_input):
         operation = "bot.phone_verification"
-    elif data["handler"].callback is topup_amount_input:
+    elif data["handler"].callback in (topup_amount_input, usd_topup_amount_input):
         operation = "bot.wallet_topup"
     elif data["handler"].callback in (ticket_text_input, support_command):
         operation = "bot.support"
@@ -790,6 +804,8 @@ async def _observe_handler(handler, event, data):
         security_admin_command,
         operators_admin_command,
         admin_security_text_input,
+        crypto_admin_command,
+        admin_crypto_text_input,
     ):
         operation = "bot.admin"
     elif data["handler"].callback is handle_successful_payment:
@@ -812,7 +828,7 @@ async def _observe_handler(handler, event, data):
             operation = "bot.forced_join"
         elif callback.startswith(support_tickets.PREFIX):
             operation = "bot.support"
-        elif callback.startswith(wallet_topup.PREFIX):
+        elif callback.startswith((wallet_topup.PREFIX, wallet_topup.USD_PREFIX)):
             operation = "bot.wallet_topup"
         elif callback.startswith(gateway_checkout.PREFIX):
             operation = "bot.gateway"
@@ -848,6 +864,7 @@ async def _observe_handler(handler, event, data):
                     in {
                         "/admin",
                         "/panel",
+                        "/crypto",
                         "/security",
                         "/maintenance",
                         "/operators",
@@ -909,6 +926,7 @@ async def _observe_handler(handler, event, data):
                 card_to_card_bot.ADMIN_C2C_PREFIX,
                 gateway_checkout.CHECK_PREFIX,
                 wallet_topup.CHECK_PREFIX,
+                wallet_topup.USD_CHECK_PREFIX,
                 card_to_card_bot.C2C_CHECK_PREFIX,
                 zibal_checkout.PREFIX,
             )
@@ -969,6 +987,7 @@ def _clear_all_pending_inputs_for_chat(bot_id: int, chat_id: int) -> None:
     renewals_bot.clear_pending_admin_renewal_input(bot_id, chat_id)
     admin_features.clear_pending_admin_backup_input(bot_id, chat_id)
     admin_security.clear_pending_admin_security_input(bot_id, chat_id)
+    admin_crypto.clear_pending_admin_crypto_input(bot_id, chat_id)
 
 
 def _clear_all_pending_inputs(message: Message) -> None:
@@ -1452,6 +1471,17 @@ async def operators_admin_command(message: Message, menu_reader):
     await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
 
 
+async def crypto_admin_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    _clear_all_pending_inputs(message)
+    menu = await menu_reader("__bot_crypto_command__", owner=message.from_user)
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
 async def inline_catalog_search_handler(inline_query: InlineQuery):
     with observe("bot.inline_query"):
         bot_uname = await _resolve_bot_username(inline_query.bot)
@@ -1673,6 +1703,32 @@ async def topup_amount_input(message: Message, topup_target, menu_reader):
             target_message_id,
             back_callback,
         ),
+    )
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+
+
+async def pending_usd_topup_amount(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    if message.text and message.text.strip().startswith("/"):
+        return False
+    pending = cache.get(wallet_topup.pending_usd_input_key(message.bot.id, message.chat.id))
+    return {"usd_topup_target": pending} if pending else False
+
+
+async def usd_topup_amount_input(message: Message, usd_topup_target):
+    if not await _enforce_private_join_gate_for_message(message, resume_key="wallet"):
+        return
+    target_message_id, back_callback = usd_topup_target
+    menu = await asyncio.to_thread(
+        _run_db_thread_clean,
+        wallet_topup.apply_typed_usd_topup_amount,
+        message.text or "",
+        user=message.from_user,
+        bot_id=message.bot.id,
+        chat_id=message.chat.id,
+        target_message_id=target_message_id,
+        back_callback=back_callback,
     )
     await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
 
@@ -2299,6 +2355,31 @@ async def admin_security_text_input(message: Message, admin_security_target):
     await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
 
 
+async def pending_admin_crypto_input(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    if message.text and message.text.strip().startswith("/"):
+        return False
+    pending = cache.get(admin_crypto.pending_admin_crypto_input_key(message.bot.id, message.chat.id))
+    return {"admin_crypto_target": pending} if pending else False
+
+
+async def admin_crypto_text_input(message: Message, admin_crypto_target):
+    if not await _is_bot_admin_async(message.from_user.id, scope=SCOPE_SUPER):
+        admin_crypto.clear_pending_admin_crypto_input(message.bot.id, message.chat.id)
+        await message.answer(ROLE_PERMISSION_DENIED_NOTICE, parse_mode=None)
+        return
+    target_message_id = admin_crypto_target[1]
+    menu = await asyncio.to_thread(
+        admin_crypto.apply_typed_admin_crypto_input_sync,
+        message.text or "",
+        pending_state=admin_crypto_target,
+        bot_id=message.bot.id,
+        chat_id=message.chat.id,
+    )
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+
+
 async def _present_phone_verification_prompt(
     bot,
     chat_id: int,
@@ -2347,7 +2428,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
     pv_buyer_page = data.startswith(phone_verification_bot.BUYER_PV_PREFIX)
     renew_buyer_page = data.startswith(renewals_bot.BUYER_RENEW_PREFIX)
     open_res_buyer_page = data.startswith(admin_security.BUYER_OPEN_RES_PREFIX)
-    topup_page = data.startswith(wallet_topup.PREFIX)
+    topup_page = data.startswith((wallet_topup.PREFIX, wallet_topup.USD_PREFIX))
     support_page = data.startswith(support_tickets.PREFIX)
     join_page = data.startswith(forced_join.JOIN_PREFIX)
     topup_io_page = data.startswith((
@@ -2355,6 +2436,9 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
         wallet_topup.PAY_STARS_PREFIX,
         wallet_topup.PAY_C2C_PREFIX,
         wallet_topup.CHECK_PREFIX,
+        wallet_topup.PAY_CRYPTOBOT_PREFIX,
+        wallet_topup.PAY_CCPAYMENT_PREFIX,
+        wallet_topup.USD_CHECK_PREFIX,
     ))
     admin_page = data.startswith(admin_panel.PREFIX)
     notice = None
@@ -2406,6 +2490,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
             (
                 gateway_checkout.CHECK_PREFIX,
                 wallet_topup.CHECK_PREFIX,
+                wallet_topup.USD_CHECK_PREFIX,
                 card_to_card_bot.C2C_CHECK_PREFIX,
                 zibal_checkout.PREFIX,
             )
@@ -2503,7 +2588,7 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
             quantity_checkout.PREFIX, waitlist_bot.PREFIX, terms_checkout.PREFIX,
             customer_input_checkout.PREFIX, gateway_checkout.PREFIX,
             card_to_card_bot.C2C_PREFIX, phone_verification_bot.BUYER_PV_PREFIX,
-            wallet_topup.PREFIX, support_tickets.PREFIX, admin_panel.PREFIX, forced_join.JOIN_PREFIX,
+            wallet_topup.PREFIX, wallet_topup.USD_PREFIX, support_tickets.PREFIX, admin_panel.PREFIX, forced_join.JOIN_PREFIX,
         )):
             return
         acknowledged = False
@@ -2577,6 +2662,29 @@ async def navigate(query: CallbackQuery, menu_reader, sandbox_locks, wallet_lock
 
 async def _handle_gateway_navigation(query: CallbackQuery, message: Message, data: str):
     _clear_all_pending_inputs_for_chat(query.bot.id, message.chat.id)
+    if data.startswith((gateway_checkout.CRYPTOBOT_PREFIX, gateway_checkout.CCPAYMENT_PREFIX)):
+        provider = "cryptobot" if data.startswith(gateway_checkout.CRYPTOBOT_PREFIX) else "ccpayment"
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                gateway_checkout.prepare_crypto_checkout_sync,
+                data,
+                provider=provider,
+                user=query.from_user,
+                bot_id=query.bot.id,
+                message_id=message.message_id,
+            )
+        )
+        done, _ = await asyncio.wait((task,), timeout=CHECKOUT_PROGRESS_DELAY)
+        if not done:
+            progress = zibal_checkout.render_zibal_notice("در حال ساخت فاکتور درگاه کریپتو…")
+            await _edit_menu(query.bot, message.chat.id, message.message_id, progress)
+        menu = await task
+        if isinstance(menu, phone_verification_bot.PhoneVerificationPromptEnvelope):
+            await _present_phone_verification_prompt(query.bot, message.chat.id, message.message_id, menu)
+            return
+        await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+        return
+
     if data.startswith(gateway_checkout.TOMAN_PREFIX):
         task = asyncio.create_task(
             asyncio.to_thread(
@@ -2725,6 +2833,41 @@ async def _handle_topup_payment_navigation(query: CallbackQuery, message: Messag
         await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
         return
 
+    if data.startswith((wallet_topup.PAY_CRYPTOBOT_PREFIX, wallet_topup.PAY_CCPAYMENT_PREFIX)):
+        provider = "cryptobot" if data.startswith(wallet_topup.PAY_CRYPTOBOT_PREFIX) else "ccpayment"
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                wallet_topup.prepare_crypto_usd_topup_sync,
+                data,
+                provider=provider,
+                user=query.from_user,
+                bot_id=query.bot.id,
+                message_id=message.message_id,
+            )
+        )
+        done, _ = await asyncio.wait((task,), timeout=CHECKOUT_PROGRESS_DELAY)
+        if not done:
+            progress = zibal_checkout.render_zibal_notice("در حال ساخت فاکتور شارژ کریپتو…")
+            await _edit_menu(query.bot, message.chat.id, message.message_id, progress)
+        menu = await task
+        if isinstance(menu, phone_verification_bot.PhoneVerificationPromptEnvelope):
+            await _present_phone_verification_prompt(query.bot, message.chat.id, message.message_id, menu)
+            return
+        await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+        return
+
+    if data.startswith(wallet_topup.USD_CHECK_PREFIX):
+        menu = await asyncio.to_thread(
+            wallet_topup.check_usd_topup_status_sync,
+            data,
+            user=query.from_user,
+            bot_id=query.bot.id,
+            message_id=message.message_id,
+        )
+        await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
+        await alert_worker.flush_admin_alerts(query.bot)
+        return
+
     if data.startswith(wallet_topup.CHECK_PREFIX):
         menu = await asyncio.to_thread(
             wallet_topup.check_topup_status_sync,
@@ -2789,12 +2932,20 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         admin_security.SEC_ASK_PAUSE_MSG,
         admin_security.OP_ASK_ADD,
     )
+    crypto_admin_prompt_prefixes = (
+        admin_crypto.ASK_CB_TOKEN,
+        admin_crypto.ASK_CB_ASSETS,
+        admin_crypto.ASK_CCP_KEYS,
+        admin_crypto.ASK_MANUAL_RATE,
+        admin_crypto.ASK_RATE_PERCENT,
+    )
     stock_admin_prompt_prefixes = (
         admin_stock_catalog.ASK_NEW_AUTO_PLAN,
         admin_stock_catalog.ASK_RESTOCK_CODE_PREFIX,
         admin_stock_catalog.ASK_RESTOCK_SINGLE_PREFIX,
         admin_stock_catalog.ASK_RESTOCK_LINK_PREFIX,
         admin_stock_catalog.ASK_PRICE_PREFIX,
+        admin_stock_catalog.ASK_USD_PRICE_PREFIX,
         admin_stock_catalog.ASK_STARS_PREFIX,
         admin_stock_catalog.ASK_DAYS_PREFIX,
         admin_stock_catalog.ASK_GUIDE_PREFIX,
@@ -2807,6 +2958,7 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         quantity_checkout.ASK_PREFIX,
         customer_input_checkout.ASK_PREFIX,
         wallet_topup.CUSTOM_CALLBACK,
+        wallet_topup.USD_CUSTOM_CALLBACK,
         *ticket_prompt_prefixes,
         *alert_prompt_prefixes,
         *join_prompt_prefixes,
@@ -2820,6 +2972,7 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         *renewal_admin_prompt_prefixes,
         *backup_admin_prompt_prefixes,
         *security_admin_prompt_prefixes,
+        *crypto_admin_prompt_prefixes,
         *stock_admin_prompt_prefixes,
     )
     if _own_private_chat(message, query.from_user):
@@ -2845,7 +2998,12 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
         if data != wallet_topup.CUSTOM_CALLBACK and (
             (pending_topup and pending_topup[0] == message.message_id) or data.startswith(all_prompt_starters)
         ):
-            wallet_topup.clear_pending_input(query.bot.id, message.chat.id)
+            cache.delete(wallet_topup.pending_input_key(query.bot.id, message.chat.id))
+        pending_usd_topup = cache.get(wallet_topup.pending_usd_input_key(query.bot.id, message.chat.id))
+        if data != wallet_topup.USD_CUSTOM_CALLBACK and (
+            (pending_usd_topup and pending_usd_topup[0] == message.message_id) or data.startswith(all_prompt_starters)
+        ):
+            cache.delete(wallet_topup.pending_usd_input_key(query.bot.id, message.chat.id))
         pending_ticket = cache.get(support_tickets.pending_input_key(query.bot.id, message.chat.id))
         if not data.startswith(ticket_prompt_prefixes) and (
             (pending_ticket and pending_ticket[1] == message.message_id) or data.startswith(all_prompt_starters)
@@ -2924,6 +3082,11 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
             (pending_sec_adm and pending_sec_adm[1] == message.message_id) or data.startswith(all_prompt_starters)
         ):
             admin_security.clear_pending_admin_security_input(query.bot.id, message.chat.id)
+        pending_cry_adm = cache.get(admin_crypto.pending_admin_crypto_input_key(query.bot.id, message.chat.id))
+        if not data.startswith(crypto_admin_prompt_prefixes) and (
+            (pending_cry_adm and pending_cry_adm[1] == message.message_id) or data.startswith(all_prompt_starters)
+        ):
+            admin_crypto.clear_pending_admin_crypto_input(query.bot.id, message.chat.id)
 
         if data.startswith((
             admin_stock_catalog.PLAN_LINKS_PREFIX,
@@ -3090,12 +3253,14 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
     await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
     if data.startswith((
         wallet_checkout.PAY_PREFIX,
+        wallet_checkout.PAY_USD_PREFIX,
         admin_alerts.SEND_TEST,
         support_tickets.ADMIN_WARRANTY_CONFIRM_PREFIX,
     )):
         await alert_worker.flush_admin_alerts(query.bot)
     if data.startswith((
         wallet_checkout.PAY_PREFIX,
+        wallet_checkout.PAY_USD_PREFIX,
         admin_users_vip.USER_SET_TIER_PREFIX,
         admin_users_vip.USER_UNBAN_PREFIX,
         admin_stock_catalog.TOGGLE_PLAN_PREFIX,
@@ -3110,7 +3275,7 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
             await bot_commands.sync_telegram_bot_commands(query.bot)
         except Exception:
             pass
-    if data.startswith(wallet_checkout.PAY_PREFIX):
+    if data.startswith((wallet_checkout.PAY_PREFIX, wallet_checkout.PAY_USD_PREFIX)):
         await supplier_worker.flush_supplier_jobs(query.bot)
     if data.startswith(admin_suppliers.RETRY_ORDER_PREFIX):
         await supplier_worker.flush_supplier_jobs(query.bot)
@@ -3307,6 +3472,7 @@ def _migrate_message_bound_state(bot_id: int, chat_id: int, old_msg_id: int, new
         quantity_checkout.pending_input_key(bot_id, chat_id),
         customer_input_checkout.pending_input_key(bot_id, chat_id),
         wallet_topup.pending_input_key(bot_id, chat_id),
+        wallet_topup.pending_usd_input_key(bot_id, chat_id),
         card_to_card_bot.pending_buyer_receipt_key(bot_id, chat_id),
         phone_verification_bot.pending_buyer_phone_key(bot_id, chat_id),
     )
@@ -3492,6 +3658,7 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(backup_admin_command, Command("backup"))
     dispatcher.message.register(security_admin_command, Command("security", "maintenance"))
     dispatcher.message.register(operators_admin_command, Command("operators", "roles"))
+    dispatcher.message.register(crypto_admin_command, Command("crypto"))
     dispatcher.message.register(bind_alerts_command, Command("bind_alerts", "set_alert_group"))
     dispatcher.message.register(buyer_contact_verification_input, F.contact)
     dispatcher.message.register(c2c_buyer_photo_input, F.photo, pending_buyer_c2c_receipt)
@@ -3507,6 +3674,7 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(quantity_text_input, F.text, pending_quantity_input)
     dispatcher.message.register(customer_account_input, F.text, pending_customer_account_input)
     dispatcher.message.register(topup_amount_input, F.text, pending_topup_amount)
+    dispatcher.message.register(usd_topup_amount_input, F.text, pending_usd_topup_amount)
     dispatcher.message.register(c2c_buyer_text_input, F.text, pending_buyer_c2c_receipt)
     dispatcher.message.register(ticket_text_input, F.text, pending_ticket_input)
     dispatcher.message.register(admin_alert_text_input, F.text, pending_admin_alert_input)
@@ -3523,6 +3691,7 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(admin_renewal_text_input, F.text, pending_admin_renewal_input)
     dispatcher.message.register(admin_backup_text_input, F.text, pending_admin_backup_input)
     dispatcher.message.register(admin_security_text_input, F.text, pending_admin_security_input)
+    dispatcher.message.register(admin_crypto_text_input, F.text, pending_admin_crypto_input)
     dispatcher.inline_query.register(inline_catalog_search_handler)
     dispatcher.callback_query.register(navigate, F.data.startswith(("catalog:", CATEGORY_SELECTION_PREFIX, SEARCH_SELECTION_PREFIX)))
     return dispatcher

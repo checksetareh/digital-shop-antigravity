@@ -1,5 +1,6 @@
 """Unified Telegram checkout UI for Toman web gateways (random Zibal/Zarinpal) and Stars (XTR)."""
 
+from decimal import Decimal
 from dataclasses import dataclass, replace
 import re
 
@@ -10,9 +11,17 @@ from django.core.signing import b62_decode, b62_encode
 from django.db import connections
 from django.utils import timezone
 
-from catalog.models import TOMAN_UNIT
-from orders.discounts import DiscountQuote
+from catalog.models import TOMAN_UNIT, USD_CENTS_UNIT
+from orders.crypto_gateways import (
+    CRYPTO_PROVIDERS,
+    adapter_for_crypto_attempt,
+    is_ccpayment_ready,
+    is_cryptobot_ready,
+    start_crypto_order_checkout,
+)
+from orders.discounts import DiscountQuote, preview_discount_for_plan
 from orders.card_to_card import has_eligible_card_to_card_card
+from orders.exchange_rates import format_money_amount, format_usd_cents
 from orders.gateways import (
     adapter_for_web_attempt,
     compute_plan_stars_price,
@@ -54,6 +63,8 @@ PREFIX = "catalog:g:"
 TOMAN_PREFIX = PREFIX + "t:"
 STARS_PREFIX = PREFIX + "s:"
 C2C_ORDER_PREFIX = PREFIX + "c2c:"
+CRYPTOBOT_PREFIX = PREFIX + "cb:"
+CCPAYMENT_PREFIX = PREFIX + "ccp:"
 CHECK_PREFIX = PREFIX + "c:"
 PRIVATE_NOTICE = "پرداخت سفارش فقط در گفت‌وگوی خصوصی خودتان با ربات امکان‌پذیر است."
 STALE_NOTICE = "این دکمهٔ پرداخت منقضی شده است. پلن مورد نظر را دوباره از ویترین باز کنید."
@@ -131,6 +142,43 @@ def attach_gateway_options(
     cfg = get_gateway_runtime_config()
     gateway_rows: list[list[InlineKeyboardButton]] = []
     packed = f"{b62_encode(selection.plan_id)}.{b62_encode(int(selection.price))}"
+
+    if selection.usd_price_cents is not None and selection.usd_price_cents > 0:
+        gross_usd = Decimal(selection.usd_price_cents * qty)
+        vip_usd = discount_checkout.get_vip_quote_for_telegram_user(user.id, gross_usd)
+        effective_usd_cents = int(vip_usd.price_after_vip)
+        if discount_quote is not None:
+            try:
+                customer_obj = get_or_update_customer(
+                    telegram_id=user.id, display_name=user.full_name, username=user.username,
+                )
+                usd_disc = preview_discount_for_plan(
+                    raw_code=discount_quote.code,
+                    customer=customer_obj,
+                    plan_id=selection.plan_id,
+                    quantity=qty,
+                    currency_unit=USD_CENTS_UNIT,
+                )
+                effective_usd_cents = int(usd_disc.final_price)
+            except ValidationError:
+                pass
+        if effective_usd_cents > 0:
+            packed_usd = f"{b62_encode(selection.plan_id)}.{b62_encode(int(selection.usd_price_cents))}"
+            usd_lbl = format_usd_cents(effective_usd_cents, include_persian_unit=False)
+            if cfg.cryptobot_enabled and is_cryptobot_ready(cfg):
+                gateway_rows.append([
+                    InlineKeyboardButton(
+                        text=f"💎 پرداخت کریپتو — CryptoBot ({usd_lbl})",
+                        callback_data=f"{CRYPTOBOT_PREFIX}{packed_usd}",
+                    )
+                ])
+            if cfg.ccpayment_enabled and is_ccpayment_ready(cfg):
+                gateway_rows.append([
+                    InlineKeyboardButton(
+                        text=f"🪙 پرداخت کریپتو — CCPayment ({usd_lbl})",
+                        callback_data=f"{CCPAYMENT_PREFIX}{packed_usd}",
+                    )
+                ])
 
     if has_active_toman_gateway(cfg):
         toman_label = f"💳 پرداخت آنلاین تومانی ({_number(effective_price)} {TOMAN_UNIT})"
@@ -221,6 +269,114 @@ def _render_toman_invoice_menu(order: Order, attempt: PaymentAttempt, url: str, 
         ]
     text = _message(title, "\n".join(details), guide)
     return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+
+
+def _render_crypto_invoice_menu(order: Order, attempt: PaymentAttempt, url: str, back_callback: str) -> CatalogMenu:
+    prov_title = "CryptoBot (@CryptoBot)" if attempt.provider == "cryptobot" else "CCPayment"
+    title = f"💎 پرداخت کریپتویی سفارش ({prov_title})"
+    details = [
+        f"شمارهٔ سفارش · {order.number}",
+        f"محصول · {' '.join(order.product_name.split())}",
+        f"پلن · {' '.join(order.plan_name.split())} ({_number(order.duration_days)} روز)",
+    ]
+    if order.quantity > 1:
+        details.append(f"تعداد · {_number(order.quantity)} عدد (تحویل یک‌جا در فایل txt)")
+    if order.customer_input:
+        details.append(f"مشخصات اکانت شما · {order.customer_input}")
+    if order.discount_amount:
+        details.append(
+            f"تخفیف اعمال‌شده · −{format_money_amount(order.discount_amount, order.unit)}"
+            + (f" ({order.discount_code_text})" if order.discount_code_text else "")
+        )
+    details.append(f"مبلغ دلاری قابل پرداخت · {format_money_amount(order.amount, order.unit)}")
+
+    check_cb = f"{CHECK_PREFIX}{b62_encode(order.pk)}"
+    bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+    usd_short = format_usd_cents(order.amount, include_persian_unit=False)
+    if url:
+        btn_icon = "💎" if attempt.provider == "cryptobot" else "🪙"
+        guide = (
+            "روی دکمهٔ پرداخت کریپتو بزنید و ارز دیجیتال دلخواه (USDT, TON, TRX, BTC و...) را پرداخت کنید. "
+            "بلافاصله پس از تأیید تراکنش، سفارش در همین گفت‌وگو تحویل می‌شود."
+        )
+        rows = [
+            [InlineKeyboardButton(text=f"{btn_icon} پرداخت با {prov_title} ({usd_short})", url=url)],
+            [_button("🔄 بررسی وضعیت سفارش", check_cb)],
+            [_button("↩️ بازگشت", back_callback), _button(HOME_LABEL, HOME)],
+        ]
+    else:
+        guide = "وضعیت این فاکتور کریپتو در حال بررسی است. کمی بعد وضعیت سفارش را بررسی کنید."
+        rows = [
+            [_button("🔄 بررسی وضعیت سفارش", check_cb)],
+            [_button("↩️ بازگشت", back_callback), _button(HOME_LABEL, HOME)],
+        ]
+    return CatalogMenu(_message(title, "\n".join(details), guide), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+
+
+def prepare_crypto_checkout_sync(
+    data: str,
+    *,
+    provider: str,
+    user: User,
+    bot_id: int,
+    message_id: int,
+) -> CatalogMenu:
+    """Reserve order in USD cents and issue a CCPayment or CryptoBot hosted invoice."""
+    try:
+        prefix = CRYPTOBOT_PREFIX if provider == "cryptobot" else CCPAYMENT_PREFIX
+        parsed = _parse_plan_and_price(data, prefix)
+        if parsed is None:
+            return render_zibal_notice(STALE_NOTICE, HOME)
+        plan_id, quoted_usd_cents = parsed
+        saved_back = cache.get(_back_key(bot_id, user.id, message_id))
+        back_cb = saved_back if isinstance(saved_back, str) and saved_back else f"catalog:plan:{plan_id}"
+        qty = quantity_checkout.peek_selected_quantity(bot_id, user.id, message_id, plan_id)
+
+        quote, expiry_notice = discount_checkout.get_active_discount_quote(
+            bot_id=bot_id, user=user, message_id=message_id, plan_id=plan_id, quantity=qty,
+        )
+        if expiry_notice:
+            return render_zibal_notice(expiry_notice, back_cb)
+
+        customer = get_or_update_customer(
+            telegram_id=user.id, display_name=user.full_name, username=user.username,
+        )
+        applied_code = quote.code if quote is not None else None
+        saved_cust_input = customer_input_checkout.get_saved_customer_input(bot_id, user.id, plan_id)
+        terms_ok = terms_checkout.has_accepted_terms_for_plan(bot_id, user.id, plan_id)
+        order, attempt, url = start_crypto_order_checkout(
+            customer=customer,
+            plan_id=plan_id,
+            provider=provider,
+            quoted_usd_cents=quoted_usd_cents,
+            quantity=qty,
+            discount_code=applied_code,
+            customer_input=saved_cust_input,
+            terms_accepted=terms_ok,
+        )
+        discount_checkout.clear_active_coupon(bot_id, user.id, message_id)
+        quantity_checkout.clear_selected_quantity(bot_id, user.id, message_id)
+        customer_input_checkout.clear_saved_customer_input(bot_id, user.id, plan_id)
+        terms_checkout.clear_accepted_terms_for_plan(bot_id, user.id, plan_id)
+        return _render_crypto_invoice_menu(order, attempt, url, back_cb)
+    except PhoneVerificationRequired as exc:
+        from . import phone_verification_bot
+
+        return phone_verification_bot.build_phone_verification_prompt_envelope(
+            bot_id=bot_id,
+            chat_id=user.id,
+            target_message_id=message_id,
+            resume_callback=locals().get("back_cb", HOME),
+            reason_text=" ".join(exc.messages),
+        )
+    except ActiveReservationsCapReached as exc:
+        return _render_reservation_cap_notice(exc, locals().get("back_cb", HOME))
+    except ValidationError as exc:
+        return render_zibal_notice(" ".join(exc.messages), HOME)
+    except ImproperlyConfigured:
+        return render_zibal_notice("تنظیمات کلید API درگاه کریپتو کامل نیست.", HOME)
+    finally:
+        connections.close_all()
 
 
 def prepare_toman_checkout_sync(
@@ -411,6 +567,23 @@ def check_gateway_order_status_sync(data: str, *, user: User, bot_id: int, messa
             ]
             bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
             return CatalogMenu(_message(title, body), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+
+        crypto_attempt = (
+            order.payment_attempts.select_related("order")
+            .filter(provider__in=CRYPTO_PROVIDERS)
+            .order_by("-pk")
+            .first()
+        )
+        if (
+            crypto_attempt is not None
+            and crypto_attempt.status == PaymentAttempt.Status.PENDING
+            and order.status == Order.Status.PENDING
+            and order.reserved_until
+            and order.reserved_until > timezone.now()
+        ):
+            url = crypto_attempt.checkout_url or (adapter_for_crypto_attempt(crypto_attempt).checkout_url(crypto_attempt) or "")
+            if url:
+                return _render_crypto_invoice_menu(order, crypto_attempt, url, back_cb)
 
         web_attempt = (
             order.payment_attempts.select_related("order")

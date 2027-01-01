@@ -15,14 +15,25 @@ from django.core.signing import b62_decode, b62_encode
 from django.utils import formats, timezone
 
 from catalog import selectors
-from catalog.models import StockUnit, StorefrontButton
+from catalog.models import StockUnit, StorefrontButton, USD_CENTS_UNIT
 from catalog.validators import is_valid_https_url, is_valid_telegram_support_url
+from orders.crypto_gateways import can_topup_usd_wallet
+from orders.exchange_rates import (
+    compute_toman_price_from_usd,
+    format_money_amount,
+    format_usd_cents,
+    format_usd_decimal,
+    get_usd_exchange_rate_snapshot,
+    resolve_plan_toman_price,
+    resolve_plan_usd_cents,
+)
 from orders.gateways import get_gateway_runtime_config
 from orders.loyalty import get_loyalty_runtime_config
 from orders.models import CreditEntry, Customer, DeliveryJob, Order
 from orders.phone_verification import customer_satisfies_phone_policy
 from orders.selectors import confirmed_purchases
 from orders.vip import TIER_METADATA, get_vip_runtime_config, resolve_customer_vip_profile
+from orders.wallet import confirmed_usd_cents_balance
 from orders.wallet_topups import can_topup_wallet
 
 
@@ -112,6 +123,7 @@ class PlanSelection:
     product_id: int = 0
     require_terms_acceptance: bool = False
     account_terms_text: str = ""
+    usd_price_cents: int | None = None
 
     @property
     def is_purchasable(self) -> bool:
@@ -245,14 +257,25 @@ def render_zibal_notice(text, back=HOME):
     return CatalogMenu(text, InlineKeyboardMarkup(inline_keyboard=[_navigation(back)]))
 
 
-def render_account(customer: Customer, balance: Decimal | None) -> CatalogMenu:
+def render_account(
+    customer: Customer,
+    balance: Decimal | None,
+    usd_balance_cents: int | None = None,
+) -> CatalogMenu:
     name = " ".join(customer.display_name.split())
     joined = _date(customer.joined_at)
-    credit = (
-        "اعتبار فروشگاه هنوز فعال نشده است"
-        if balance is None
-        else f"اعتبار فروشگاه · {_number(balance)} {CreditEntry.TOMAN}"
-    )
+    if balance is None:
+        credit = "اعتبار فروشگاه هنوز فعال نشده است"
+    else:
+        resolved_usd = (
+            confirmed_usd_cents_balance(customer.pk)
+            if usd_balance_cents is None
+            else int(usd_balance_cents)
+        )
+        credit = (
+            f"اعتبار فروشگاه · {_number(balance)} {CreditEntry.TOMAN}\n"
+            f"اعتبار دلاری (کریپتو) · {format_usd_cents(resolved_usd)}"
+        )
     text = f"{ACCOUNT_LABEL}\n\nنام · {name}\nعضو از · {joined}\n{credit}"
     gw_cfg = get_gateway_runtime_config()
     if customer.verified_phone_number:
@@ -294,6 +317,8 @@ def render_account(customer: Customer, balance: Decimal | None) -> CatalogMenu:
         rows.append([InlineKeyboardButton(text="📱 تأیید شماره موبایل حساب", callback_data="catalog:pv:open")])
     if balance is not None and can_topup_wallet():
         rows.append([InlineKeyboardButton(text="➕ شارژ کیف‌پول", callback_data="catalog:wt:open")])
+    if balance is not None and can_topup_usd_wallet(gw_cfg):
+        rows.append([InlineKeyboardButton(text="💵 شارژ کیف‌پول دلاری (کریپتو)", callback_data="catalog:wtu:open")])
     loyalty_cfg = get_loyalty_runtime_config()
     if loyalty_cfg.referral_enabled or loyalty_cfg.cashback_enabled:
         rows.append([InlineKeyboardButton(text="🎁 دعوت از دوستان و دریافت هدیه", callback_data="catalog:ref:open")])
@@ -404,6 +429,12 @@ def _needs_support(order):
     return order.payment_unknown or order.has_review_receipt or (job is not None and job.status == DeliveryJob.Status.FAILED)
 
 
+def _fmt_order_money(amount: int | Decimal, unit: str) -> str:
+    if unit == USD_CENTS_UNIT:
+        return format_money_amount(amount, unit)
+    return f"{_number(amount)} {unit}"
+
+
 def _purchase_list(orders, number):
     page = _page(orders, number)
     sections = [PURCHASES_LABEL]
@@ -414,7 +445,7 @@ def _purchase_list(orders, number):
         qty_tag = f" × {_number(order.quantity)} عدد" if order.quantity > 1 else ""
         sections.append(
             f"{_number(index)}. {_shorten(name, 84)}{qty_tag}\n{_date(order.placed_at)}\n"
-            f"مبلغ سفارش · {_number(order.amount)} {order.unit}\n{_purchase_status(order)}"
+            f"مبلغ سفارش · {_fmt_order_money(order.amount, order.unit)}\n{_purchase_status(order)}"
         )
         if _needs_support(order):
             sections[-1] += f"\nشمارهٔ سفارش · {order.number}"
@@ -442,7 +473,7 @@ def _purchase_detail(order, page_number, notice=""):
         f"مدت · {_number(order.duration_days)} روز",
         f"تاریخ · {_date(order.placed_at)}",
         f"وضعیت · {_purchase_status(order)}",
-        f"مبلغ سفارش · {_number(order.amount)} {order.unit}",
+        f"مبلغ سفارش · {_fmt_order_money(order.amount, order.unit)}",
     ]
     if order.discount_amount:
         if order.vip_discount_amount > 0:
@@ -450,17 +481,17 @@ def _purchase_detail(order, page_number, notice=""):
             tier_lbl = TIER_METADATA.get(order.vip_tier_snapshot, ("VIP", "VIP"))[1]
             if coupon_part > 0 and order.discount_code_text:
                 lines.append(
-                    f"تخفیف · {_number(order.discount_amount)} {order.unit} "
+                    f"تخفیف · {_fmt_order_money(order.discount_amount, order.unit)} "
                     f"(VIP {tier_lbl} {_number(order.vip_discount_percent_snapshot)}٪ + کد {order.discount_code_text})"
                 )
             else:
                 lines.append(
-                    f"تخفیف · {_number(order.vip_discount_amount)} {order.unit} "
+                    f"تخفیف · {_fmt_order_money(order.vip_discount_amount, order.unit)} "
                     f"(تخفیف خودکار {tier_lbl} {_number(order.vip_discount_percent_snapshot)}٪)"
                 )
         else:
             code_suffix = f" ({order.discount_code_text})" if order.discount_code_text else ""
-            lines.append(f"تخفیف · {_number(order.discount_amount)} {order.unit}{code_suffix}")
+            lines.append(f"تخفیف · {_fmt_order_money(order.discount_amount, order.unit)}{code_suffix}")
     if order.customer_input:
         lines.append(f"مشخصات ثبت‌شدهٔ شما · {order.customer_input}")
     if (
@@ -471,9 +502,9 @@ def _purchase_detail(order, page_number, notice=""):
         lines.append(f"علت لغو · {order.manual_delivery_note}")
     settlement = getattr(order, "settlement", None)
     if settlement is not None:
-        lines.append(f"مبلغ پرداخت‌شده · {_number(settlement.amount)} {order.unit}")
+        lines.append(f"مبلغ پرداخت‌شده · {_fmt_order_money(settlement.amount, order.unit)}")
         if settlement.refunded_amount:
-            lines.append(f"مبلغ بازگشتی · {_number(settlement.refunded_amount)} {order.unit}")
+            lines.append(f"مبلغ بازگشتی · {_fmt_order_money(settlement.refunded_amount, order.unit)}")
     storefront_cfg = selectors.get_storefront_config()
     from orders.renewals import compute_order_subscription_window
 
@@ -588,9 +619,17 @@ def _product_button_availability(product) -> str:
 
 def _product_rows(products, origin):
     rows = []
+    fx_snap = None
     for product in products:
         if product.first_plan_id == product.last_plan_id:
-            link = origin.selection(product.pk, plan_id=product.first_plan_id, price=product.plan_price)
+            usd_val = getattr(product, "plan_usd_price", None)
+            if usd_val is not None:
+                if fx_snap is None:
+                    fx_snap = get_usd_exchange_rate_snapshot()
+                eff_price = compute_toman_price_from_usd(usd_val, snapshot=fx_snap)
+            else:
+                eff_price = product.plan_price
+            link = origin.selection(product.pk, plan_id=product.first_plan_id, price=eff_price)
         else:
             link = origin.selection(product.pk)
         rows.append([_button(f"{_shorten(product.name, 48)} · {_product_button_availability(product)}", link)])
@@ -754,7 +793,10 @@ def _term_range(values, unit):
 
 def _summary(plan, store_page, plan_page, quoted_price=None):
     back = store_page.selection(plan.product_id, plan_page) if plan_page else store_page.link()
-    changed = quoted_price is not None and plan.price != quoted_price
+    fx_snap = get_usd_exchange_rate_snapshot() if getattr(plan, "usd_price", None) is not None else None
+    effective_toman_price = resolve_plan_toman_price(plan, snapshot=fx_snap)
+    usd_cents = resolve_plan_usd_cents(plan)
+    changed = quoted_price is not None and effective_toman_price != quoted_price
     title = "🧾 خلاصهٔ انتخاب"
     name_prefix = title + "\n\nمحصول · "
     guide = _guide_preview(plan)
@@ -769,11 +811,18 @@ def _summary(plan, store_page, plan_page, quoted_price=None):
     else:
         stock_or_mode_line = _stock_heading(plan.available_count)
     input_info_line = f"📝 اطلاعات لازم هنگام خرید · {input_prompt}" if req_input else ""
+    if usd_cents is not None and plan.usd_price is not None:
+        price_lines = (
+            f"💵 قیمت دلاری (کریپتو) · {format_usd_decimal(plan.usd_price)}\n"
+            f"قیمت · {_number(effective_toman_price)} {plan.PRICE_UNIT}"
+        )
+    else:
+        price_lines = f"قیمت · {_number(effective_toman_price)} {plan.PRICE_UNIT}"
     text = _message(
         title, "محصول · " + plan.product.name,
         _shorten(" ".join(plan.product.description.split()), 200),
         f"پلن · {plan.name}\nمدت · {_number(plan.duration_days)} روز\n"
-        f"قیمت · {_number(plan.price)} {plan.PRICE_UNIT}\n{stock_or_mode_line}",
+        f"{price_lines}\n{stock_or_mode_line}",
         "قیمت این پلن تغییر کرده است." if changed else "",
         input_info_line,
         _delivery_methods([plan]), f"راهنمای فعال‌سازی · {guide}" if guide else "",
@@ -785,7 +834,7 @@ def _summary(plan, store_page, plan_page, quoted_price=None):
         [bold],
         PlanSelection(
             plan.pk,
-            plan.price,
+            effective_toman_price,
             back,
             quoted_price,
             plan.available_count,
@@ -797,6 +846,7 @@ def _summary(plan, store_page, plan_page, quoted_price=None):
             product_id=plan.product_id,
             require_terms_acceptance=bool(getattr(plan.product, "requires_pre_purchase_terms", False)),
             account_terms_text=getattr(plan.product, "effective_account_terms", ""),
+            usd_price_cents=usd_cents,
         ),
         photo=resolve_product_banner(plan.product),
     )
@@ -818,6 +868,7 @@ def _product(product_id, store_page, plan_page=0, *, quoted_plan_id=None, quoted
         plan = plans[0]
         return _summary(plan, store_page, 0, quoted_price if quoted_plan_id == plan.pk else None)
 
+    fx_snap = get_usd_exchange_rate_snapshot() if any(getattr(p, "usd_price", None) is not None for p in plans) else None
     page = Paginator(plans, PAGE_SIZE).get_page(plan_page or 1)
     rows = []
     long_choices = []
@@ -833,12 +884,14 @@ def _product(product_id, store_page, plan_page=0, *, quoted_plan_id=None, quoted
             plan_avail = "تحویل دستی"
         else:
             plan_avail = _stock_label(plan.available_count)
-        terms = f"{_number(plan.duration_days)} روزه · {_number(plan.price)} {plan.PRICE_UNIT} · {plan_avail}"
+        eff_toman = resolve_plan_toman_price(plan, snapshot=fx_snap)
+        usd_tag = f"{format_usd_decimal(plan.usd_price, include_persian_unit=False)} / " if getattr(plan, "usd_price", None) is not None else ""
+        terms = f"{_number(plan.duration_days)} روزه · {usd_tag}{_number(eff_toman)} {plan.PRICE_UNIT} · {plan_avail}"
         label = f"{name} · {terms}"
         if _text_length(label) > 46 or name != plan.name:
             # Telegram buttons cannot wrap. Also show wide choices as wrapping message text.
             long_choices.append(f"{_shorten(plan.name, 220)}\n{terms}")
-        rows.append([_button(label, store_page.selection(product_id, page.number, plan.pk, plan.price))])
+        rows.append([_button(label, store_page.selection(product_id, page.number, plan.pk, eff_toman))])
     rows.extend(_pagination_rows(page, lambda number: store_page.selection(product_id, number)))
     rows.append(_navigation(store_page.link()))
     product = plans[0].product
@@ -851,7 +904,7 @@ def _product(product_id, store_page, plan_page=0, *, quoted_plan_id=None, quoted
         if (getattr(plan, "supplier_provider_id", None) or getattr(plan, "manual_fulfillment", False) or plan.available_count)
     ] or plans
     title = f"📦 {product.name}"
-    price = _term_range([plan.price for plan in offered], plans[0].PRICE_UNIT)
+    price = _term_range([resolve_plan_toman_price(plan, snapshot=fx_snap) for plan in offered], plans[0].PRICE_UNIT)
     duration = _term_range([plan.duration_days for plan in offered], "روز")
     guides = {_guide_preview(plan) for plan in page.object_list}
     guide = ""
