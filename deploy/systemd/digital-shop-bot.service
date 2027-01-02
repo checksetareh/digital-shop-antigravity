@@ -1,0 +1,29 @@
+[Unit]
+Description=AI Digital Shop - Telegram Bot Long Polling Worker (disable when TELEGRAM_WEBHOOK_ENABLED=True)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=digitalshop
+Group=digitalshop
+WorkingDirectory=/opt/digital-shop
+Environment=PYTHONUNBUFFERED=1
+Environment=SHOP_ENVIRONMENT=production
+Environment=SHOP_ENV_FILE=/etc/digital-shop/production.env
+ExecStart=/opt/digital-shop/.venv/bin/python manage.py runbot
+Restart=always
+RestartSec=5
+TimeoutStopSec=25
+KillSignal=SIGTERM
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/digital-shop/media
+ReadOnlyPaths=/etc/digital-shop
+
+[Install]
+WantedBy=multi-user.target

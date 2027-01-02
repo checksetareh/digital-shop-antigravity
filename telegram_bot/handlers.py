@@ -61,6 +61,7 @@ from . import (
     admin_broadcast,
     admin_bulk,
     admin_crypto,
+    admin_faq,
     admin_features,
     admin_joins,
     admin_manual_orders,
@@ -260,6 +261,10 @@ def _read_menu(
             if not has_bot_permission(owner.id, SCOPE_SUPER):
                 return None
             return admin_crypto.render_admin_crypto_hub()
+        if data == "__bot_faq_command__" and owner is not None:
+            if not has_bot_permission(owner.id, SCOPE_SUPER):
+                return None
+            return admin_faq.render_admin_faq_hub()
         if data == "__bot_operators_command__" and owner is not None:
             if not has_bot_permission(owner.id, SCOPE_SUPER):
                 return None
@@ -988,6 +993,7 @@ def _clear_all_pending_inputs_for_chat(bot_id: int, chat_id: int) -> None:
     admin_features.clear_pending_admin_backup_input(bot_id, chat_id)
     admin_security.clear_pending_admin_security_input(bot_id, chat_id)
     admin_crypto.clear_pending_admin_crypto_input(bot_id, chat_id)
+    admin_faq.clear_pending_admin_faq_input(bot_id, chat_id)
 
 
 def _clear_all_pending_inputs(message: Message) -> None:
@@ -1482,6 +1488,17 @@ async def crypto_admin_command(message: Message, menu_reader):
     await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
 
 
+async def faq_admin_command(message: Message, menu_reader):
+    if not _own_private_chat(message, message.from_user):
+        return
+    _clear_all_pending_inputs(message)
+    menu = await menu_reader("__bot_faq_command__", owner=message.from_user)
+    if menu is None:
+        await message.answer(admin_panel.DENIED_NOTICE, parse_mode=None)
+        return
+    await message.answer(menu.text, entities=menu.entities, reply_markup=menu.markup, parse_mode=None)
+
+
 async def inline_catalog_search_handler(inline_query: InlineQuery):
     with observe("bot.inline_query"):
         bot_uname = await _resolve_bot_username(inline_query.bot)
@@ -1736,8 +1753,35 @@ async def usd_topup_amount_input(message: Message, usd_topup_target):
 async def pending_ticket_input(message: Message):
     if not _own_private_chat(message, message.from_user):
         return False
+    if message.text and message.text.strip().startswith("/"):
+        return False
     pending = cache.get(support_tickets.pending_input_key(message.bot.id, message.chat.id))
     return {"ticket_target": pending} if pending else False
+
+
+async def ticket_photo_input(message: Message, ticket_target):
+    if not message.photo:
+        return
+    if ticket_target[0] != "admin_reply":
+        if not await _enforce_private_join_gate_for_message(message, resume_key="support"):
+            return
+    target_message_id = ticket_target[1]
+    photo_file_id = message.photo[-1].file_id
+    caption = (message.caption or "").strip()
+    is_admin = await _is_bot_admin_async(message.from_user.id, scope=SCOPE_TICKETS)
+    menu = await asyncio.to_thread(
+        _run_db_thread_clean,
+        support_tickets.apply_photo_ticket_message,
+        photo_file_id=photo_file_id,
+        caption=caption,
+        pending_state=ticket_target,
+        user=message.from_user,
+        bot_id=message.bot.id,
+        chat_id=message.chat.id,
+        is_admin=is_admin,
+    )
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+    await support_worker.flush_support_notifications(message.bot)
 
 
 async def ticket_text_input(message: Message, ticket_target, menu_reader):
@@ -2374,6 +2418,32 @@ async def admin_crypto_text_input(message: Message, admin_crypto_target):
         admin_crypto.apply_typed_admin_crypto_input_sync,
         message.text or "",
         pending_state=admin_crypto_target,
+        bot_id=message.bot.id,
+        chat_id=message.chat.id,
+    )
+    await _edit_menu(message.bot, message.chat.id, target_message_id, menu)
+
+
+async def pending_admin_faq_input(message: Message):
+    if not _own_private_chat(message, message.from_user):
+        return False
+    if message.text and message.text.strip().startswith("/"):
+        return False
+    pending = cache.get(admin_faq.pending_admin_faq_input_key(message.bot.id, message.chat.id))
+    return {"admin_faq_target": pending} if pending else False
+
+
+async def admin_faq_text_input(message: Message, admin_faq_target):
+    if not await _is_bot_admin_async(message.from_user.id, scope=SCOPE_SUPER):
+        admin_faq.clear_pending_admin_faq_input(message.bot.id, message.chat.id)
+        await message.answer(ROLE_PERMISSION_DENIED_NOTICE, parse_mode=None)
+        return
+    target_message_id = admin_faq_target[1]
+    menu = await asyncio.to_thread(
+        _run_db_thread_clean,
+        admin_faq.apply_typed_admin_faq_input,
+        message.text or "",
+        pending_state=admin_faq_target,
         bot_id=message.bot.id,
         chat_id=message.chat.id,
     )
@@ -3152,6 +3222,54 @@ async def _navigate_menu(query, menu_reader, *, sandbox=None):
             await _edit_menu(query.bot, message.chat.id, message.message_id, menu)
             return
 
+        if data.startswith((support_tickets.VIEW_PHOTOS_PREFIX, support_tickets.ADMIN_VIEW_PHOTOS_PREFIX)):
+            is_adm_view = data.startswith(support_tickets.ADMIN_VIEW_PHOTOS_PREFIX)
+            if is_adm_view and not await _is_bot_admin_async(query.from_user.id, scope=SCOPE_TICKETS):
+                await query.bot.send_message(chat_id=message.chat.id, text=ROLE_PERMISSION_DENIED_NOTICE, parse_mode=None)
+                return
+            raw_tid = data[len(support_tickets.ADMIN_VIEW_PHOTOS_PREFIX if is_adm_view else support_tickets.VIEW_PHOTOS_PREFIX):]
+            tid = support_tickets._decode_id(raw_tid)
+            _ticket, attachments = (
+                await asyncio.to_thread(
+                    _run_db_thread_clean,
+                    support_tickets.load_ticket_attachments_for_chat,
+                    tid,
+                    customer_telegram_id=query.from_user.id,
+                    for_admin=is_adm_view,
+                )
+                if tid
+                else (None, [])
+            )
+            if not attachments:
+                await query.bot.send_message(
+                    chat_id=message.chat.id,
+                    text="📎 تصویری برای نمایش در این تیکت یافت نشد.",
+                    parse_mode=None,
+                )
+                return
+            for att in attachments[:10]:
+                photo_arg = None
+                if att["telegram_file_id"]:
+                    photo_arg = att["telegram_file_id"]
+                elif att["local_path"]:
+                    p = Path(att["local_path"])
+                    try:
+                        raw_bytes = await asyncio.to_thread(p.read_bytes)
+                        photo_arg = BufferedInputFile(raw_bytes, filename=p.name)
+                    except OSError:
+                        photo_arg = None
+                if photo_arg is not None:
+                    try:
+                        await query.bot.send_photo(
+                            chat_id=message.chat.id,
+                            photo=photo_arg,
+                            caption=att["caption"][:1024],
+                            parse_mode=None,
+                        )
+                    except TelegramBadRequest:
+                        pass
+            return
+
         if data == phone_verification_bot.BUYER_PV_CANCEL:
             had_pending_pv = bool(
                 cache.get(phone_verification_bot.pending_buyer_phone_key(query.bot.id, message.chat.id))
@@ -3659,9 +3777,11 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(security_admin_command, Command("security", "maintenance"))
     dispatcher.message.register(operators_admin_command, Command("operators", "roles"))
     dispatcher.message.register(crypto_admin_command, Command("crypto"))
+    dispatcher.message.register(faq_admin_command, Command("faq", "faqs"))
     dispatcher.message.register(bind_alerts_command, Command("bind_alerts", "set_alert_group"))
     dispatcher.message.register(buyer_contact_verification_input, F.contact)
     dispatcher.message.register(c2c_buyer_photo_input, F.photo, pending_buyer_c2c_receipt)
+    dispatcher.message.register(ticket_photo_input, F.photo, pending_ticket_input)
     dispatcher.message.register(admin_stock_photo_input, F.photo, pending_admin_stock_input)
     dispatcher.message.register(admin_stock_document_input, F.document, pending_admin_stock_input)
     dispatcher.message.register(
@@ -3692,6 +3812,7 @@ def create_dispatcher() -> Dispatcher:
     dispatcher.message.register(admin_backup_text_input, F.text, pending_admin_backup_input)
     dispatcher.message.register(admin_security_text_input, F.text, pending_admin_security_input)
     dispatcher.message.register(admin_crypto_text_input, F.text, pending_admin_crypto_input)
+    dispatcher.message.register(admin_faq_text_input, F.text, pending_admin_faq_input)
     dispatcher.inline_query.register(inline_catalog_search_handler)
     dispatcher.callback_query.register(navigate, F.data.startswith(("catalog:", CATEGORY_SELECTION_PREFIX, SEARCH_SELECTION_PREFIX)))
     return dispatcher

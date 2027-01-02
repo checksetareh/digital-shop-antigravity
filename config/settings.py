@@ -31,6 +31,9 @@ CSRF_COOKIE_NAME = f"{COOKIE_PREFIX}csrftoken"
 if deployed:
     if DEBUG or not ALLOWED_HOSTS or "*" in ALLOWED_HOSTS:
         raise ImproperlyConfigured("Deployment requires DEBUG=False and explicit DJANGO_ALLOWED_HOSTS.")
+    if env_bool("DJANGO_TRUST_X_FORWARDED_PROTO", default=False):
+        SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+    USE_X_FORWARDED_HOST = env_bool("DJANGO_USE_X_FORWARDED_HOST", default=False)
     SECURE_SSL_REDIRECT = True
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
@@ -124,12 +127,25 @@ RESERVATION_TTL_MINUTES = env_positive_int("RESERVATION_TTL_MINUTES", 10)
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_BOT_USERNAME = os.environ.get("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@")
 TELEGRAM_PROXY_URL = os.environ.get("TELEGRAM_PROXY_URL", "").strip()
+TELEGRAM_WEBHOOK_ENABLED = env_bool("TELEGRAM_WEBHOOK_ENABLED", default=False)
+_raw_tg_wh_path = os.environ.get("TELEGRAM_WEBHOOK_PATH", "/telegram/webhook/").strip().strip("/") or "telegram/webhook"
+if not re.fullmatch(r"[A-Za-z0-9/_-]+", _raw_tg_wh_path) or "//" in _raw_tg_wh_path:
+    raise ImproperlyConfigured("Invalid TELEGRAM_WEBHOOK_PATH.")
+TELEGRAM_WEBHOOK_PATH = f"/{_raw_tg_wh_path}/"
+TELEGRAM_WEBHOOK_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()
+if TELEGRAM_WEBHOOK_SECRET and not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", TELEGRAM_WEBHOOK_SECRET):
+    raise ImproperlyConfigured(
+        "TELEGRAM_WEBHOOK_SECRET must be 1..256 characters of A-Z, a-z, 0-9, '_' or '-'."
+    )
 BOT_ADMIN_IDS = frozenset(
     parse_id(value.strip(), "BOT_ADMIN_IDS")
     for value in os.environ.get("BOT_ADMIN_IDS", "").split(",")
     if value.strip()
 )
 PAYMENT_PUBLIC_BASE_URL = os.environ.get("PAYMENT_PUBLIC_BASE_URL", "").strip().rstrip("/")
+TELEGRAM_WEBHOOK_BASE_URL = (
+    os.environ.get("TELEGRAM_WEBHOOK_BASE_URL", "").strip().rstrip("/") or PAYMENT_PUBLIC_BASE_URL
+)
 ZIBAL_MERCHANT_ID = os.environ.get("ZIBAL_MERCHANT_ID", "").strip()
 ZARINPAL_MERCHANT_ID = os.environ.get("ZARINPAL_MERCHANT_ID", "").strip()
 CCPAYMENT_APP_ID = os.environ.get("CCPAYMENT_APP_ID", "").strip()

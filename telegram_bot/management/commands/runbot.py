@@ -29,6 +29,10 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        if getattr(settings, "TELEGRAM_WEBHOOK_ENABLED", False) and not options["check"]:
+            raise CommandError(
+                "متغیر TELEGRAM_WEBHOOK_ENABLED=True فعال است. در حالت Webhook نباید هم‌زمان runbot (Long Polling) اجرا شود."
+            )
         token = settings.TELEGRAM_BOT_TOKEN.strip()
         if not token:
             raise CommandError("برای اجرای ربات، TELEGRAM_BOT_TOKEN را تنظیم کنید.")

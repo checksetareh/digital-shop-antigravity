@@ -9,10 +9,12 @@ from django.core.paginator import Paginator
 from django.core.signing import b62_decode, b62_encode
 from django.utils import formats, timezone
 
-from catalog.selectors import get_storefront_config
+from catalog.models import SupportFaqItem
+from catalog.selectors import get_active_support_faqs, get_storefront_config
 from orders.models import Customer, Order, SupportMessage, SupportTicket
 from orders.services import get_or_update_customer
 from orders.support import (
+    PHOTO_ONLY_PLACEHOLDER_BODY,
     add_customer_ticket_reply,
     close_support_ticket,
     create_support_ticket,
@@ -39,15 +41,21 @@ PREFIX = "catalog:t:"
 HOME_CALLBACK = PREFIX + "home"
 LIST_PREFIX = PREFIX + "list:"
 NEW_CALLBACK = PREFIX + "new"
+NEW_DIRECT_CALLBACK = PREFIX + "newd"
+FAQ_LIST_CALLBACK = PREFIX + "faq"
+FAQ_VIEW_PREFIX = PREFIX + "faqv:"
 CATEGORY_PREFIX = PREFIX + "cat:"
 ORDER_PREFIX = PREFIX + "ord:"
 WARRANTY_PREFIX = PREFIX + "war:"
+WARRANTY_DIRECT_PREFIX = PREFIX + "ward:"
 VIEW_PREFIX = PREFIX + "view:"
+VIEW_PHOTOS_PREFIX = PREFIX + "imgs:"
 REPLY_PREFIX = PREFIX + "rep:"
 CLOSE_PREFIX = PREFIX + "cls:"
 
 ADMIN_LIST_PREFIX = "catalog:adm:tlist:"
 ADMIN_VIEW_PREFIX = "catalog:adm:tview:"
+ADMIN_VIEW_PHOTOS_PREFIX = "catalog:adm:timgs:"
 ADMIN_REPLY_PREFIX = "catalog:adm:trep:"
 ADMIN_CLOSE_PREFIX = "catalog:adm:tcls:"
 ADMIN_REOPEN_PREFIX = "catalog:adm:trop:"
@@ -96,8 +104,59 @@ def _format_thread_messages(ticket: SupportTicket, *, for_admin: bool) -> str:
             who = f"👤 مشتری ({' '.join(ticket.customer.display_name.split())})" if for_admin else "👤 شما"
         else:
             who = "👨‍💻 پشتیبانی"
-        blocks.append(f"{who} · {stamp}\n{_shorten(m.body, 350)}")
+        msg_body = _shorten(m.body, 350)
+        if m.has_attachment and m.body != PHOTO_ONLY_PLACEHOLDER_BODY:
+            msg_body = f"🖼️ [تصویر پیوست]\n{msg_body}"
+        blocks.append(f"{who} · {stamp}\n{msg_body}")
     return "\n\n".join(blocks) if blocks else "هنوز پیامی ثبت نشده است."
+
+
+def _ticket_attachments_count(ticket: SupportTicket) -> int:
+    return (
+        ticket.messages.exclude(attachment_telegram_file_id="", attachment_image="")
+        .exclude(attachment_telegram_file_id="", attachment_image__isnull=True)
+        .count()
+    )
+
+
+def load_ticket_attachments_for_chat(
+    ticket_id: int,
+    *,
+    customer_telegram_id: int | None = None,
+    for_admin: bool = False,
+) -> tuple[SupportTicket | None, list[dict]]:
+    qs = SupportTicket.objects.select_related("customer", "order").filter(pk=ticket_id)
+    if not for_admin:
+        if not customer_telegram_id:
+            return None, []
+        qs = qs.filter(customer__telegram_id=customer_telegram_id)
+    ticket = qs.first()
+    if ticket is None:
+        return None, []
+    msgs = list(ticket.messages.order_by("created_at", "pk"))
+    attachments = []
+    for m in msgs:
+        if not m.has_attachment:
+            continue
+        who = "مشتری" if m.sender == SupportMessage.Sender.CUSTOMER else "پشتیبانی"
+        local_path = ""
+        if m.attachment_image:
+            try:
+                local_path = m.attachment_image.path
+            except (ValueError, NotImplementedError, OSError):
+                local_path = ""
+        caption_body = "" if m.body == PHOTO_ONLY_PLACEHOLDER_BODY else _shorten(m.body, 750)
+        caption = f"📎 تصویر پیوست تیکت {ticket.number} ({who} · {_short_dt(m.created_at)})"
+        if caption_body:
+            caption = f"{caption}\n{caption_body}"
+        attachments.append(
+            {
+                "telegram_file_id": (m.attachment_telegram_file_id or "").strip(),
+                "local_path": local_path,
+                "caption": caption,
+            }
+        )
+    return ticket, attachments
 
 
 # ---------------------------------------------------------------------------
@@ -106,7 +165,8 @@ def _format_thread_messages(ticket: SupportTicket, *, for_admin: bool) -> str:
 
 
 def render_customer_tickets_hub(customer: Customer, *, page_num: int = 1, notice: str = "") -> CatalogMenu:
-    if not get_storefront_config().support_tickets_enabled:
+    cfg = get_storefront_config()
+    if not cfg.support_tickets_enabled:
         return render_zibal_notice("سیستم تیکت پشتیبانی در حال حاضر فعال نیست.", ACCOUNT)
 
     qs = SupportTicket.objects.filter(customer=customer).order_by("-last_message_at", "-pk")
@@ -117,6 +177,8 @@ def render_customer_tickets_hub(customer: Customer, *, page_num: int = 1, notice
     rows: list[list[InlineKeyboardButton]] = [
         [InlineKeyboardButton(text="➕ ثبت تیکت جدید", callback_data=NEW_CALLBACK)]
     ]
+    if cfg.support_faq_enabled and get_active_support_faqs(for_warranty=False, limit=1):
+        rows.append([InlineKeyboardButton(text="❓ سؤالات پرتکرار و راهنمای فوری", callback_data=FAQ_LIST_CALLBACK)])
 
     if page.object_list:
         lines = []
@@ -142,6 +204,66 @@ def render_customer_tickets_hub(customer: Customer, *, page_num: int = 1, notice
     rows.append([_button("👤 حساب من", ACCOUNT), _button(HOME_LABEL, HOME)])
     bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
     return CatalogMenu(_message(title, notice, body), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+
+
+def render_customer_pre_ticket_faq(
+    faqs: list[SupportFaqItem],
+    *,
+    intro_text: str,
+    continue_callback: str,
+    back_callback: str,
+    context_key: str,
+    heading: str = "❓ سؤالات پرتکرار و راهنمای فوری",
+    continue_label: str = "✉️ پاسخ را نیافتم — ادامه و ثبت تیکت",
+) -> CatalogMenu:
+    rows: list[list[InlineKeyboardButton]] = []
+    for item in faqs:
+        rows.append([
+            InlineKeyboardButton(
+                text=f"❓ {_shorten(item.question, 54)}",
+                callback_data=f"{FAQ_VIEW_PREFIX}{context_key}:{b62_encode(item.pk)}",
+            )
+        ])
+    rows.append([InlineKeyboardButton(text=continue_label, callback_data=continue_callback)])
+    rows.append([_button("↩️ بازگشت", back_callback), _button(HOME_LABEL, HOME)])
+    bold = MessageEntity(type="bold", offset=0, length=_text_length(heading))
+    return CatalogMenu(_message(heading, intro_text), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+
+
+def render_customer_faq_answer(
+    faq: SupportFaqItem,
+    *,
+    context_key: str,
+) -> CatalogMenu:
+    title = f"❓ {faq.question}"
+    if context_key.startswith("war_"):
+        ord_b62 = context_key[4:]
+        ord_id = _decode_id(ord_b62)
+        resolved_cb = f"{PURCHASES}:detail:{ord_id}:1" if ord_id else PURCHASES
+        rows = [
+            [InlineKeyboardButton(text="✅ مشکلم حل شد — بازگشت به سفارش", callback_data=resolved_cb)],
+            [
+                InlineKeyboardButton(
+                    text="🛡️ مشکل پابرجاست — ثبت درخواست گارانتی",
+                    callback_data=f"{WARRANTY_DIRECT_PREFIX}{ord_b62}",
+                )
+            ],
+            [_button("↩️ سایر راهنماها", f"{WARRANTY_PREFIX}{ord_b62}"), _button(HOME_LABEL, HOME)],
+        ]
+    elif context_key == "hub":
+        rows = [
+            [InlineKeyboardButton(text="✅ مشکلم حل شد", callback_data=HOME_CALLBACK)],
+            [InlineKeyboardButton(text="✉️ ادامه و ثبت تیکت پشتیبانی", callback_data=NEW_DIRECT_CALLBACK)],
+            [_button("↩️ سایر سؤالات پرتکرار", FAQ_LIST_CALLBACK), _button(HOME_LABEL, HOME)],
+        ]
+    else:
+        rows = [
+            [InlineKeyboardButton(text="✅ مشکلم حل شد — نیازی به ثبت تیکت نیست", callback_data=HOME_CALLBACK)],
+            [InlineKeyboardButton(text="✉️ پاسخ را نیافتم — ادامه و ثبت تیکت", callback_data=NEW_DIRECT_CALLBACK)],
+            [_button("↩️ سایر سؤالات پرتکرار", NEW_CALLBACK), _button(HOME_LABEL, HOME)],
+        ]
+    bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+    return CatalogMenu(_message(title, _shorten(faq.answer, 3400)), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
 
 
 def render_customer_topic_picker() -> CatalogMenu:
@@ -183,12 +305,27 @@ def render_customer_ticket_detail(ticket: SupportTicket, *, notice: str = "") ->
         meta_lines.append(f"سفارش مرتبط · {ticket.order.number}")
 
     thread_text = _format_thread_messages(ticket, for_admin=False)
+    att_cnt = _ticket_attachments_count(ticket)
     rows: list[list[InlineKeyboardButton]] = []
     tid_b62 = b62_encode(ticket.pk)
     if ticket.status != SupportTicket.Status.CLOSED:
-        rows.append([InlineKeyboardButton(text="✍️ ارسال پیام جدید در این تیکت", callback_data=f"{REPLY_PREFIX}{tid_b62}")])
+        rows.append([InlineKeyboardButton(text="✍️ ارسال پیام جدید در این تیکت (متن/تصویر)", callback_data=f"{REPLY_PREFIX}{tid_b62}")])
+        if att_cnt > 0:
+            rows.append([
+                InlineKeyboardButton(
+                    text=f"🖼️ مشاهدهٔ تصاویر پیوست ({_number(att_cnt)})",
+                    callback_data=f"{VIEW_PHOTOS_PREFIX}{tid_b62}",
+                )
+            ])
         rows.append([InlineKeyboardButton(text="✅ بستن تیکت", callback_data=f"{CLOSE_PREFIX}{tid_b62}")])
     else:
+        if att_cnt > 0:
+            rows.append([
+                InlineKeyboardButton(
+                    text=f"🖼️ مشاهدهٔ تصاویر پیوست ({_number(att_cnt)})",
+                    callback_data=f"{VIEW_PHOTOS_PREFIX}{tid_b62}",
+                )
+            ])
         rows.append([InlineKeyboardButton(text="➕ ثبت تیکت جدید", callback_data=NEW_CALLBACK)])
     rows.append([_button("↩️ فهرست تیکت‌ها", HOME_CALLBACK), _button(HOME_LABEL, HOME)])
     bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
@@ -224,7 +361,49 @@ def handle_customer_ticket_callback(
         page_num = int(raw_page) if raw_page.isascii() and raw_page.isdecimal() and len(raw_page) <= 6 else 1
         return render_customer_tickets_hub(customer, page_num=page_num)
 
+    if data == FAQ_LIST_CALLBACK:
+        clear_pending_input(bot_id, chat_id)
+        cfg = get_storefront_config()
+        faqs = get_active_support_faqs(for_warranty=False, limit=cfg.support_faq_max_items) if cfg.support_faq_enabled else []
+        if not faqs:
+            return render_customer_tickets_hub(customer, notice="در حال حاضر سؤال پرتکراری ثبت نشده است.")
+        return render_customer_pre_ticket_faq(
+            faqs,
+            intro_text=cfg.support_faq_intro_text,
+            continue_callback=NEW_DIRECT_CALLBACK,
+            back_callback=HOME_CALLBACK,
+            context_key="hub",
+            continue_label="➕ ثبت تیکت پشتیبانی جدید",
+        )
+
+    if data.startswith(FAQ_VIEW_PREFIX):
+        clear_pending_input(bot_id, chat_id)
+        tail = data[len(FAQ_VIEW_PREFIX):]
+        if ":" not in tail:
+            return render_customer_tickets_hub(customer)
+        ctx_key, faq_b62 = tail.split(":", 1)
+        faq_id = _decode_id(faq_b62)
+        faq = SupportFaqItem.objects.active().filter(pk=faq_id).first() if faq_id else None
+        if faq is None:
+            return render_customer_topic_picker()
+        return render_customer_faq_answer(faq, context_key=ctx_key)
+
     if data == NEW_CALLBACK:
+        clear_pending_input(bot_id, chat_id)
+        cfg = get_storefront_config()
+        if cfg.support_faq_enabled:
+            faqs = get_active_support_faqs(for_warranty=False, limit=cfg.support_faq_max_items)
+            if faqs:
+                return render_customer_pre_ticket_faq(
+                    faqs,
+                    intro_text=cfg.support_faq_intro_text,
+                    continue_callback=NEW_DIRECT_CALLBACK,
+                    back_callback=HOME_CALLBACK,
+                    context_key="new",
+                )
+        return render_customer_topic_picker()
+
+    if data == NEW_DIRECT_CALLBACK:
         clear_pending_input(bot_id, chat_id)
         return render_customer_topic_picker()
 
@@ -236,16 +415,25 @@ def handle_customer_ticket_callback(
         cache.set(pending_input_key(bot_id, chat_id), ("customer_new", message_id, cat, None), INPUT_TTL)
         return render_ticket_text_prompt(
             title=f"✍️ ثبت تیکت جدید ({cat_label})",
-            prompt="متن کامل سؤال یا مشکل خود را در یک پیام در همین گفت‌وگو بنویسید و ارسال کنید:",
-            cancel_callback=NEW_CALLBACK,
+            prompt=(
+                "متن کامل سؤال یا مشکل خود را بنویسید یا عکس/اسکرین‌شات خطا را (با توضیح یا بدون متن) در همین گفت‌وگو ارسال کنید:"
+            ),
+            cancel_callback=NEW_DIRECT_CALLBACK,
         )
 
-    if data.startswith(WARRANTY_PREFIX):
+    if data.startswith((WARRANTY_PREFIX, WARRANTY_DIRECT_PREFIX)):
         clear_pending_input(bot_id, chat_id)
-        if not get_storefront_config().warranty_claims_enabled:
+        is_direct_warranty = data.startswith(WARRANTY_DIRECT_PREFIX)
+        cfg = get_storefront_config()
+        if not cfg.warranty_claims_enabled:
             return render_zibal_notice("بخش ثبت درخواست گارانتی در حال حاضر غیرفعال است.", PURCHASES)
-        order_id = _decode_id(data[len(WARRANTY_PREFIX):])
-        order = Order.objects.select_related("settlement").filter(pk=order_id, customer=customer).first() if order_id else None
+        raw_ord = data[len(WARRANTY_DIRECT_PREFIX if is_direct_warranty else WARRANTY_PREFIX):]
+        order_id = _decode_id(raw_ord)
+        order = (
+            Order.objects.select_related("settlement", "plan").filter(pk=order_id, customer=customer).first()
+            if order_id
+            else None
+        )
         if order is None:
             return render_zibal_notice("این سفارش در دسترس نیست.", PURCHASES)
         existing_active = (
@@ -258,14 +446,32 @@ def handle_customer_ticket_callback(
         if existing_active is not None:
             return render_customer_ticket_detail(
                 existing_active,
-                notice="ℹ️ یک تیکت فعال برای این سفارش وجود دارد. گزارش خرابی اکانت را در همین تیکت ارسال کنید.",
+                notice="ℹ️ یک تیکت فعال برای این سفارش وجود دارد. گزارش یا اسکرین‌شات خرابی اکانت را در همین تیکت ارسال کنید.",
             )
+        if not is_direct_warranty and cfg.support_faq_enabled:
+            prod_id = order.plan.product_id if order.plan_id and order.plan is not None else None
+            w_faqs = get_active_support_faqs(
+                for_warranty=True,
+                product_id=prod_id,
+                limit=cfg.support_faq_max_items,
+            )
+            if w_faqs:
+                ord_b62 = b62_encode(order.pk)
+                return render_customer_pre_ticket_faq(
+                    w_faqs,
+                    intro_text=cfg.support_faq_intro_text,
+                    continue_callback=f"{WARRANTY_DIRECT_PREFIX}{ord_b62}",
+                    back_callback=f"{PURCHASES}:detail:{order.pk}:1",
+                    context_key=f"war_{ord_b62}",
+                    heading="🛡️ راهنمای فوری عیب‌یابی پیش از ثبت گارانتی",
+                    continue_label="🛡️ مشکل پابرجاست — ادامه و ثبت درخواست گارانتی",
+                )
         cache.set(pending_input_key(bot_id, chat_id), ("customer_warranty", message_id, "order", order.pk), INPUT_TTL)
         return render_ticket_text_prompt(
             title="🛡️ ثبت درخواست گارانتی و تعویض اکانت",
             prompt=(
                 f"سفارش · {order.number} ({' '.join(order.product_name.split())} — {' '.join(order.plan_name.split())})\n\n"
-                f"لطفاً مشکل اکانت (مثلاً خطای رمز عبور، قفل‌شدن یا قطع اشتراک) را کوتاه بنویسید تا کارشناسان بررسی و تعویض کنند:"
+                f"لطفاً مشکل اکانت را کوتاه بنویسید یا اسکرین‌شات خطا را در همین گفت‌وگو بفرستید تا کارشناسان بررسی و تعویض کنند:"
             ),
             cancel_callback=f"{PURCHASES}:detail:{order.pk}:1",
         )
@@ -327,7 +533,7 @@ def handle_customer_ticket_callback(
         cache.set(pending_input_key(bot_id, chat_id), ("customer_reply", message_id, "", ticket.pk), INPUT_TTL)
         return render_ticket_text_prompt(
             title=f"✍️ ارسال پیام در تیکت {ticket.number}",
-            prompt="پیام جدید خود را برای پشتیبانی در همین گفت‌وگو بنویسید:",
+            prompt="پیام جدید یا عکس/اسکرین‌شات خود را برای پشتیبانی در همین گفت‌وگو ارسال کنید:",
             cancel_callback=f"{VIEW_PREFIX}{b62_encode(ticket.pk)}",
         )
 
@@ -434,10 +640,18 @@ def render_admin_ticket_detail(ticket: SupportTicket, *, notice: str = "") -> Ca
         w_info = None
 
     thread_text = _format_thread_messages(ticket, for_admin=True)
+    att_cnt = _ticket_attachments_count(ticket)
     tid_b62 = b62_encode(ticket.pk)
     rows: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton(text="✍️ ارسال پاسخ پشتیبانی به مشتری", callback_data=f"{ADMIN_REPLY_PREFIX}{tid_b62}")],
+        [InlineKeyboardButton(text="✍️ ارسال پاسخ پشتیبانی به مشتری (متن/تصویر)", callback_data=f"{ADMIN_REPLY_PREFIX}{tid_b62}")],
     ]
+    if att_cnt > 0:
+        rows.append([
+            InlineKeyboardButton(
+                text=f"🖼️ مشاهدهٔ تصاویر پیوست تیکت ({_number(att_cnt)})",
+                callback_data=f"{ADMIN_VIEW_PHOTOS_PREFIX}{tid_b62}",
+            )
+        ])
     if (
         w_info is not None
         and get_storefront_config().warranty_auto_replace_enabled
@@ -504,7 +718,7 @@ def handle_admin_ticket_callback(
             prompt=(
                 f"مشتری · {' '.join(ticket.customer.display_name.split())}\n"
                 f"عنوان · {ticket.subject}\n\n"
-                f"متن پاسخ خود را بنویسید؛ بلافاصله برای مشتری در تلگرام ارسال خواهد شد:"
+                f"متن پاسخ یا تصویر راهنما/اسکرین‌شات را ارسال کنید؛ بلافاصله برای مشتری در تلگرام ارسال خواهد شد:"
             ),
             cancel_callback=f"{ADMIN_VIEW_PREFIX}{b62_encode(ticket.pk)}",
         )
@@ -600,6 +814,7 @@ def apply_typed_ticket_message(
     bot_id: int,
     chat_id: int,
     is_admin: bool,
+    attachment_telegram_file_id: str = "",
 ) -> CatalogMenu:
     mode, _target_msg_id, category, ref_id = pending_state
 
@@ -616,6 +831,7 @@ def apply_typed_ticket_message(
                 ticket_id=ticket.pk,
                 body=raw_text,
                 author_telegram_id=user.id,
+                attachment_telegram_file_id=attachment_telegram_file_id,
                 close_ticket=False,
             )
         except ValidationError as exc:
@@ -635,7 +851,7 @@ def apply_typed_ticket_message(
 
     if mode in ("customer_new", "customer_warranty"):
         order = Order.objects.filter(pk=ref_id, customer=customer).first() if ref_id else None
-        cancel_cb = f"{PURCHASES}:detail:{order.pk}:1" if order else NEW_CALLBACK
+        cancel_cb = f"{PURCHASES}:detail:{order.pk}:1" if order else NEW_DIRECT_CALLBACK
         explicit_subj = (
             f"🛡️ درخواست گارانتی سفارش {order.number}"
             if (mode == "customer_warranty" and order is not None)
@@ -648,11 +864,12 @@ def apply_typed_ticket_message(
                 category=category or SupportTicket.Category.OTHER,
                 order=order,
                 subject=explicit_subj,
+                attachment_telegram_file_id=attachment_telegram_file_id,
             )
         except ValidationError as exc:
             return render_ticket_text_prompt(
                 title="🛡️ ثبت درخواست گارانتی اکانت" if mode == "customer_warranty" else "✍️ ثبت تیکت جدید",
-                prompt="متن پیام خود را اصلاح و دوباره ارسال کنید:",
+                prompt="متن پیام یا تصویر خود را اصلاح و دوباره ارسال کنید:",
                 cancel_callback=cancel_cb,
                 error_notice=" ".join(exc.messages),
             )
@@ -673,11 +890,12 @@ def apply_typed_ticket_message(
                 customer=customer,
                 ticket_id=ticket.pk,
                 body=raw_text,
+                attachment_telegram_file_id=attachment_telegram_file_id,
             )
         except ValidationError as exc:
             return render_ticket_text_prompt(
                 title=f"✍️ ارسال پیام در تیکت {ticket.number}",
-                prompt="متن پیام خود را اصلاح و دوباره ارسال کنید:",
+                prompt="متن پیام یا تصویر خود را اصلاح و دوباره ارسال کنید:",
                 cancel_callback=f"{VIEW_PREFIX}{b62_encode(ticket.pk)}",
                 error_notice=" ".join(exc.messages),
             )
@@ -690,3 +908,24 @@ def apply_typed_ticket_message(
 
     clear_pending_input(bot_id, chat_id)
     return render_customer_tickets_hub(customer)
+
+
+def apply_photo_ticket_message(
+    *,
+    photo_file_id: str,
+    caption: str,
+    pending_state: tuple,
+    user: User,
+    bot_id: int,
+    chat_id: int,
+    is_admin: bool,
+) -> CatalogMenu:
+    return apply_typed_ticket_message(
+        caption or "",
+        pending_state=pending_state,
+        user=user,
+        bot_id=bot_id,
+        chat_id=chat_id,
+        is_admin=is_admin,
+        attachment_telegram_file_id=photo_file_id,
+    )

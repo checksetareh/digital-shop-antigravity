@@ -14,7 +14,7 @@ from orders.alerts import (
 )
 from orders.backups import build_shop_health_summary_text, resolve_backup_target_chat_id
 from orders.gateways import get_gateway_runtime_config, toggle_gateway_flag
-from . import admin_security, renewals_bot
+from . import admin_faq, admin_security, renewals_bot
 from .catalog import CatalogMenu, HOME, HOME_LABEL, _button, _message, _number, _text_length
 
 
@@ -59,6 +59,7 @@ def render_admin_features_hub(*, notice: str = "") -> CatalogMenu:
         f"• دکمهٔ «🔄 تمدید سریع» در خریدهای مشتری · {_state_icon(sf.renewal_purchase_button_enabled)}\n"
         f"• دکمهٔ «🛡️ درخواست گارانتی» برای مشتری · {_state_icon(sf.warranty_claims_enabled)}\n"
         f"• دکمهٔ «🔄 تعویض یک‌کلیکه از انبار» اپراتور · {_state_icon(sf.warranty_auto_replace_enabled)}\n"
+        f"• سؤالات پرتکرار تعاملی پیش از ثبت تیکت · {_state_icon(sf.support_faq_enabled)} (سقف: {_number(sf.support_faq_max_items)})\n"
         f"• کیبورد ثابت میان‌بر پایین صفحهٔ ربات · {_state_icon(sf.persistent_menu_keyboard_enabled)}\n"
         f"• دکمهٔ خریدهای من در کیبورد ثابت پایین · {_state_icon(sf.persistent_menu_show_purchases)}\n"
         f"• دکمهٔ پنل مدیریت در کیبورد ثابت ادمین‌ها · {_state_icon(sf.persistent_menu_show_admin_shortcut)}\n"
@@ -104,6 +105,16 @@ def render_admin_features_hub(*, notice: str = "") -> CatalogMenu:
             InlineKeyboardButton(
                 text=f"🔄 تعویض یک‌کلیکه: {'فعال 🟢' if sf.warranty_auto_replace_enabled else 'غیرفعال 🔴'}",
                 callback_data=f"{FEAT_TOGGLE_PREFIX}warranty_replace",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"❓ سؤالات پرتکرار پیش از تیکت: {'فعال 🟢' if sf.support_faq_enabled else 'غیرفعال 🔴'}",
+                callback_data=f"{FEAT_TOGGLE_PREFIX}faq_gate",
+            ),
+            InlineKeyboardButton(
+                text="📝 مدیریت متن و تعداد FAQ",
+                callback_data=admin_faq.OPEN_FAQ_ADMIN,
             ),
         ],
         [
@@ -213,6 +224,7 @@ def handle_admin_features_callback(data: str) -> CatalogMenu:
             "renewal_btn": ("renewal_purchase_button_enabled", "نمایش دکمهٔ تمدید سریع در خریدهای مشتری"),
             "warranty_claim": ("warranty_claims_enabled", "دکمهٔ درخواست گارانتی مشتری"),
             "warranty_replace": ("warranty_auto_replace_enabled", "تعویض یک‌کلیکه اکانت از انبار برای اپراتور"),
+            "faq_gate": ("support_faq_enabled", "نمایش سؤالات پرتکرار تعاملی پیش از ثبت تیکت"),
             "persistent_kb": ("persistent_menu_keyboard_enabled", "کیبورد ثابت میان‌بر پایین صفحهٔ ربات"),
             "kb_purchases": ("persistent_menu_show_purchases", "دکمهٔ خریدهای من در کیبورد ثابت"),
             "kb_admin": ("persistent_menu_show_admin_shortcut", "دکمهٔ پنل مدیریت در کیبورد ثابت ادمین‌ها"),

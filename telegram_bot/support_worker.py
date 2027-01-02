@@ -1,11 +1,13 @@
 """Deliver lease-fenced support ticket notifications to customers and bot admins in Telegram."""
 
 import asyncio
+from pathlib import Path
 from time import perf_counter
 
 from aiogram.exceptions import (
     ClientDecodeError,
     TelegramAPIError,
+    TelegramBadRequest,
     TelegramEntityTooLarge,
     TelegramForbiddenError,
     TelegramNetworkError,
@@ -13,7 +15,7 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
+from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 from django.core.signing import b62_encode
 from django.db import connections
 
@@ -109,6 +111,53 @@ async def flush_support_notifications(bot, *, max_batch: int = 8) -> int:
     return processed
 
 
+async def _resolve_notification_photo_input(payload: SupportNotificationPayload):
+    if payload.attachment_telegram_file_id:
+        return payload.attachment_telegram_file_id
+    if payload.attachment_image_path:
+        path = Path(payload.attachment_image_path)
+        try:
+            raw = await asyncio.to_thread(path.read_bytes)
+        except OSError:
+            return None
+        if raw:
+            return BufferedInputFile(raw, filename=path.name)
+    return None
+
+
+async def _send_notification_to_chat(bot, payload: SupportNotificationPayload, text: str, markup: InlineKeyboardMarkup):
+    photo_input = await _resolve_notification_photo_input(payload)
+    if photo_input is not None:
+        try:
+            if len(text) <= 1024:
+                return await bot.send_photo(
+                    chat_id=payload.chat_id,
+                    photo=photo_input,
+                    caption=text,
+                    reply_markup=markup,
+                    parse_mode=None,
+                    request_timeout=25,
+                )
+            await bot.send_photo(
+                chat_id=payload.chat_id,
+                photo=photo_input,
+                caption=f"📎 تصویر پیوست تیکت {payload.ticket_number}",
+                parse_mode=None,
+                request_timeout=25,
+            )
+        except TelegramBadRequest:
+            # If a Telegram file_id cannot be rendered in the current bot context, still deliver full text!
+            pass
+    return await bot.send_message(
+        chat_id=payload.chat_id,
+        text=text,
+        reply_markup=markup,
+        parse_mode=None,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+        request_timeout=20,
+    )
+
+
 async def _deliver_support_notification(bot, lease) -> str:
     payload = await _db(load_support_notification, lease)
     if payload is None:
@@ -119,14 +168,7 @@ async def _deliver_support_notification(bot, lease) -> str:
     retry_after = None
 
     try:
-        message = await bot.send_message(
-            chat_id=payload.chat_id,
-            text=text,
-            reply_markup=markup,
-            parse_mode=None,
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-            request_timeout=20,
-        )
+        message = await _send_notification_to_chat(bot, payload, text, markup)
     except TelegramRetryAfter as exc:
         reason, retry_after = "rate_limited", max(1, exc.retry_after)
     except TelegramEntityTooLarge:

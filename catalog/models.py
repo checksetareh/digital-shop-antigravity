@@ -42,6 +42,12 @@ DEFAULT_MAINTENANCE_MESSAGE = (
 DEFAULT_SALES_PAUSE_MESSAGE = (
     "⏸️ ثبت سفارش و شارژ جدید موقتاً به دلیل بروزرسانی انبار و قیمت‌ها متوقف است. لطفاً دقایقی دیگر مراجعه فرمایید."
 )
+DEFAULT_SUPPORT_FAQ_INTRO = (
+    "💡 پیش از ثبت تیکت، لطفاً سؤالات پرتکرار زیر را بررسی کنید؛ "
+    "پاسخ بسیاری از مشکلات رایج در لحظه در همین بخش قرار دارد:"
+)
+DEFAULT_SUPPORT_FAQ_MAX_ITEMS = 8
+MAX_SUPPORT_FAQ_ITEMS_LIMIT = 25
 _DISCOUNT_CODE_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 _DISCOUNT_CODE_STRIP = " \t\r\n\v\f\u00a0\u200c"
 DISCOUNT_CODE_REGEX = r"^[A-Z0-9_-]{3,40}$"
@@ -950,6 +956,30 @@ class StorefrontSettings(models.Model):
         db_default=True,
         help_text="امکان جست‌وجو و ارسال کارت معرفی محصولات در چت‌ها و گروه‌ها با تایپ @نام‌کاربری‌ربات.",
     )
+    support_faq_enabled = models.BooleanField(
+        "فعال‌بودن نمایش سؤالات پرتکرار تعاملی پیش از ثبت تیکت",
+        default=True,
+        db_default=True,
+        help_text=(
+            "در صورت فعال‌بودن و وجود حداقل یک سؤال پرتکرار فعال، پیش از ثبت تیکت جدید فهرست راهنمای فوری به مشتری نمایش داده می‌شود "
+            "و دکمهٔ مستقیم ادامه و ثبت تیکت نیز در دسترس است."
+        ),
+    )
+    support_faq_intro_text = models.TextField(
+        "متن راهنمای بالای صفحهٔ سؤالات پرتکرار",
+        max_length=800,
+        blank=True,
+        default="",
+        db_default="",
+        help_text=f"اختیاری؛ پیش‌فرض: {DEFAULT_SUPPORT_FAQ_INTRO}",
+    )
+    support_faq_max_items = models.PositiveSmallIntegerField(
+        "حداکثر تعداد سؤالات پرتکرار نمایشی در ربات",
+        default=DEFAULT_SUPPORT_FAQ_MAX_ITEMS,
+        db_default=8,
+        validators=[MinValueValidator(1), MaxValueValidator(MAX_SUPPORT_FAQ_ITEMS_LIMIT)],
+        help_text="حداکثر تعداد دکمه‌های سؤالات پرتکرار فعال که در صفحهٔ راهنمای پیش از تیکت نمایش داده می‌شود (بین ۱ تا ۲۵ مورد).",
+    )
     updated_at = models.DateTimeField("زمان ویرایش", auto_now=True)
 
     class Meta:
@@ -987,6 +1017,13 @@ class StorefrontSettings(models.Model):
                 ),
                 name="catalog_storefront_rate_lim_range",
             ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    support_faq_max_items__gte=1,
+                    support_faq_max_items__lte=MAX_SUPPORT_FAQ_ITEMS_LIMIT,
+                ),
+                name="catalog_storefront_faq_max_range",
+            ),
         ]
 
     def clean(self):
@@ -1001,6 +1038,7 @@ class StorefrontSettings(models.Model):
         self.forced_join_message = (self.forced_join_message or "").strip()
         self.maintenance_message = (self.maintenance_message or "").strip()
         self.sales_pause_message = (self.sales_pause_message or "").strip()
+        self.support_faq_intro_text = (self.support_faq_intro_text or "").strip()
         errors = {}
         if self.website_url and not is_valid_https_url(self.website_url):
             errors["website_url"] = "نشانی سایت باید یک لینک معتبر با پیشوند https:// باشد."
@@ -1033,6 +1071,11 @@ class StorefrontSettings(models.Model):
         rate_lim = int(self.bot_rate_limit_per_window or DEFAULT_BOT_RATE_LIMIT_PER_WINDOW)
         if not 5 <= rate_lim <= 120:
             errors["bot_rate_limit_per_window"] = "سقف درخواست ضداسپم در بازهٔ ۱۰ ثانیه باید بین ۵ تا ۱۲۰ باشد."
+        faq_max = int(self.support_faq_max_items or DEFAULT_SUPPORT_FAQ_MAX_ITEMS)
+        if not 1 <= faq_max <= MAX_SUPPORT_FAQ_ITEMS_LIMIT:
+            errors["support_faq_max_items"] = (
+                f"حداکثر تعداد سؤالات پرتکرار نمایشی باید بین ۱ تا {MAX_SUPPORT_FAQ_ITEMS_LIMIT} مورد باشد."
+            )
         if errors:
             raise ValidationError(errors)
 
@@ -1447,3 +1490,83 @@ class DiscountCode(CatalogRecord):
 
     def __str__(self):
         return self.code
+
+
+class SupportFaqItem(CatalogRecord):
+    """Database-managed interactive pre-ticket FAQ & troubleshooting item shared by web admin and bot."""
+
+    class Scope(models.TextChoices):
+        ALL = "all", "همهٔ بخش‌ها (تیکت عمومی و گارانتی)"
+        GENERAL = "general", "فقط پیش از ثبت تیکت عمومی"
+        WARRANTY = "warranty", "فقط پیش از ثبت درخواست گارانتی / خرابی اکانت"
+
+    question = models.CharField(
+        "عنوان سؤال / دکمه در ربات",
+        max_length=160,
+        help_text="متن کوتاهی که روی دکمه در ربات نمایش داده می‌شود (مثلاً: 🔑 رمز یا کد ورود کار نمی‌کند چه کنم؟).",
+    )
+    answer = models.TextField(
+        "متن کامل پاسخ و راهنمای عیب‌یابی",
+        max_length=3000,
+        help_text="پاسخ و راهنمای مرحله‌به‌مرحله‌ای که با لمس دکمهٔ سؤال بلافاصله به کاربر نمایش داده می‌شود.",
+    )
+    scope = models.CharField(
+        "محل نمایش سؤال",
+        max_length=16,
+        choices=Scope,
+        default=Scope.ALL,
+        db_default="all",
+    )
+    product = models.ForeignKey(
+        Product,
+        verbose_name="مرتبط با محصول خاص (اختیاری)",
+        on_delete=models.SET_NULL,
+        related_name="support_faqs",
+        null=True,
+        blank=True,
+        help_text=(
+            "اختیاری؛ در صورت انتخاب یک محصول، این سؤال هنگام ثبت درخواست گارانتی/پیگیری سفارش همان محصول نمایش داده می‌شود. "
+            "در صورت خالی‌بودن، یک سؤال عمومی برای تمام محصولات است."
+        ),
+    )
+
+    objects = CatalogQuerySet.as_manager()
+
+    class Meta(CatalogRecord.Meta):
+        ordering = ("sort_order", "pk")
+        verbose_name = "سؤال پرتکرار پشتیبانی"
+        verbose_name_plural = "سؤالات پرتکرار پشتیبانی"
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(question__regex=r"\S"),
+                name="catalog_faq_question_present",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(answer__regex=r"\S"),
+                name="catalog_faq_answer_present",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(scope__in=["all", "general", "warranty"]),
+                name="catalog_faq_scope_valid",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        self.question = " ".join((self.question or "").split())
+        self.answer = "\n".join(
+            line.rstrip()
+            for line in (self.answer or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        ).strip()
+        errors = {}
+        if not self.question:
+            errors["question"] = "عنوان سؤال نمی‌تواند خالی باشد."
+        if not self.answer:
+            errors["answer"] = "متن پاسخ و راهنما نمی‌تواند خالی باشد."
+        if self.scope not in self.Scope.values:
+            errors["scope"] = "محل نمایش انتخاب‌شده معتبر نیست."
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return self.question

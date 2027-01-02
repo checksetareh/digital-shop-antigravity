@@ -1267,7 +1267,25 @@ class SupportMessage(models.Model):
     )
     author_telegram_id = models.BigIntegerField("شناسهٔ تلگرام پاسخ‌دهنده", null=True, blank=True)
     body = models.TextField("متن پیام", max_length=2000)
+    attachment_image = models.ImageField(
+        "تصویر پیوست (آپلود پنل وب — اختیاری)",
+        upload_to="support_tickets/attachments/%Y/%m/",
+        max_length=255,
+        null=True,
+        blank=True,
+    )
+    attachment_telegram_file_id = models.CharField(
+        "شناسهٔ تصویر پیوست در تلگرام (file_id)",
+        max_length=255,
+        blank=True,
+        default="",
+        db_default="",
+    )
     created_at = models.DateTimeField("زمان ثبت", auto_now_add=True)
+
+    @property
+    def has_attachment(self) -> bool:
+        return bool(self.attachment_image or (self.attachment_telegram_file_id or "").strip())
 
     class Meta:
         verbose_name = "پیام تیکت پشتیبانی"

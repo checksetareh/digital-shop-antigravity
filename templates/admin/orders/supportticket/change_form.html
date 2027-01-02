@@ -12,6 +12,18 @@
             <span>{{ msg.created_at }}</span>
           </header>
           <div class="ticket-bubble__body">{{ msg.body|linebreaksbr }}</div>
+          {% if msg.has_attachment %}
+            <div class="ticket-bubble__attachment" style="margin-top: 8px;">
+              {% if msg.attachment_can_render %}
+                <a href="{{ msg.attachment_url }}" target="_blank" rel="noopener">
+                  <img src="{{ msg.attachment_url }}" alt="تصویر پیوست تیکت" style="max-width: 320px; max-height: 260px; border-radius: 8px; border: 1px solid rgba(148, 163, 184, 0.35); display: block; margin-bottom: 4px;">
+                </a>
+                <small><a href="{{ msg.attachment_url }}" target="_blank" rel="noopener">🖼️ مشاهدهٔ تصویر در اندازهٔ کامل</a></small>
+              {% else %}
+                <small>{{ msg.attachment_unavailable_note }}</small>
+              {% endif %}
+            </div>
+          {% endif %}
           {% if msg.notif_label %}
             <footer class="ticket-bubble__foot">{{ msg.notif_label }}</footer>
           {% endif %}
@@ -50,12 +62,16 @@
     {% endif %}
 
     {% if can_reply_ticket %}
-      <form method="post" action="{{ reply_url }}" class="ticket-reply-form">
+      <form method="post" action="{{ reply_url }}" enctype="multipart/form-data" class="ticket-reply-form">
         {% csrf_token %}
         <input type="hidden" name="reply_token" value="{{ reply_token }}">
         <h3>✍️ ارسال پاسخ به تلگرام مشتری</h3>
-        <p class="fin-panel__hint">پاسخ شما بلافاصله در دیتابیس ثبت و به‌صورت خودکار به گفت‌وگوی خصوصی مشتری در تلگرام ارسال می‌شود.</p>
-        <textarea name="body" rows="5" maxlength="2000" placeholder="متن پاسخ پشتیبانی را اینجا بنویسید..."></textarea>
+        <p class="fin-panel__hint">پاسخ و تصویر پیوست شما بلافاصله در دیتابیس ثبت و به‌صورت خودکار به گفت‌وگوی خصوصی مشتری در تلگرام ارسال می‌شود.</p>
+        <textarea name="body" rows="5" maxlength="2000" placeholder="متن پاسخ پشتیبانی را اینجا بنویسید (در صورت پیوست تصویر، متن اختیاری است)..."></textarea>
+        <div style="margin: 10px 0 12px;">
+          <label for="id_ticket_attachment_image" style="display:block; font-weight:600; margin-bottom:4px;">📎 پیوست تصویر یا اسکرین‌شات (اختیاری — JPG، PNG، WebP، GIF تا ۸ مگابایت):</label>
+          <input id="id_ticket_attachment_image" type="file" name="attachment_image" accept="image/jpeg,image/png,image/webp,image/gif">
+        </div>
         <div class="ticket-reply-actions">
           <button type="submit" name="action" value="reply" class="fin-btn fin-btn--primary">📨 ارسال پاسخ به مشتری</button>
           <button type="submit" name="action" value="reply_and_close" class="fin-btn fin-btn--ghost-dark">📨 ارسال پاسخ و بستن تیکت</button>

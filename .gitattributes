@@ -1,0 +1,4 @@
+# Ensure Linux deployment scripts and service configs always keep LF line endings
+deploy/scripts/*.sh text eol=lf
+deploy/systemd/*.service text eol=lf
+deploy/nginx/*.conf text eol=lf

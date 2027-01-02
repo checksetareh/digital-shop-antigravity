@@ -2116,6 +2116,11 @@ class SupportTicketAdmin(admin.ModelAdmin):
                 self.admin_site.admin_view(self.ticket_reply_view),
                 name="orders_supportticket_reply",
             ),
+            path(
+                "<int:ticket_id>/attachment/<int:message_id>/",
+                self.admin_site.admin_view(self.ticket_attachment_view),
+                name="orders_supportticket_attachment",
+            ),
         ]
         return custom + super().get_urls()
 
@@ -2156,6 +2161,16 @@ class SupportTicketAdmin(admin.ModelAdmin):
                     n = notifs[0]
                     notif_label = f"وضعیت ارسال به تلگرام مشتری: {n.get_status_display()}"
 
+                has_att = m.has_attachment
+                can_render_att = bool(
+                    m.attachment_image
+                    or (m.attachment_telegram_file_id and settings.TELEGRAM_BOT_TOKEN)
+                )
+                att_url = (
+                    reverse("admin:orders_supportticket_attachment", args=[ticket.pk, m.pk])
+                    if has_att and can_render_att
+                    else ""
+                )
                 thread_rows.append(
                     {
                         "is_staff": m.sender == SupportMessage.Sender.STAFF,
@@ -2163,6 +2178,14 @@ class SupportTicketAdmin(admin.ModelAdmin):
                         "created_at": local_datetime(m.created_at),
                         "body": m.body,
                         "notif_label": notif_label,
+                        "has_attachment": has_att,
+                        "attachment_can_render": can_render_att,
+                        "attachment_url": att_url,
+                        "attachment_unavailable_note": (
+                            "📎 تصویر تلگرام ثبت شده است (برای نمایش در پنل وب، TELEGRAM_BOT_TOKEN را تنظیم کنید)."
+                            if (has_att and not can_render_att)
+                            else ""
+                        ),
                     }
                 )
             can_reply = self._can_reply(request)
@@ -2247,10 +2270,12 @@ class SupportTicketAdmin(admin.ModelAdmin):
                 )
             elif action in ("reply", "reply_and_close"):
                 body = request.POST.get("body", "")
+                uploaded_img = request.FILES.get("attachment_image")
                 reply_to_support_ticket(
                     ticket_id=ticket.pk,
                     body=body,
                     author_staff=request.user,
+                    attachment_image=uploaded_img,
                     close_ticket=(action == "reply_and_close"),
                 )
                 msg_txt = (
@@ -2264,6 +2289,84 @@ class SupportTicketAdmin(admin.ModelAdmin):
         except ValidationError as exc:
             self.message_user(request, " ".join(exc.messages), level=messages.ERROR)
         return redirect(detail_url)
+
+    def ticket_attachment_view(self, request, ticket_id: int, message_id: int):
+        if request.method != "GET":
+            return HttpResponseNotAllowed(["GET"])
+        if not self.has_view_or_change_permission(request):
+            raise PermissionDenied
+        msg = get_object_or_404(SupportMessage, pk=message_id, ticket_id=ticket_id)
+
+        if msg.attachment_image:
+            try:
+                with msg.attachment_image.open("rb") as fh:
+                    img_bytes = fh.read(10 * 1024 * 1024 + 1)
+            except OSError as exc:
+                raise Http404("فایل تصویر پیوست روی دیسک یافت نشد.") from exc
+            if len(img_bytes) > 10 * 1024 * 1024:
+                return HttpResponseBadRequest("حجم تصویر بیش از حد مجاز است.")
+            lower_name = (msg.attachment_image.name or "").lower()
+            if lower_name.endswith(".png"):
+                content_type, ext = "image/png", "png"
+            elif lower_name.endswith(".webp"):
+                content_type, ext = "image/webp", "webp"
+            elif lower_name.endswith(".gif"):
+                content_type, ext = "image/gif", "gif"
+            else:
+                content_type, ext = "image/jpeg", "jpg"
+            response = HttpResponse(img_bytes, content_type=content_type)
+            response["Content-Disposition"] = f'inline; filename="ticket-{ticket_id}-msg-{message_id}.{ext}"'
+            response["X-Content-Type-Options"] = "nosniff"
+            response["Cache-Control"] = "private, max-age=300"
+            return response
+
+        tg_fid = (msg.attachment_telegram_file_id or "").strip()
+        if not tg_fid or not settings.TELEGRAM_BOT_TOKEN:
+            raise Http404("تصویر پیوست در دسترس نیست.")
+
+        token = settings.TELEGRAM_BOT_TOKEN
+        try:
+            with closing(HTTPSConnection("api.telegram.org", timeout=8)) as conn:
+                conn.request(
+                    "POST",
+                    f"/bot{token}/getFile",
+                    body=json.dumps({"file_id": tg_fid}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                raw = resp.read(64 * 1024)
+            meta = json.loads(raw.decode("utf-8"))
+            file_path = (meta.get("result") or {}).get("file_path") or ""
+            if not meta.get("ok") or not file_path or ".." in file_path:
+                raise Http404("فایل تصویر در تلگرام یافت نشد.")
+
+            with closing(HTTPSConnection("api.telegram.org", timeout=12)) as conn:
+                conn.request("GET", f"/file/bot{token}/{file_path.lstrip('/')}")
+                img_resp = conn.getresponse()
+                if img_resp.status != 200:
+                    raise Http404("دانلود تصویر از تلگرام ناموفق بود.")
+                img_bytes = img_resp.read(10 * 1024 * 1024 + 1)
+            if len(img_bytes) > 10 * 1024 * 1024:
+                return HttpResponseBadRequest("حجم تصویر بیش از حد مجاز است.")
+        except Http404:
+            raise
+        except Exception as exc:
+            raise Http404("ارتباط با سرور تلگرام برای دریافت تصویر برقرار نشد.") from exc
+
+        lower_path = file_path.lower()
+        if lower_path.endswith(".png"):
+            content_type, ext = "image/png", "png"
+        elif lower_path.endswith(".webp"):
+            content_type, ext = "image/webp", "webp"
+        elif lower_path.endswith(".gif"):
+            content_type, ext = "image/gif", "gif"
+        else:
+            content_type, ext = "image/jpeg", "jpg"
+        response = HttpResponse(img_bytes, content_type=content_type)
+        response["Content-Disposition"] = f'inline; filename="ticket-{ticket_id}-msg-{message_id}.{ext}"'
+        response["X-Content-Type-Options"] = "nosniff"
+        response["Cache-Control"] = "private, max-age=300"
+        return response
 
 
 @admin.register(SupportNotification)

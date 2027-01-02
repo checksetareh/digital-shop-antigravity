@@ -152,6 +152,7 @@ def build_admin_bot_commands(
 
     if is_super:
         cmds.append(BotCommand(command="crypto", description="🪙 درگاه‌های کریپتو و نرخ دلار"))
+        cmds.append(BotCommand(command="faq", description="❓ مدیریت متن و تعداد سؤالات پرتکرار"))
         cmds.append(BotCommand(command="features", description="🎛️ روشن و خاموش کردن امکانات ربات"))
         cmds.append(BotCommand(command="security", description="🛡️ امنیت، توقف فروش و حالت تعمیرات"))
         cmds.append(BotCommand(command="operators", description="👨‍💻 مدیریت اپراتورها و سطح دسترسی"))

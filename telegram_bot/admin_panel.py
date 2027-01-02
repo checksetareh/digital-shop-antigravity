@@ -3,7 +3,7 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
 from django.conf import settings
 
-from catalog.models import DiscountCode, RequiredJoinTarget, SupplierProvider, TOMAN_UNIT
+from catalog.models import DiscountCode, RequiredJoinTarget, SupplierProvider, SupportFaqItem, TOMAN_UNIT
 from catalog.selectors import get_storefront_config
 from orders.crypto_gateways import is_ccpayment_ready, is_cryptobot_ready
 from orders.exchange_rates import format_usd_cents, get_usd_exchange_rate_snapshot
@@ -50,6 +50,7 @@ from . import (
     admin_broadcast,
     admin_bulk,
     admin_crypto,
+    admin_faq,
     admin_features,
     admin_joins,
     admin_manual_orders,
@@ -203,6 +204,12 @@ def render_bot_admin_panel(*, viewer_telegram_id: int | None = None, notice: str
     tickets_enabled = storefront_cfg.support_tickets_enabled
     tickets_state = "🟢 فعال" if tickets_enabled else "🔴 غیرفعال"
     open_tickets_cnt = SupportTicket.objects.filter(status=SupportTicket.Status.OPEN).count()
+    active_faqs_cnt = SupportFaqItem.objects.active().count()
+    faq_state = (
+        f"🟢 فعال ({_number(active_faqs_cnt)} سؤال · سقف نمایش: {_number(storefront_cfg.support_faq_max_items)})"
+        if (storefront_cfg.support_faq_enabled and active_faqs_cnt > 0)
+        else ("⚪ آماده (بدون سؤال فعال)" if storefront_cfg.support_faq_enabled else "🔴 غیرفعال")
+    )
     alert_cfg = get_alert_runtime_config()
     alert_state = (
         f"🟢 روشن (حد موجودی اندک: {_number(alert_cfg.low_stock_threshold)} عدد)"
@@ -276,6 +283,7 @@ def render_bot_admin_panel(*, viewer_telegram_id: int | None = None, notice: str
         f"• کیف‌پول فروشگاه · {wallet_state}\n"
         f"• خرید تعدادی در یک سفارش · {bulk_state}\n"
         f"• تیکت پشتیبانی دوطرفه · {tickets_state}\n"
+        f"• سؤالات پرتکرار پیش از تیکت (FAQ) · {faq_state}\n"
         f"• اعلان خودکار گروه · {alert_state}\n"
         f"• عضویت اجباری کانال و گروه · {join_state}\n"
         f"• دعوت از دوستان و کش‌بک · {loyalty_state}\n"
@@ -366,7 +374,11 @@ def render_bot_admin_panel(*, viewer_telegram_id: int | None = None, notice: str
             InlineKeyboardButton(
                 text=f"🎫 تیکت‌های پشتیبانی ({_number(open_tickets_cnt)} منتظر پاسخ)",
                 callback_data="catalog:adm:tlist:open:1",
-            )
+            ),
+            InlineKeyboardButton(
+                text=f"❓ سؤالات پرتکرار ({_number(active_faqs_cnt)} فعال)",
+                callback_data=admin_faq.OPEN_FAQ_ADMIN,
+            ),
         ],
         [
             InlineKeyboardButton(
@@ -617,6 +629,8 @@ def _clear_admin_subpanel_inputs(bot_id: int, chat_id: int, *, keep: str = "") -
         admin_security.clear_pending_admin_security_input(bot_id, chat_id)
     if keep != "crypto":
         admin_crypto.clear_pending_admin_crypto_input(bot_id, chat_id)
+    if keep != "faq":
+        admin_faq.clear_pending_admin_faq_input(bot_id, chat_id)
 
 
 def handle_bot_admin_callback(
@@ -653,6 +667,16 @@ def handle_bot_admin_callback(
             return _deny_menu()
         _clear_admin_subpanel_inputs(bot_id, chat_id, keep="crypto")
         return admin_crypto.handle_admin_crypto_callback(
+            data,
+            bot_id=bot_id,
+            chat_id=chat_id,
+            message_id=message_id,
+        )
+    if data.startswith(admin_faq.FAQ_ADMIN_PREFIX):
+        if not has_bot_permission(telegram_id, SCOPE_SUPER):
+            return _deny_menu()
+        _clear_admin_subpanel_inputs(bot_id, chat_id, keep="faq")
+        return admin_faq.handle_admin_faq_callback(
             data,
             bot_id=bot_id,
             chat_id=chat_id,

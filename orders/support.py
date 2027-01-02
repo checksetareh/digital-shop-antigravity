@@ -2,11 +2,13 @@
 
 from dataclasses import dataclass
 from datetime import timedelta
+from pathlib import Path
 from secrets import randbelow, token_hex
 from uuid import UUID, uuid4
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import UploadedFile
 from django.db import IntegrityError, transaction
 from django.db.models import F, Q
 from django.db.models.functions import Now
@@ -23,6 +25,8 @@ from .vip import assert_customer_not_banned
 MAX_OPEN_TICKETS_PER_CUSTOMER = 5
 MIN_TICKET_MESSAGE_LENGTH = 4
 MAX_TICKET_MESSAGE_LENGTH = 2000
+MAX_TICKET_ATTACHMENT_BYTES = 8 * 1024 * 1024
+PHOTO_ONLY_PLACEHOLDER_BODY = "📎 [تصویر پیوست]"
 NOTIFICATION_LEASE_SECONDS = 120
 
 
@@ -45,6 +49,9 @@ class SupportNotificationPayload:
     customer_name: str
     order_number: str
     message_body: str
+    message_id: int = 0
+    attachment_telegram_file_id: str = ""
+    attachment_image_path: str = ""
 
 
 @transaction.atomic
@@ -64,11 +71,55 @@ def toggle_support_tickets_flag() -> StorefrontSettings:
     return existing
 
 
-def clean_ticket_body(raw_body: str) -> str:
+def _detect_safe_image_extension(header: bytes) -> str | None:
+    if header.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return ".webp"
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    return None
+
+
+def validate_ticket_uploaded_image(uploaded_file: UploadedFile | None) -> UploadedFile | None:
+    if uploaded_file is None:
+        return None
+    size = int(getattr(uploaded_file, "size", 0) or 0)
+    if size <= 0:
+        raise ValidationError("فایل تصویر پیوست خالی است.")
+    if size > MAX_TICKET_ATTACHMENT_BYTES:
+        raise ValidationError("حجم تصویر پیوست نباید بیشتر از ۸ مگابایت باشد.")
+    pos = uploaded_file.tell() if hasattr(uploaded_file, "tell") else 0
+    header = uploaded_file.read(16)
+    if hasattr(uploaded_file, "seek"):
+        uploaded_file.seek(pos)
+    ext = _detect_safe_image_extension(header)
+    if ext is None:
+        raise ValidationError("فرمت فایل پیوست معتبر نیست. فقط تصاویر JPG، PNG، WebP یا GIF مجازند.")
+    uploaded_file.name = f"ticket_{token_hex(8)}{ext}"
+    return uploaded_file
+
+
+def clean_telegram_photo_file_id(raw_file_id: str | None) -> str:
+    cleaned = (raw_file_id or "").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > 255 or any(ch.isspace() for ch in cleaned):
+        raise ValidationError("شناسهٔ تصویر تلگرام معتبر نیست.")
+    return cleaned
+
+
+def clean_ticket_body(raw_body: str | None, *, has_attachment: bool = False) -> str:
+    if raw_body is None and has_attachment:
+        raw_body = ""
     if not isinstance(raw_body, str):
         raise ValidationError("متن پیام تیکت معتبر نیست.")
     normalized = "\n".join(line.rstrip() for line in raw_body.replace("\r\n", "\n").replace("\r", "\n").split("\n")).strip()
-    if len(normalized) < MIN_TICKET_MESSAGE_LENGTH:
+    if has_attachment and not normalized:
+        return PHOTO_ONLY_PLACEHOLDER_BODY
+    if not has_attachment and len(normalized) < MIN_TICKET_MESSAGE_LENGTH:
         raise ValidationError(f"متن پیام باید حداقل {MIN_TICKET_MESSAGE_LENGTH} نویسه باشد.")
     if len(normalized) > MAX_TICKET_MESSAGE_LENGTH:
         raise ValidationError(f"متن پیام نباید بیش از {MAX_TICKET_MESSAGE_LENGTH} نویسه باشد.")
@@ -132,13 +183,18 @@ def create_support_ticket(
     category: str = SupportTicket.Category.OTHER,
     order: Order | None = None,
     subject: str = "",
+    attachment_telegram_file_id: str = "",
+    attachment_image=None,
     require_enabled: bool = True,
 ) -> tuple[SupportTicket, SupportMessage]:
     if require_enabled and not get_storefront_config().support_tickets_enabled:
         raise ValidationError("سیستم تیکت پشتیبانی در حال حاضر غیرفعال است.")
     if category not in SupportTicket.Category.values:
         category = SupportTicket.Category.OTHER
-    cleaned_body = clean_ticket_body(body)
+    tg_fid = clean_telegram_photo_file_id(attachment_telegram_file_id)
+    safe_img = validate_ticket_uploaded_image(attachment_image)
+    has_att = bool(tg_fid or safe_img is not None)
+    cleaned_body = clean_ticket_body(body, has_attachment=has_att)
 
     locked_customer = Customer.objects.select_for_update(no_key=True).get(pk=customer.pk)
     assert_customer_not_banned(locked_customer)
@@ -154,8 +210,9 @@ def create_support_ticket(
         )
 
     now = timezone.now()
+    subject_source_body = "" if cleaned_body == PHOTO_ONLY_PLACEHOLDER_BODY else cleaned_body
     final_subject = derive_ticket_subject(
-        category=category, body=cleaned_body, order=order, explicit_subject=subject,
+        category=category, body=subject_source_body, order=order, explicit_subject=subject,
     )
     ticket = None
     for _ in range(4):
@@ -180,6 +237,8 @@ def create_support_ticket(
         ticket=ticket,
         sender=SupportMessage.Sender.CUSTOMER,
         body=cleaned_body,
+        attachment_telegram_file_id=tg_fid,
+        attachment_image=safe_img,
     )
     _enqueue_admin_notifications(msg)
     return ticket, msg
@@ -192,12 +251,17 @@ def add_customer_ticket_reply(
     customer: Customer,
     ticket_id: int,
     body: str,
+    attachment_telegram_file_id: str = "",
+    attachment_image=None,
     require_enabled: bool = True,
 ) -> tuple[SupportTicket, SupportMessage]:
     assert_customer_not_banned(Customer.objects.get(pk=customer.pk))
     if require_enabled and not get_storefront_config().support_tickets_enabled:
         raise ValidationError("سیستم تیکت پشتیبانی در حال حاضر غیرفعال است.")
-    cleaned_body = clean_ticket_body(body)
+    tg_fid = clean_telegram_photo_file_id(attachment_telegram_file_id)
+    safe_img = validate_ticket_uploaded_image(attachment_image)
+    has_att = bool(tg_fid or safe_img is not None)
+    cleaned_body = clean_ticket_body(body, has_attachment=has_att)
     ticket = SupportTicket.objects.select_for_update().filter(pk=ticket_id, customer=customer).first()
     if ticket is None:
         raise ValidationError("تیکت مورد نظر یافت نشد.")
@@ -209,6 +273,8 @@ def add_customer_ticket_reply(
         ticket=ticket,
         sender=SupportMessage.Sender.CUSTOMER,
         body=cleaned_body,
+        attachment_telegram_file_id=tg_fid,
+        attachment_image=safe_img,
     )
     ticket.status = SupportTicket.Status.OPEN
     ticket.last_message_at = now
@@ -225,9 +291,14 @@ def reply_to_support_ticket(
     body: str,
     author_staff=None,
     author_telegram_id: int | None = None,
+    attachment_telegram_file_id: str = "",
+    attachment_image=None,
     close_ticket: bool = False,
 ) -> tuple[SupportTicket, SupportMessage]:
-    cleaned_body = clean_ticket_body(body)
+    tg_fid = clean_telegram_photo_file_id(attachment_telegram_file_id)
+    safe_img = validate_ticket_uploaded_image(attachment_image)
+    has_att = bool(tg_fid or safe_img is not None)
+    cleaned_body = clean_ticket_body(body, has_attachment=has_att)
     ticket = (
         SupportTicket.objects.select_for_update()
         .select_related("customer")
@@ -244,6 +315,8 @@ def reply_to_support_ticket(
         author_staff=author_staff,
         author_telegram_id=author_telegram_id,
         body=cleaned_body,
+        attachment_telegram_file_id=tg_fid,
+        attachment_image=safe_img,
     )
     if close_ticket:
         ticket.status = SupportTicket.Status.CLOSED
@@ -336,6 +409,14 @@ def load_support_notification(lease: SupportNotificationLease) -> SupportNotific
         return None
     msg = notif.message
     ticket = msg.ticket
+    local_img_path = ""
+    if msg.attachment_image:
+        try:
+            candidate_path = msg.attachment_image.path
+            if Path(candidate_path).is_file():
+                local_img_path = candidate_path
+        except (ValueError, NotImplementedError, OSError):
+            local_img_path = ""
     return SupportNotificationPayload(
         notification_id=notif.pk,
         chat_id=notif.chat_id,
@@ -347,6 +428,9 @@ def load_support_notification(lease: SupportNotificationLease) -> SupportNotific
         customer_name=ticket.customer.display_name,
         order_number=ticket.order.number if ticket.order_id else "",
         message_body=msg.body,
+        message_id=msg.pk,
+        attachment_telegram_file_id=(msg.attachment_telegram_file_id or "").strip(),
+        attachment_image_path=local_img_path,
     )
 
 

@@ -37,15 +37,19 @@ from .models import (
     DEFAULT_SALES_PAUSE_MESSAGE,
     DEFAULT_STOREFRONT_TAGLINE,
     DEFAULT_STOREFRONT_WELCOME,
+    DEFAULT_SUPPORT_FAQ_INTRO,
+    DEFAULT_SUPPORT_FAQ_MAX_ITEMS,
     DiscountCode,
     MAX_ACTIVE_RESERVATIONS_LIMIT,
     MAX_RENEWAL_DAYS_BEFORE,
+    MAX_SUPPORT_FAQ_ITEMS_LIMIT,
     Product,
     ProductPlan,
     RequiredJoinTarget,
     StockUnit,
     StorefrontButton,
     StorefrontSettings,
+    SupportFaqItem,
     parse_bulk_preset_quantities,
 )
 
@@ -89,6 +93,9 @@ _STOREFRONT_SETTINGS_FIELDS = (
     "sales_pause_message",
     "deep_linking_enabled",
     "inline_mode_enabled",
+    "support_faq_enabled",
+    "support_faq_intro_text",
+    "support_faq_max_items",
 )
 
 
@@ -131,6 +138,9 @@ class StorefrontConfig:
     sales_pause_message: str = DEFAULT_SALES_PAUSE_MESSAGE
     deep_linking_enabled: bool = True
     inline_mode_enabled: bool = True
+    support_faq_enabled: bool = True
+    support_faq_intro_text: str = DEFAULT_SUPPORT_FAQ_INTRO
+    support_faq_max_items: int = DEFAULT_SUPPORT_FAQ_MAX_ITEMS
     from_database: bool = False
 
 
@@ -236,6 +246,15 @@ def _build_storefront_config(data: dict | None) -> StorefrontConfig:
         sales_pause_message=(data.get("sales_pause_message") or "").strip() or DEFAULT_SALES_PAUSE_MESSAGE,
         deep_linking_enabled=bool(data.get("deep_linking_enabled", True)),
         inline_mode_enabled=bool(data.get("inline_mode_enabled", True)),
+        support_faq_enabled=bool(data.get("support_faq_enabled", True)),
+        support_faq_intro_text=(data.get("support_faq_intro_text") or "").strip() or DEFAULT_SUPPORT_FAQ_INTRO,
+        support_faq_max_items=max(
+            1,
+            min(
+                int(data.get("support_faq_max_items") or DEFAULT_SUPPORT_FAQ_MAX_ITEMS),
+                MAX_SUPPORT_FAQ_ITEMS_LIMIT,
+            ),
+        ),
         from_database=True,
     )
 
@@ -262,6 +281,7 @@ _TOGGLEABLE_STOREFRONT_FLAGS = {
     "sales_paused_enabled",
     "deep_linking_enabled",
     "inline_mode_enabled",
+    "support_faq_enabled",
 }
 
 
@@ -355,6 +375,40 @@ def get_active_storefront_page(button_id: int) -> StorefrontButton | None:
 
 def has_usable_discount_codes() -> bool:
     return DiscountCode.objects.usable_now().exists()
+
+
+def get_active_support_faqs(
+    *,
+    for_warranty: bool = False,
+    product_id: int | None = None,
+    limit: int | None = None,
+) -> list[SupportFaqItem]:
+    """Return active pre-ticket FAQ items ordered by product match (if any), sort_order, and pk."""
+    from django.db.models import Case, When
+
+    allowed_scopes = (
+        (SupportFaqItem.Scope.ALL, SupportFaqItem.Scope.WARRANTY)
+        if for_warranty
+        else (SupportFaqItem.Scope.ALL, SupportFaqItem.Scope.GENERAL)
+    )
+    qs = SupportFaqItem.objects.active().select_related("product").filter(scope__in=allowed_scopes)
+    if product_id is not None:
+        qs = qs.filter(Q(product__isnull=True) | Q(product_id=product_id)).annotate(
+            _prod_rank=Case(
+                When(product_id=product_id, then=Value(0)),
+                default=Value(1),
+                output_field=IntegerField(),
+            )
+        ).order_by("_prod_rank", "sort_order", "pk")
+    else:
+        qs = qs.filter(product__isnull=True).order_by("sort_order", "pk")
+
+    effective_limit = (
+        get_storefront_config().support_faq_max_items
+        if limit is None
+        else max(1, min(int(limit), MAX_SUPPORT_FAQ_ITEMS_LIMIT))
+    )
+    return list(qs[:effective_limit])
 
 
 @dataclass(frozen=True, slots=True)

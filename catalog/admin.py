@@ -36,6 +36,7 @@ from .models import (
     Category,
     DEFAULT_BULK_MAX_QUANTITY,
     DEFAULT_BULK_PRESET_QUANTITIES,
+    DEFAULT_SUPPORT_FAQ_MAX_ITEMS,
     DiscountCode,
     Product,
     ProductPlan,
@@ -44,6 +45,7 @@ from .models import (
     StorefrontButton,
     StorefrontSettings,
     SupplierProvider,
+    SupportFaqItem,
     TOMAN_UNIT,
 )
 from .selectors import low_stock_plans, plans_with_stock_totals
@@ -51,8 +53,9 @@ from .stock import archive_units, insert_stock_codes, persist_stock_unit, prepar
 from .stock_crypto import stock_key_identity
 from .services import (
     archive_buttons, archive_categories, archive_discount_codes, archive_join_targets, archive_plans, archive_products,
-    archive_supplier_providers, deletion_block_reason, restore_buttons, restore_categories, restore_discount_codes,
-    restore_join_targets, restore_plans, restore_products, restore_supplier_providers,
+    archive_supplier_providers, archive_support_faqs, deletion_block_reason, restore_buttons, restore_categories,
+    restore_discount_codes, restore_join_targets, restore_plans, restore_products, restore_supplier_providers,
+    restore_support_faqs,
 )
 
 
@@ -874,6 +877,7 @@ class StorefrontSettingsAdminForm(forms.ModelForm):
             "renewal_discount_percent",
             "max_active_reservations_per_customer",
             "bot_rate_limit_per_window",
+            "support_faq_max_items",
         ):
             if optional_field in self.fields:
                 self.fields[optional_field].required = False
@@ -916,6 +920,14 @@ class StorefrontSettingsAdminForm(forms.ModelForm):
             if self.instance and self.instance.pk and self.instance.bot_rate_limit_per_window:
                 return self.instance.bot_rate_limit_per_window
             return 20
+        return val
+
+    def clean_support_faq_max_items(self):
+        val = self.cleaned_data.get("support_faq_max_items")
+        if val in (None, ""):
+            if self.instance and self.instance.pk and self.instance.support_faq_max_items:
+                return self.instance.support_faq_max_items
+            return DEFAULT_SUPPORT_FAQ_MAX_ITEMS
         return val
 
 
@@ -983,6 +995,17 @@ class StorefrontSettingsAdmin(admin.ModelAdmin):
             ),
             "description": (
                 "کنترل نمایش دکمهٔ اختصاصی درخواست گارانتی برای خریدار و دکمهٔ تعویض یک‌کلیکه با اکانت سالم از انبار برای اپراتور."
+            ),
+        }),
+        ("سؤالات پرتکرار تعاملی پیش از ثبت تیکت (FAQ)", {
+            "fields": (
+                "support_faq_enabled",
+                "support_faq_max_items",
+                "support_faq_intro_text",
+            ),
+            "description": (
+                "نمایش درخت عیب‌یابی و سؤالات پرتکرار پیش از باز کردن تیکت پشتیبانی و گارانتی؛ "
+                "متن و تعداد سؤالات را از بخش «سؤالات پرتکرار پشتیبانی» یا دستور /faq در ربات مدیریت کنید."
             ),
         }),
         ("خرید تعدادی در یک سفارش واحد (Bulk Quantity)", {
@@ -1507,3 +1530,43 @@ class SupplierProviderAdmin(CatalogAdmin):
     @admin.action(description="فعال‌سازی مجدد تأمین‌کنندگان انتخاب‌شده", permissions=["change"])
     def restore_selected(self, request, queryset):
         self.change_active_status(request, queryset, active=True, service=restore_supplier_providers)
+
+
+@admin.register(SupportFaqItem)
+class SupportFaqItemAdmin(CatalogAdmin):
+    list_display = (
+        "question",
+        "scope",
+        "product_summary",
+        "sort_order",
+        "status_badge",
+        "updated_at",
+    )
+    list_filter = (ArchiveStatusFilter, "scope", "product")
+    search_fields = ("question", "answer", "product__name")
+    list_select_related = ("product",)
+    autocomplete_fields = ("product",)
+    ordering = ("sort_order", "pk")
+    fields = (
+        "question",
+        "answer",
+        "scope",
+        "product",
+        "sort_order",
+        "is_active",
+        "created_at",
+        "updated_at",
+    )
+    actions = ("archive_selected", "restore_selected")
+
+    @admin.display(description="محصول مرتبط")
+    def product_summary(self, obj):
+        return obj.product.name if obj.product_id else "همهٔ محصولات (عمومی)"
+
+    @admin.action(description="بایگانی سؤالات پرتکرار انتخاب‌شده", permissions=["change"])
+    def archive_selected(self, request, queryset):
+        self.change_active_status(request, queryset, active=False, service=archive_support_faqs)
+
+    @admin.action(description="فعال‌سازی مجدد سؤالات پرتکرار انتخاب‌شده", permissions=["change"])
+    def restore_selected(self, request, queryset):
+        self.change_active_status(request, queryset, active=True, service=restore_support_faqs)

@@ -8,11 +8,16 @@ from django.utils import timezone
 from .models import (
     CatalogQuerySet,
     CategoryQuerySet,
+    DEFAULT_SUPPORT_FAQ_MAX_ITEMS,
     DiscountCodeQuerySet,
+    MAX_SUPPORT_FAQ_ITEMS_LIMIT,
+    Product,
     ProductPlanQuerySet,
     ProductQuerySet,
     RequiredJoinTarget,
     StorefrontSettings,
+    SupportFaqItem,
+    _DISCOUNT_CODE_DIGITS,
 )
 from .validators import (
     is_valid_telegram_chat_reference,
@@ -115,6 +120,177 @@ def archive_supplier_providers(providers: CatalogQuerySet) -> int:
 
 def restore_supplier_providers(providers: CatalogQuerySet) -> int:
     return providers.restore()
+
+
+def archive_support_faqs(faqs: CatalogQuerySet) -> int:
+    return faqs.archive()
+
+
+def restore_support_faqs(faqs: CatalogQuerySet) -> int:
+    return faqs.restore()
+
+
+def update_support_faq_settings(
+    *,
+    intro_text: str | None = None,
+    max_items: int | None = None,
+) -> StorefrontSettings:
+    with transaction.atomic():
+        obj = _get_or_create_storefront_singleton_for_update()
+        update_fields = ["updated_at"]
+        if intro_text is not None:
+            cleaned = (intro_text or "").strip()
+            reset_tokens = {"-", "0", "پیش‌فرض", "پیشفرض", "default", "reset"}
+            new_intro = "" if cleaned.lower() in reset_tokens else cleaned
+            if len(new_intro) > 800:
+                raise ValidationError("متن راهنمای بالای صفحهٔ سؤالات پرتکرار حداکثر می‌تواند ۸۰۰ نویسه باشد.")
+            obj.support_faq_intro_text = new_intro
+            update_fields.append("support_faq_intro_text")
+        if max_items is not None:
+            raw_num = str(max_items).translate(_DISCOUNT_CODE_DIGITS).strip()
+            if not raw_num.isascii() or not raw_num.isdecimal():
+                raise ValidationError(
+                    f"تعداد سؤالات نمایشی باید عددی صحیح بین ۱ تا {MAX_SUPPORT_FAQ_ITEMS_LIMIT} باشد."
+                )
+            val = int(raw_num)
+            if not 1 <= val <= MAX_SUPPORT_FAQ_ITEMS_LIMIT:
+                raise ValidationError(
+                    f"حداکثر تعداد سؤالات پرتکرار نمایشی باید بین ۱ تا {MAX_SUPPORT_FAQ_ITEMS_LIMIT} مورد باشد."
+                )
+            obj.support_faq_max_items = val
+            update_fields.append("support_faq_max_items")
+        obj.save(update_fields=update_fields)
+        return obj
+
+
+def _parse_faq_question_and_answer(raw_text: str) -> tuple[str, str]:
+    normalized = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        raise ValidationError("عنوان سؤال و متن پاسخ را وارد کنید.")
+    lines = normalized.split("\n")
+    first_line = lines[0].strip()
+    if "|" in first_line and len(lines) == 1:
+        q_part, a_part = first_line.split("|", 1)
+        return q_part.strip(), a_part.strip()
+    if len(lines) >= 2:
+        q_part = first_line
+        a_part = "\n".join(lines[1:]).strip()
+        if q_part and a_part:
+            return q_part, a_part
+    if "|" in normalized:
+        q_part, a_part = normalized.split("|", 1)
+        return q_part.strip(), a_part.strip()
+    raise ValidationError(
+        "ساختار ورودی نامعتبر است. خط اول را «عنوان سؤال» و خط‌های بعدی را «متن کامل پاسخ» بنویسید (یا از قالب «سؤال | پاسخ» استفاده کنید)."
+    )
+
+
+def create_support_faq_from_input(
+    raw_text: str,
+    *,
+    scope: str = SupportFaqItem.Scope.ALL,
+    product_id: int | None = None,
+) -> SupportFaqItem:
+    question, answer = _parse_faq_question_and_answer(raw_text)
+    if scope not in SupportFaqItem.Scope.values:
+        scope = SupportFaqItem.Scope.ALL
+    product = None
+    if product_id is not None:
+        product = Product.objects.filter(pk=product_id).first()
+        if product is None:
+            raise ValidationError("محصول انتخاب‌شده یافت نشد.")
+    with transaction.atomic():
+        last_order = SupportFaqItem.objects.aggregate(m=models.Max("sort_order"))["m"]
+        next_sort = (int(last_order) + 1) if last_order is not None else 1
+        item = SupportFaqItem(
+            question=question,
+            answer=answer,
+            scope=scope,
+            product=product,
+            is_active=True,
+            sort_order=next_sort,
+        )
+        item.full_clean()
+        item.save()
+        return item
+
+
+def update_support_faq_question(faq_id: int, raw_question: str) -> SupportFaqItem:
+    with transaction.atomic():
+        item = SupportFaqItem.objects.select_for_update().filter(pk=faq_id).first()
+        if item is None:
+            raise ValidationError("این سؤال پرتکرار یافت نشد.")
+        item.question = " ".join((raw_question or "").split())
+        item.full_clean()
+        item.save(update_fields=["question", "updated_at"])
+        return item
+
+
+def update_support_faq_answer(faq_id: int, raw_answer: str) -> SupportFaqItem:
+    with transaction.atomic():
+        item = SupportFaqItem.objects.select_for_update().filter(pk=faq_id).first()
+        if item is None:
+            raise ValidationError("این سؤال پرتکرار یافت نشد.")
+        item.answer = (raw_answer or "").strip()
+        item.full_clean()
+        item.save(update_fields=["answer", "updated_at"])
+        return item
+
+
+def cycle_support_faq_scope(faq_id: int) -> SupportFaqItem:
+    order = (
+        SupportFaqItem.Scope.ALL,
+        SupportFaqItem.Scope.GENERAL,
+        SupportFaqItem.Scope.WARRANTY,
+    )
+    with transaction.atomic():
+        item = SupportFaqItem.objects.select_for_update().filter(pk=faq_id).first()
+        if item is None:
+            raise ValidationError("این سؤال پرتکرار یافت نشد.")
+        idx = order.index(item.scope) if item.scope in order else 0
+        item.scope = order[(idx + 1) % len(order)]
+        item.save(update_fields=["scope", "updated_at"])
+        return item
+
+
+def update_support_faq_sort_order(faq_id: int, raw_sort_order: str | int) -> SupportFaqItem:
+    cleaned = str(raw_sort_order).translate(_DISCOUNT_CODE_DIGITS).strip()
+    if not cleaned.isascii() or not cleaned.isdecimal():
+        raise ValidationError("ترتیب نمایش باید یک عدد صحیح غیرمنفی (مثلاً 1 یا 2) باشد.")
+    val = int(cleaned)
+    if val > 10000:
+        raise ValidationError("ترتیب نمایش نباید بیش از ۱۰٬۰۰۰ باشد.")
+    with transaction.atomic():
+        item = SupportFaqItem.objects.select_for_update().filter(pk=faq_id).first()
+        if item is None:
+            raise ValidationError("این سؤال پرتکرار یافت نشد.")
+        item.sort_order = val
+        item.save(update_fields=["sort_order", "updated_at"])
+        return item
+
+
+def toggle_single_support_faq(faq_id: int) -> SupportFaqItem:
+    with transaction.atomic():
+        item = SupportFaqItem.objects.select_for_update().filter(pk=faq_id).first()
+        if item is None:
+            raise ValidationError("این سؤال پرتکرار یافت نشد.")
+        item.is_active = not item.is_active
+        item.updated_at = timezone.now()
+        item.save(update_fields=["is_active", "updated_at"])
+        return item
+
+
+def delete_archived_support_faq(faq_id: int) -> str:
+    with transaction.atomic():
+        item = SupportFaqItem.objects.select_for_update().filter(pk=faq_id).first()
+        if item is None:
+            raise ValidationError("این سؤال پرتکرار قبلاً حذف شده است.")
+        reason = deletion_block_reason(item)
+        if reason:
+            raise ValidationError(reason)
+        label = item.question
+        item.delete()
+        return label
 
 
 def _get_or_create_storefront_singleton_for_update() -> StorefrontSettings:
