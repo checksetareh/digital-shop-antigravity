@@ -114,7 +114,11 @@ from .vip import (
 )
 from .wallet import adjust_customer_credit, confirmed_toman_balance, confirmed_usd_cents_balance
 from .waitlist import dispatch_back_in_stock_alerts_for_plans
-from .warranty import inspect_order_warranty, issue_warranty_stock_replacement
+from .warranty import (
+    inspect_order_warranty,
+    issue_warranty_stock_replacements,
+    list_order_sold_units_for_warranty,
+)
 
 
 def display_amount(value):
@@ -619,6 +623,7 @@ class OrderAdmin(SalesReadOnlyAdmin):
         ):
             w_info = inspect_order_warranty(order)
             can_rep = self._can_replace_warranty(request) and w_info.is_stock_replaceable
+            sold_units = list_order_sold_units_for_warranty(order) if can_rep else []
             w_tok = (
                 signing.dumps({"order": order.pk, "user": request.user.pk}, salt=self.warranty_salt)
                 if can_rep
@@ -634,6 +639,8 @@ class OrderAdmin(SalesReadOnlyAdmin):
                 "available_stock": display_amount(w_info.available_stock_count),
                 "replacements_count": w_info.replacements_count,
                 "can_replace": can_rep,
+                "sold_units": sold_units,
+                "is_multi_unit": len(sold_units) > 1 or int(order.quantity or 1) > 1,
                 "ineligible_reason": w_info.ineligible_reason if not w_info.is_stock_replaceable else "",
                 "replace_url": reverse("admin:orders_order_warranty_replace", args=[order.pk]),
                 "replace_token": w_tok,
@@ -655,20 +662,23 @@ class OrderAdmin(SalesReadOnlyAdmin):
         if payload.get("order") != order.pk or payload.get("user") != request.user.pk:
             raise PermissionDenied
         note = request.POST.get("warranty_note", "")
+        raw_ids = [int(v) for v in request.POST.getlist("target_unit_ids") if str(v).strip().isdecimal()]
         try:
-            rep = issue_warranty_stock_replacement(
+            reps = issue_warranty_stock_replacements(
                 order_id=order.pk,
+                target_stock_unit_ids=raw_ids or None,
                 actor_staff=request.user,
                 note=note,
             )
+            new_ids_str = "، ".join(f"#{display_amount(r.replacement_stock_unit_id)}" for r in reps)
             self.log_change(
                 request,
                 order,
-                f"تعویض یک‌کلیکه گارانتی اکانت (واحد جدید #{rep.replacement_stock_unit_id}) توسط {request.user.get_username()}",
+                f"تعویض گارانتی {len(reps)} واحد اکانت (جدید: {new_ids_str}) توسط {request.user.get_username()}",
             )
             self.message_user(
                 request,
-                f"واحد معیوب بایگانی شد و اکانت سالم جدید (واحد #{display_amount(rep.replacement_stock_unit_id)}) در صف تحویل تلگرام مشتری قرار گرفت.",
+                f"تعداد {display_amount(len(reps))} واحد معیوب بایگانی شد و واحدهای سالم جدید ({new_ids_str}) در صف تحویل تلگرام مشتری قرار گرفتند.",
                 level=messages.SUCCESS,
             )
         except ValidationError as exc:
@@ -2196,6 +2206,8 @@ class SupportTicketAdmin(admin.ModelAdmin):
                 and get_storefront_config().warranty_auto_replace_enabled
             ):
                 w_info = inspect_order_warranty(ticket.order)
+                can_rep_ticket = bool(self._can_warranty_replace(request) and w_info.is_stock_replaceable)
+                sold_units = list_order_sold_units_for_warranty(ticket.order) if can_rep_ticket else []
                 w_lbl = (
                     f"🛡️ تحت پوشش گارانتی ({display_amount(w_info.window.remaining_days)} روز باقی‌مانده)"
                     if (w_info.window and w_info.is_under_warranty)
@@ -2206,7 +2218,9 @@ class SupportTicketAdmin(admin.ModelAdmin):
                     "warranty_status_label": w_lbl,
                     "available_stock": display_amount(w_info.available_stock_count),
                     "replacements_count": w_info.replacements_count,
-                    "can_replace": bool(self._can_warranty_replace(request) and w_info.is_stock_replaceable),
+                    "can_replace": can_rep_ticket,
+                    "sold_units": sold_units,
+                    "is_multi_unit": len(sold_units) > 1 or int(ticket.order.quantity or 1) > 1,
                     "ineligible_reason": w_info.ineligible_reason if not w_info.is_stock_replaceable else "",
                 }
             context.update(
@@ -2252,20 +2266,23 @@ class SupportTicketAdmin(admin.ModelAdmin):
                 if not ticket.order_id:
                     raise ValidationError("این تیکت به سفارشی متصل نیست.")
                 w_note = request.POST.get("warranty_note", "")
-                rep = issue_warranty_stock_replacement(
+                raw_ids = [int(v) for v in request.POST.getlist("target_unit_ids") if str(v).strip().isdecimal()]
+                reps = issue_warranty_stock_replacements(
                     order_id=ticket.order_id,
+                    target_stock_unit_ids=raw_ids or None,
                     ticket_id=ticket.pk,
                     actor_staff=request.user,
                     note=w_note,
                 )
+                new_ids_str = "، ".join(f"#{display_amount(r.replacement_stock_unit_id)}" for r in reps)
                 self.log_change(
                     request,
                     ticket,
-                    f"تعویض یک‌کلیکه گارانتی سفارش {ticket.order.number} (واحد جدید #{rep.replacement_stock_unit_id})",
+                    f"تعویض گارانتی سفارش {ticket.order.number} ({len(reps)} واحد جدید: {new_ids_str})",
                 )
                 self.message_user(
                     request,
-                    f"اکانت معیوب بایگانی شد، واحد سالم جدید (#{display_amount(rep.replacement_stock_unit_id)}) در صف تحویل قرار گرفت و پاسخ گارانتی در تیکت ثبت شد.",
+                    f"تعداد {display_amount(len(reps))} واحد معیوب بایگانی شد، واحدهای سالم جدید ({new_ids_str}) در صف تحویل قرار گرفتند و پاسخ گارانتی در تیکت ثبت شد.",
                     level=messages.SUCCESS,
                 )
             elif action in ("reply", "reply_and_close"):

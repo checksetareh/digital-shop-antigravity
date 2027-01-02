@@ -20,12 +20,25 @@ from aiogram.methods import (
     EditMessageText,
     GetMe,
     GetWebhookInfo,
+    SendDocument,
     SendMessage,
     SendPhoto,
     SetMyCommands,
     SetWebhook,
 )
-from aiogram.types import CallbackQuery, Chat, Message, MessageEntity, PhotoSize, Update, User, WebhookInfo
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    Chat,
+    Document,
+    Message,
+    MessageEntity,
+    PhotoSize,
+    Update,
+    User,
+    WebhookInfo,
+)
+from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
@@ -55,9 +68,25 @@ FAKE_TOKEN = "123456789:TEST_ONLY_FAKE_TOKEN"
 
 
 class PhotoAwareRecordingSession(RecordingSession):
-    """Extend RecordingSession to record SendPhoto calls in addition to text methods."""
+    """Extend RecordingSession to record SendPhoto and SendDocument calls in addition to text methods."""
 
     async def make_request(self, bot, method, timeout=None):
+        if isinstance(method, SendDocument):
+            self.methods.append(method)
+            fname = method.document.filename if isinstance(method.document, BufferedInputFile) else "items.txt"
+            size = len(method.document.data) if isinstance(method.document, BufferedInputFile) else 64
+            return Message(
+                message_id=300 + len(self.methods),
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=int(method.chat_id), type="private"),
+                caption=method.caption,
+                document=Document(
+                    file_id=f"doc_fid_{len(self.methods)}",
+                    file_unique_id=f"doc_uniq_{len(self.methods)}",
+                    file_name=fname,
+                    file_size=size,
+                ),
+            ).as_(bot)
         if isinstance(method, SendPhoto):
             self.methods.append(method)
             return Message(
@@ -338,6 +367,91 @@ class TelegramFaqAndPhotoTicketFlowTests(TransactionTestCase):
         gallery_photos = [m for m in gallery_methods if isinstance(m, SendPhoto) and int(m.chat_id) == BUYER_ID]
         self.assertEqual(len(gallery_photos), 3)
         self.assertEqual(SupportMessage.objects.filter(ticket=ticket).count(), 3)
+
+    def test_multi_unit_bulk_order_warranty_requires_explicit_unit_selection_and_preserves_healthy_units(self):
+        from orders.support import create_support_ticket
+        from orders.warranty import issue_warranty_stock_replacement
+
+        admin_user = User(id=ADMIN_ID, is_bot=False, first_name="مدیر")
+
+        bulk_prod = Product.objects.create(category=self.cat, name="اشتراک اسپاتیفای گروهی", slug="bulk-war-spot")
+        bulk_plan = ProductPlan.objects.create(product=bulk_prod, name="یک‌ماهه", price=150000, duration_days=30)
+        u1 = create_stock_unit(plan=bulk_plan, kind=StockUnit.Kind.CODE, payload="SPOT-UNIT-1-HEALTHY")
+        u2 = create_stock_unit(plan=bulk_plan, kind=StockUnit.Kind.CODE, payload="SPOT-UNIT-2-BROKEN")
+        u3 = create_stock_unit(plan=bulk_plan, kind=StockUnit.Kind.CODE, payload="SPOT-UNIT-3-HEALTHY")
+        u4 = create_stock_unit(plan=bulk_plan, kind=StockUnit.Kind.CODE, payload="SPOT-UNIT-4-REPLACEMENT")
+        u5 = create_stock_unit(plan=bulk_plan, kind=StockUnit.Kind.CODE, payload="SPOT-UNIT-5-SPARE")
+
+        bulk_order = start_purchase(
+            customer=self.buyer_customer,
+            plan=bulk_plan,
+            attempt_key="bulk-war-3x-attempt",
+            quantity=3,
+        )
+        finalize_payment(
+            VerifiedPayment(
+                order_id=bulk_order.pk,
+                customer_id=self.buyer_customer.pk,
+                reference="TX-BULK-WAR-3X",
+                amount=Decimal("450000"),
+                unit=TOMAN_UNIT,
+                settled_amount=Decimal("450000"),
+                settled_unit=TOMAN_UNIT,
+                settled_at=datetime.now(timezone.utc),
+            )
+        )
+        bulk_order.refresh_from_db()
+
+        # Domain guard: calling replacement on a multi-unit order WITHOUT specifying faulty unit(s) MUST fail!
+        with self.assertRaises(ValidationError):
+            issue_warranty_stock_replacement(order_id=bulk_order.pk)
+
+        ticket, _ = create_support_ticket(
+            customer=self.buyer_customer,
+            body="از ۳ اکانت اسپاتیفای، کد دوم (SPOT-UNIT-2-BROKEN) کار نمی‌کند.",
+            category=SupportTicket.Category.ORDER,
+            order=bulk_order,
+        )
+
+        # Admin opens the ticket in Telegram and taps the warranty replace button
+        tickets_hub = self.send_command(admin_user, "/tickets")
+        adm_ticket = self.last_edit(self.tap(admin_user, tickets_hub, ticket.number))
+        picker = self.last_edit(self.tap(admin_user, adm_ticket, "تعویض یک‌کلیکه با اکانت سالم از انبار"))
+
+        # None of the 3 units are pre-selected (all 3 have '⬜', none have '☑️')
+        unit_btns = [b.text for b in self.buttons(picker) if "SPOT-UNIT-" in b.text]
+        self.assertEqual(len(unit_btns), 3)
+        self.assertTrue(all(t.startswith("⬜") for t in unit_btns), unit_btns)
+
+        # Tapping confirm before selecting any faulty unit refuses to touch unit #1!
+        still_picker = self.last_edit(self.tap(admin_user, picker, "ابتدا واحد(های) معیوب را از فهرست بالا تیک بزنید"))
+        self.assertIn("حداقل یک اکانت/کد معیوب را از فهرست تیک بزنید", still_picker.text)
+        u1.refresh_from_db()
+        self.assertEqual(u1.status, StockUnit.Status.SOLD)
+
+        # Admin explicitly checks ONLY unit #2 ('SPOT-UNIT-2-BROKEN') and confirms replacement
+        checked_picker = self.last_edit(self.tap(admin_user, still_picker, "SPOT-UNIT-2-BROKEN"))
+        confirm_methods = self.tap(admin_user, checked_picker, "تعویض ۱ واحد انتخاب‌شده و ارسال فوری از انبار")
+        done_view = self.last_edit(confirm_methods)
+        self.assertIn("تخصیص یافت", done_view.text)
+
+        # Unit #1 and Unit #3 remain untouched SOLD on bulk_order; ONLY Unit #2 is ARCHIVED, and Unit #4 took its place!
+        for obj in (u1, u2, u3, u4, u5):
+            obj.refresh_from_db()
+        self.assertEqual((u1.status, u1.order_id), (StockUnit.Status.SOLD, bulk_order.pk))
+        self.assertEqual((u2.status, u2.order_id), (StockUnit.Status.ARCHIVED, None))
+        self.assertEqual((u3.status, u3.order_id), (StockUnit.Status.SOLD, bulk_order.pk))
+        self.assertEqual((u4.status, u4.order_id), (StockUnit.Status.SOLD, bulk_order.pk))
+        self.assertEqual((u5.status, u5.order_id), (StockUnit.Status.AVAILABLE, None))
+
+        # Updated .txt delivery sent to buyer contains u1, u3, and u4 — and NOT the broken u2!
+        docs = [m for m in confirm_methods if isinstance(m, SendDocument) and int(m.chat_id) == BUYER_ID]
+        self.assertEqual(len(docs), 1)
+        delivered_txt = docs[0].document.data.decode("utf-8")
+        self.assertIn("SPOT-UNIT-1-HEALTHY", delivered_txt)
+        self.assertIn("SPOT-UNIT-3-HEALTHY", delivered_txt)
+        self.assertIn("SPOT-UNIT-4-REPLACEMENT", delivered_txt)
+        self.assertNotIn("SPOT-UNIT-2-BROKEN", delivered_txt)
 
 
 @override_settings(TELEGRAM_BOT_TOKEN=FAKE_TOKEN)

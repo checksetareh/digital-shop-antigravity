@@ -91,10 +91,25 @@
       </p>
       {% if warranty_order_panel.can_replace %}
         <div style="margin-top:10px;">
+          {% if warranty_order_panel.is_multi_unit %}
+            <div style="margin-bottom:10px; padding:10px 12px; border-radius:8px; background:rgba(15,118,110,0.06); border:1px solid rgba(15,118,110,0.22);">
+              <div style="font-weight:600; margin-bottom:6px;">
+                ⚠️ این سفارش شامل چند اکانت/کد است؛ دقیقاً واحد(های) معیوب را تیک بزنید (واحدهای تیک‌نخورده حفظ می‌شوند):
+              </div>
+              {% for u in warranty_order_panel.sold_units %}
+                <label style="display:block; margin:4px 0; cursor:pointer;">
+                  <input type="checkbox" name="target_unit_ids" form="order-warranty-replace-form" value="{{ u.unit_id }}">
+                  ردیف {{ u.index }} (واحد #{{ u.unit_id }}) — <code dir="ltr">{{ u.preview }}</code>
+                </label>
+              {% endfor %}
+            </div>
+          {% elif warranty_order_panel.sold_units %}
+            <input type="hidden" name="target_unit_ids" form="order-warranty-replace-form" value="{{ warranty_order_panel.sold_units.0.unit_id }}">
+          {% endif %}
           <input type="text" name="warranty_note" form="order-warranty-replace-form" maxlength="400" style="width:100%; max-width:560px; margin-bottom:10px;" placeholder="توضیح اختیاری گارانتی (بدون تغییر در گزارش فروش و درآمد)">
           <div>
             <button type="submit" form="order-warranty-replace-form" class="fin-btn fin-btn--primary">
-              🔄 بایگانی واحد معیوب + ارسال فوری واحد سالم جدید از انبار به تلگرام مشتری
+              🔄 بایگانی واحد(های) معیوب انتخابی + ارسال فوری واحد سالم جدید از انبار به تلگرام مشتری
             </button>
           </div>
         </div>

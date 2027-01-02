@@ -60,6 +60,8 @@ ADMIN_REPLY_PREFIX = "catalog:adm:trep:"
 ADMIN_CLOSE_PREFIX = "catalog:adm:tcls:"
 ADMIN_REOPEN_PREFIX = "catalog:adm:trop:"
 ADMIN_WARRANTY_ASK_PREFIX = "catalog:adm:twar:"
+ADMIN_WARRANTY_TOGGLE_UNIT_PREFIX = "catalog:adm:twaru:"
+ADMIN_WARRANTY_SELECT_ALL_PREFIX = "catalog:adm:twara:"
 ADMIN_WARRANTY_CONFIRM_PREFIX = "catalog:adm:twarc:"
 
 PRIVATE_NOTICE = "تیکت‌های پشتیبانی فقط در گفت‌وگوی خصوصی خودتان با ربات در دسترس است."
@@ -77,6 +79,10 @@ _STATUS_ICON = {
 
 def pending_input_key(bot_id: int, chat_id: int) -> str:
     return f"store-ticket:input:{bot_id}:{chat_id}"
+
+
+def warranty_selection_key(bot_id: int, chat_id: int, ticket_id: int) -> str:
+    return f"store-ticket:warsel:{bot_id}:{chat_id}:{ticket_id}"
 
 
 def clear_pending_input(bot_id: int, chat_id: int) -> None:
@@ -467,10 +473,16 @@ def handle_customer_ticket_callback(
                     continue_label="🛡️ مشکل پابرجاست — ادامه و ثبت درخواست گارانتی",
                 )
         cache.set(pending_input_key(bot_id, chat_id), ("customer_warranty", message_id, "order", order.pk), INPUT_TTL)
+        multi_hint = (
+            f"\n💡 توجه: این سفارش شامل {_number(order.quantity)} عدد اکانت/کد است؛ لطفاً در پیام یا اسکرین‌شات خود دقیقاً مشخص کنید کدام اکانت/کد دچار مشکل شده است تا فقط همان مورد تعویض شود.\n"
+            if int(order.quantity or 1) > 1
+            else ""
+        )
         return render_ticket_text_prompt(
             title="🛡️ ثبت درخواست گارانتی و تعویض اکانت",
             prompt=(
-                f"سفارش · {order.number} ({' '.join(order.product_name.split())} — {' '.join(order.plan_name.split())})\n\n"
+                f"سفارش · {order.number} ({' '.join(order.product_name.split())} — {' '.join(order.plan_name.split())})\n"
+                f"{multi_hint}\n"
                 f"لطفاً مشکل اکانت را کوتاه بنویسید یا اسکرین‌شات خطا را در همین گفت‌وگو بفرستید تا کارشناسان بررسی و تعویض کنند:"
             ),
             cancel_callback=f"{PURCHASES}:detail:{order.pk}:1",
@@ -679,6 +691,108 @@ def render_admin_ticket_detail(ticket: SupportTicket, *, notice: str = "") -> Ca
     )
 
 
+def _render_admin_warranty_replace_picker(
+    ticket: SupportTicket,
+    *,
+    bot_id: int,
+    chat_id: int,
+    notice: str = "",
+) -> CatalogMenu:
+    from orders.warranty import inspect_order_warranty, list_order_sold_units_for_warranty
+
+    w_info = inspect_order_warranty(ticket.order)
+    tid_b62 = b62_encode(ticket.pk)
+    if not get_storefront_config().warranty_auto_replace_enabled or not w_info.is_stock_replaceable:
+        return render_admin_ticket_detail(ticket, notice=f"⚠️ {w_info.ineligible_reason or 'تعویض خودکار غیرفعال است.'}")
+
+    sold_units = list_order_sold_units_for_warranty(ticket.order)
+    if not sold_units:
+        return render_admin_ticket_detail(ticket, notice="⚠️ واحد فروخته‌شدهٔ فعالی روی این سفارش یافت نشد.")
+
+    title = f"🛡️ تأیید تعویض گارانتی سفارش {ticket.order.number}"
+    is_multi = len(sold_units) > 1 or int(ticket.order.quantity or 1) > 1
+
+    if not is_multi:
+        only_unit = sold_units[0]
+        body = (
+            f"مشتری · {' '.join(ticket.customer.display_name.split())}\n"
+            f"محصول · {' '.join(ticket.order.product_name.split())} — {' '.join(ticket.order.plan_name.split())}\n"
+            f"واحد فعلی سفارش · واحد #{_number(only_unit.unit_id)} ({only_unit.preview})\n"
+            f"موجودی آزاد انبار · {_number(w_info.available_stock_count)} عدد\n\n"
+            f"با تأیید این عملیات:\n"
+            f"۱. واحد معیوب قبلی بایگانی می‌شود تا به مشتری دیگری فروخته نشود.\n"
+            f"۲. یک واحد سالم جدید از انبار بدون ثبت درآمد تکراری به این سفارش اختصاص می‌یابد.\n"
+            f"۳. اطلاعات اکانت جدید بلافاصله در گفت‌وگوی خصوصی مشتری ارسال و پاسخ گارانتی در تیکت ثبت می‌شود."
+        )
+        rows = [
+            [
+                InlineKeyboardButton(
+                    text="✅ تأیید تعویض و ارسال فوری اکانت جدید",
+                    callback_data=f"{ADMIN_WARRANTY_CONFIRM_PREFIX}{tid_b62}",
+                )
+            ],
+            [InlineKeyboardButton(text="↩️ انصراف و بازگشت به تیکت", callback_data=f"{ADMIN_VIEW_PREFIX}{tid_b62}")],
+        ]
+        bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+        return CatalogMenu(_message(title, notice, body), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+
+    sel_key = warranty_selection_key(bot_id, chat_id, ticket.pk)
+    raw_selected = cache.get(sel_key) or set()
+    valid_unit_ids = {u.unit_id for u in sold_units}
+    selected_ids = {int(uid) for uid in raw_selected if int(uid) in valid_unit_ids}
+    cache.set(sel_key, selected_ids, INPUT_TTL)
+
+    unit_lines = [
+        f"ردیف {_number(u.index)} (واحد #{_number(u.unit_id)}) · {u.preview}"
+        for u in sold_units
+    ]
+    body = (
+        f"مشتری · {' '.join(ticket.customer.display_name.split())}\n"
+        f"محصول · {' '.join(ticket.order.product_name.split())} — {' '.join(ticket.order.plan_name.split())}\n"
+        f"تعداد واحدهای این سفارش · {_number(len(sold_units))} عدد | موجودی آزاد انبار · {_number(w_info.available_stock_count)} عدد\n\n"
+        f"⚠️ این سفارش خرید تعدادی است؛ هیچ واحدی به‌طور پیش‌فرض معیوب فرض نمی‌شود.\n"
+        f"لطفاً دقیقاً اکانت/کد(های) معیوب گزارش‌شده توسط مشتری را از فهرست زیر تیک بزنید (واحدهای سالمِ تیک‌نخورده دست‌نخورده حفظ می‌شوند):\n\n"
+        + "\n".join(unit_lines)
+    )
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for u in sold_units:
+        checked = u.unit_id in selected_ids
+        box = "☑️" if checked else "⬜"
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{box} {_number(u.index)}. #{_number(u.unit_id)} · {_shorten(u.preview, 36)}",
+                callback_data=f"{ADMIN_WARRANTY_TOGGLE_UNIT_PREFIX}{tid_b62}:{b62_encode(u.unit_id)}",
+            )
+        ])
+
+    all_checked = len(selected_ids) == len(sold_units)
+    rows.append([
+        InlineKeyboardButton(
+            text=("⬜ پاک‌کردن همهٔ تیک‌ها" if all_checked else f"☑️ انتخاب همهٔ {_number(len(sold_units))} واحد"),
+            callback_data=f"{ADMIN_WARRANTY_SELECT_ALL_PREFIX}{tid_b62}",
+        )
+    ])
+
+    if selected_ids:
+        rows.append([
+            InlineKeyboardButton(
+                text=f"✅ تعویض {_number(len(selected_ids))} واحد انتخاب‌شده و ارسال فوری از انبار",
+                callback_data=f"{ADMIN_WARRANTY_CONFIRM_PREFIX}{tid_b62}",
+            )
+        ])
+    else:
+        rows.append([
+            InlineKeyboardButton(
+                text="⚪ ابتدا واحد(های) معیوب را از فهرست بالا تیک بزنید",
+                callback_data=f"{ADMIN_WARRANTY_CONFIRM_PREFIX}{tid_b62}",
+            )
+        ])
+    rows.append([InlineKeyboardButton(text="↩️ انصراف و بازگشت به تیکت", callback_data=f"{ADMIN_VIEW_PREFIX}{tid_b62}")])
+    bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
+    return CatalogMenu(_message(title, notice, body), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+
+
 def handle_admin_ticket_callback(
     data: str,
     *,
@@ -747,33 +861,43 @@ def handle_admin_ticket_callback(
         ticket = SupportTicket.objects.select_related("customer", "order").filter(pk=ticket_id).first() if ticket_id else None
         if ticket is None or not ticket.order_id:
             return render_admin_tickets_list(notice="تیکت یا سفارش مرتبط یافت نشد.")
-        from orders.warranty import inspect_order_warranty
+        cache.delete(warranty_selection_key(bot_id, chat_id, ticket.pk))
+        return _render_admin_warranty_replace_picker(ticket, bot_id=bot_id, chat_id=chat_id)
 
-        w_info = inspect_order_warranty(ticket.order)
-        tid_b62 = b62_encode(ticket.pk)
-        if not get_storefront_config().warranty_auto_replace_enabled or not w_info.is_stock_replaceable:
-            return render_admin_ticket_detail(ticket, notice=f"⚠️ {w_info.ineligible_reason or 'تعویض خودکار غیرفعال است.'}")
-        title = f"🛡️ تأیید تعویض گارانتی سفارش {ticket.order.number}"
-        body = (
-            f"مشتری · {' '.join(ticket.customer.display_name.split())}\n"
-            f"محصول · {' '.join(ticket.order.product_name.split())} — {' '.join(ticket.order.plan_name.split())}\n"
-            f"موجودی آزاد انبار · {_number(w_info.available_stock_count)} عدد\n\n"
-            f"با تأیید این عملیات:\n"
-            f"۱. واحد معیوب قبلی بایگانی می‌شود تا به مشتری دیگری فروخته نشود.\n"
-            f"۲. یک واحد سالم جدید از انبار بدون ثبت درآمد تکراری به این سفارش اختصاص می‌یابد.\n"
-            f"۳. اطلاعات اکانت جدید بلافاصله در گفت‌وگوی خصوصی مشتری ارسال و پاسخ گارانتی در تیکت ثبت می‌شود."
-        )
-        rows = [
-            [
-                InlineKeyboardButton(
-                    text="✅ تأیید تعویض و ارسال فوری اکانت جدید",
-                    callback_data=f"{ADMIN_WARRANTY_CONFIRM_PREFIX}{tid_b62}",
-                )
-            ],
-            [InlineKeyboardButton(text="↩️ انصراف و بازگشت به تیکت", callback_data=f"{ADMIN_VIEW_PREFIX}{tid_b62}")],
-        ]
-        bold = MessageEntity(type="bold", offset=0, length=_text_length(title))
-        return CatalogMenu(_message(title, body), InlineKeyboardMarkup(inline_keyboard=rows), [bold])
+    if data.startswith(ADMIN_WARRANTY_TOGGLE_UNIT_PREFIX):
+        clear_pending_input(bot_id, chat_id)
+        tail = data[len(ADMIN_WARRANTY_TOGGLE_UNIT_PREFIX):]
+        if ":" not in tail:
+            return render_admin_tickets_list()
+        raw_tid, raw_uid = tail.split(":", 1)
+        ticket_id = _decode_id(raw_tid)
+        unit_id = _decode_id(raw_uid)
+        ticket = SupportTicket.objects.select_related("customer", "order").filter(pk=ticket_id).first() if ticket_id else None
+        if ticket is None or not ticket.order_id or not unit_id:
+            return render_admin_tickets_list(notice="تیکت یا واحد مورد نظر یافت نشد.")
+        sel_key = warranty_selection_key(bot_id, chat_id, ticket.pk)
+        selected_ids = set(cache.get(sel_key) or set())
+        if unit_id in selected_ids:
+            selected_ids.remove(unit_id)
+        else:
+            selected_ids.add(unit_id)
+        cache.set(sel_key, selected_ids, INPUT_TTL)
+        return _render_admin_warranty_replace_picker(ticket, bot_id=bot_id, chat_id=chat_id)
+
+    if data.startswith(ADMIN_WARRANTY_SELECT_ALL_PREFIX):
+        clear_pending_input(bot_id, chat_id)
+        ticket_id = _decode_id(data[len(ADMIN_WARRANTY_SELECT_ALL_PREFIX):])
+        ticket = SupportTicket.objects.select_related("customer", "order").filter(pk=ticket_id).first() if ticket_id else None
+        if ticket is None or not ticket.order_id:
+            return render_admin_tickets_list(notice="تیکت یا سفارش مرتبط یافت نشد.")
+        from orders.warranty import list_order_sold_units_for_warranty
+
+        sold_units = list_order_sold_units_for_warranty(ticket.order)
+        all_ids = {u.unit_id for u in sold_units}
+        sel_key = warranty_selection_key(bot_id, chat_id, ticket.pk)
+        current = {int(x) for x in (cache.get(sel_key) or set()) if int(x) in all_ids}
+        cache.set(sel_key, set() if current == all_ids else all_ids, INPUT_TTL)
+        return _render_admin_warranty_replace_picker(ticket, bot_id=bot_id, chat_id=chat_id)
 
     if data.startswith(ADMIN_WARRANTY_CONFIRM_PREFIX):
         clear_pending_input(bot_id, chat_id)
@@ -781,21 +905,45 @@ def handle_admin_ticket_callback(
         ticket = SupportTicket.objects.select_related("customer", "order").filter(pk=ticket_id).first() if ticket_id else None
         if ticket is None or not ticket.order_id:
             return render_admin_tickets_list(notice="تیکت یا سفارش مرتبط یافت نشد.")
-        from orders.warranty import issue_warranty_stock_replacement
+        from orders.warranty import issue_warranty_stock_replacements, list_order_sold_units_for_warranty
+
+        sold_units = list_order_sold_units_for_warranty(ticket.order)
+        is_multi = len(sold_units) > 1 or int(ticket.order.quantity or 1) > 1
+        sel_key = warranty_selection_key(bot_id, chat_id, ticket.pk)
+        if is_multi:
+            valid_ids = {u.unit_id for u in sold_units}
+            chosen_ids = [u.unit_id for u in sold_units if u.unit_id in (cache.get(sel_key) or set()) and u.unit_id in valid_ids]
+            if not chosen_ids:
+                return _render_admin_warranty_replace_picker(
+                    ticket,
+                    bot_id=bot_id,
+                    chat_id=chat_id,
+                    notice="⚠️ لطفاً ابتدا حداقل یک اکانت/کد معیوب را از فهرست تیک بزنید.",
+                )
+        else:
+            chosen_ids = [sold_units[0].unit_id] if sold_units else []
 
         try:
-            rep = issue_warranty_stock_replacement(
+            reps = issue_warranty_stock_replacements(
                 order_id=ticket.order_id,
+                target_stock_unit_ids=chosen_ids,
                 ticket_id=ticket.pk,
                 actor_telegram_id=actor_telegram_id or chat_id,
-                note="تعویض یک‌کلیکه گارانتی توسط اپراتور ربات",
+                note="تعویض گارانتی توسط اپراتور ربات",
             )
         except ValidationError as exc:
-            return render_admin_ticket_detail(ticket, notice=f"❌ {' '.join(exc.messages)}")
+            return _render_admin_warranty_replace_picker(
+                ticket,
+                bot_id=bot_id,
+                chat_id=chat_id,
+                notice=f"❌ {' '.join(exc.messages)}",
+            )
+        cache.delete(sel_key)
         ticket = SupportTicket.objects.select_related("customer", "order").get(pk=ticket.pk)
+        new_ids_str = "، ".join(f"#{_number(r.replacement_stock_unit_id)}" for r in reps)
         return render_admin_ticket_detail(
             ticket,
-            notice=f"✅ اکانت جایگزین (واحد #{_number(rep.replacement_stock_unit_id)}) تخصیص یافت و برای مشتری ارسال شد.",
+            notice=f"✅ تعداد {_number(len(reps))} واحد جایگزین ({new_ids_str}) تخصیص یافت و بستهٔ به‌روز سفارش برای مشتری ارسال شد.",
         )
 
     return render_admin_tickets_list()

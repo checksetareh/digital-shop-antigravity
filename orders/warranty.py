@@ -1,5 +1,6 @@
-"""Account warranty eligibility, audit trail, and atomic 1-click stock replacement."""
+"""Account warranty eligibility, audit trail, and atomic stock replacement (single & multi-unit safe)."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from django.core.exceptions import ValidationError
@@ -8,6 +9,7 @@ from django.utils import timezone
 
 from catalog.models import ProductPlan, StockUnit
 from catalog.selectors import get_storefront_config
+from catalog.stock_crypto import open_payload
 from config.operations import observe
 from .alerts import get_alert_runtime_config
 from .models import (
@@ -34,8 +36,50 @@ class OrderWarrantyStatus:
     ineligible_reason: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class WarrantySoldUnitPreview:
+    index: int
+    unit_id: int
+    kind_label: str
+    preview: str
+
+
+def _summarize_unit_payload(unit: StockUnit) -> str:
+    try:
+        raw = open_payload(unit.ciphertext)
+    except Exception:
+        return f"واحد #{unit.pk}"
+    lines = [" ".join(line.split()) for line in (raw or "").splitlines() if line.strip()]
+    if not lines:
+        return f"واحد #{unit.pk}"
+    summary = " | ".join(lines[:2])
+    return (summary[:53] + "…") if len(summary) > 54 else summary
+
+
+def list_order_sold_units_for_warranty(order: Order | None) -> list[WarrantySoldUnitPreview]:
+    """Return ordered previews of all active SOLD StockUnits on `order` so operators can pick faulty unit(s)."""
+    if order is None or not order.plan_id or order.is_manual_fulfillment or order.is_supplier_fulfillment:
+        return []
+    units = list(
+        StockUnit.objects.filter(
+            order_id=order.pk,
+            status=StockUnit.Status.SOLD,
+            plan_id=order.plan_id,
+        ).order_by("pk")
+    )
+    return [
+        WarrantySoldUnitPreview(
+            index=idx,
+            unit_id=u.pk,
+            kind_label=u.get_kind_display(),
+            preview=_summarize_unit_payload(u),
+        )
+        for idx, u in enumerate(units, start=1)
+    ]
+
+
 def inspect_order_warranty(order: Order | None, *, now=None) -> OrderWarrantyStatus:
-    """Return full warranty & 1-click stock replacement eligibility snapshot for an order."""
+    """Return full warranty & stock replacement eligibility snapshot for an order."""
     if order is None:
         return OrderWarrantyStatus(None, False, False, 0, 0, "سفارشی انتخاب نشده است.")
     ref_now = now or timezone.now()
@@ -79,7 +123,11 @@ def _enqueue_low_stock_after_replacement(order: Order, remaining_available: int)
     plan = ProductPlan.objects.select_related("product").filter(pk=order.plan_id).first()
     if plan is None:
         return
-    heading = "🚨 هشدار اتمام موجودی محصول (پس از تعویض گارانتی)" if remaining_available == 0 else "⚠️ هشدار موجودی اندک (پس از تعویض گارانتی)"
+    heading = (
+        "🚨 هشدار اتمام موجودی محصول (پس از تعویض گارانتی)"
+        if remaining_available == 0
+        else "⚠️ هشدار موجودی اندک (پس از تعویض گارانتی)"
+    )
     text = (
         f"{heading}\n"
         f"محصول · {plan.product.name} — {plan.name}\n"
@@ -100,19 +148,23 @@ def _enqueue_low_stock_after_replacement(order: Order, remaining_available: int)
 
 @observe("orders.warranty.replace", expected=(ValidationError,))
 @transaction.atomic
-def issue_warranty_stock_replacement(
+def issue_warranty_stock_replacements(
     *,
     order_id: int,
+    target_stock_unit_ids: Sequence[int] | None = None,
     ticket_id: int | None = None,
     actor_staff=None,
     actor_telegram_id: int | None = None,
     note: str = "",
     close_ticket: bool = False,
-) -> WarrantyReplacement:
+) -> list[WarrantyReplacement]:
     """
-    Atomically quarantine 1 faulty SOLD StockUnit on `order` as ARCHIVED, allocate 1 fresh
-    AVAILABLE StockUnit as SOLD on `order` WITHOUT modifying OrderSettlement/revenue,
-    re-queue encrypted DeliveryJob, and notify the customer on the ticket/outbox.
+    Atomically quarantine the selected faulty SOLD StockUnit(s) on `order` as ARCHIVED,
+    allocate the exact same count of fresh AVAILABLE StockUnits as SOLD on `order` WITHOUT
+    modifying OrderSettlement/revenue, re-queue DeliveryJob, and notify the customer.
+
+    For multi-unit orders (`quantity > 1` or multiple SOLD units), `target_stock_unit_ids` MUST
+    be explicitly specified so unit #1 is never silently assumed faulty by default.
     """
     storefront_cfg = get_storefront_config()
     if not storefront_cfg.warranty_auto_replace_enabled:
@@ -147,44 +199,75 @@ def issue_warranty_stock_replacement(
         if ticket.customer_id != order.customer_id:
             raise ValidationError("این تیکت متعلق به خریدار این سفارش نیست.")
 
-    old_unit = (
+    all_sold_units = list(
         StockUnit.objects.select_for_update()
         .filter(order_id=order.pk, status=StockUnit.Status.SOLD, plan_id=order.plan_id)
         .order_by("pk")
-        .first()
     )
-    if old_unit is None:
+    if not all_sold_units:
         raise ValidationError("واحد موجودی فروخته‌شده‌ای روی این سفارش برای تعویض یافت نشد.")
 
-    new_unit = (
+    requested_ids: list[int] = []
+    if target_stock_unit_ids is not None:
+        seen_ids: set[int] = set()
+        for raw_uid in target_stock_unit_ids:
+            uid = int(raw_uid)
+            if uid > 0 and uid not in seen_ids:
+                seen_ids.add(uid)
+                requested_ids.append(uid)
+
+    is_multi_unit_order = len(all_sold_units) > 1 or int(order.quantity or 1) > 1
+    if not requested_ids:
+        if is_multi_unit_order:
+            raise ValidationError(
+                "این سفارش شامل چند اکانت/کد است؛ لطفاً مشخص کنید دقیقاً کدام واحد(های) معیوب باید تعویض شوند."
+            )
+        selected_old_units = [all_sold_units[0]]
+    else:
+        sold_by_id = {u.pk: u for u in all_sold_units}
+        if any(uid not in sold_by_id for uid in requested_ids):
+            raise ValidationError(
+                "یکی از واحدهای انتخاب‌شده دیگر روی این سفارش فعال نیست (ممکن است قبلاً تعویض شده باشد). صفحه را بروزرسانی کنید."
+            )
+        selected_old_units = [sold_by_id[uid] for uid in requested_ids]
+
+    needed = len(selected_old_units)
+    new_units = list(
         StockUnit.objects.select_for_update(skip_locked=True)
         .filter(plan_id=order.plan_id, status=StockUnit.Status.AVAILABLE)
-        .order_by("pk")
-        .first()
+        .order_by("pk")[:needed]
     )
-    if new_unit is None:
-        raise ValidationError("موجودی آزاد در انبار برای این پلن وجود ندارد. لطفاً ابتدا موجودی جدید در انبار وارد کنید.")
-
-    # Quarantine the faulty unit as ARCHIVED (order=None) so it is never resold,
-    # and bind the healthy replacement unit as SOLD on the order so total SOLD units == order.quantity.
-    old_unit.status = StockUnit.Status.ARCHIVED
-    old_unit.order = None
-    old_unit.save(update_fields=["status", "order"])
-
-    new_unit.status = StockUnit.Status.SOLD
-    new_unit.order = order
-    new_unit.save(update_fields=["status", "order"])
+    if len(new_units) < needed:
+        if needed == 1:
+            raise ValidationError("موجودی آزاد در انبار برای این پلن وجود ندارد. لطفاً ابتدا موجودی جدید در انبار وارد کنید.")
+        raise ValidationError(
+            f"موجودی آزاد کافی در انبار برای تعویض {format_persian_amount(needed)} واحد وجود ندارد "
+            f"(موجودی آزاد فعلی: {format_persian_amount(len(new_units))} عدد)."
+        )
 
     cleaned_note = " ".join((note or "").split())[:500]
-    replacement = WarrantyReplacement.objects.create(
-        order=order,
-        ticket=ticket,
-        replaced_stock_unit=old_unit,
-        replacement_stock_unit=new_unit,
-        operator_staff=actor_staff if (actor_staff is not None and getattr(actor_staff, "pk", None)) else None,
-        operator_telegram_id=actor_telegram_id,
-        note=cleaned_note,
-    )
+    staff_ref = actor_staff if (actor_staff is not None and getattr(actor_staff, "pk", None)) else None
+    created_replacements: list[WarrantyReplacement] = []
+
+    for old_unit, new_unit in zip(selected_old_units, new_units):
+        old_unit.status = StockUnit.Status.ARCHIVED
+        old_unit.order = None
+        old_unit.save(update_fields=["status", "order"])
+
+        new_unit.status = StockUnit.Status.SOLD
+        new_unit.order = order
+        new_unit.save(update_fields=["status", "order"])
+
+        rep = WarrantyReplacement.objects.create(
+            order=order,
+            ticket=ticket,
+            replaced_stock_unit=old_unit,
+            replacement_stock_unit=new_unit,
+            operator_staff=staff_ref,
+            operator_telegram_id=actor_telegram_id,
+            note=cleaned_note,
+        )
+        created_replacements.append(rep)
 
     now = timezone.now()
     job, _ = DeliveryJob.objects.select_for_update().get_or_create(
@@ -213,10 +296,18 @@ def issue_warranty_stock_replacement(
     remaining_avail = StockUnit.objects.filter(plan_id=order.plan_id, status=StockUnit.Status.AVAILABLE).count()
     _enqueue_low_stock_after_replacement(order, remaining_avail)
 
+    if needed == 1 and not is_multi_unit_order:
+        unit_desc = "یک واحد اکانت/کد سالم جایگزین از انبار برای شما تخصیص یافت و هم‌اکنون در پیام جداگانهٔ تحویل در همین گفت‌وگو برایتان ارسال می‌شود."
+    else:
+        unit_desc = (
+            f"تعداد {format_persian_amount(needed)} واحد معیوب از مجموع {format_persian_amount(len(all_sold_units))} واحد این سفارش "
+            f"با واحدهای سالم جدید از انبار تعویض شد و بستهٔ به‌روزشدهٔ سفارش هم‌اکنون در پیام تحویل برایتان ارسال می‌شود."
+        )
+
     if ticket is not None:
         reply_lines = [
             f"🛡️ گارانتی سفارش {order.number} فعال و اجرا شد:",
-            "یک واحد اکانت/کد سالم جایگزین از انبار برای شما تخصیص یافت و هم‌اکنون در پیام جداگانهٔ تحویل در همین گفت‌وگو برایتان ارسال می‌شود.",
+            unit_desc,
         ]
         if cleaned_note:
             reply_lines.append(f"توضیح پشتیبانی: {cleaned_note}")
@@ -232,17 +323,43 @@ def issue_warranty_stock_replacement(
             f"🛡️ تعویض گارانتی سفارش {order.number}",
             f"محصول · {' '.join(order.product_name.split())} — {' '.join(order.plan_name.split())}",
             "",
-            "یک اکانت/کد سالم جایگزین از طرف پشتیبانی برای شما تخصیص یافت و هم‌اکنون در پیام تحویل ارسال می‌شود.",
+            unit_desc,
         ]
         if cleaned_note:
             notif_lines.append(f"توضیح پشتیبانی · {cleaned_note}")
         CustomerNotification.objects.create(
             kind=CustomerNotification.Kind.WARRANTY_REPLACEMENT,
-            dedup_key=f"warranty-rep:{replacement.pk}",
+            dedup_key=f"warranty-rep:{created_replacements[-1].pk}",
             customer=order.customer,
             chat_id=order.customer.telegram_id,
             order=order,
             text="\n".join(notif_lines),
         )
 
-    return replacement
+    return created_replacements
+
+
+def issue_warranty_stock_replacement(
+    *,
+    order_id: int,
+    target_stock_unit_id: int | None = None,
+    target_stock_unit_ids: Sequence[int] | None = None,
+    ticket_id: int | None = None,
+    actor_staff=None,
+    actor_telegram_id: int | None = None,
+    note: str = "",
+    close_ticket: bool = False,
+) -> WarrantyReplacement:
+    ids = target_stock_unit_ids
+    if ids is None and target_stock_unit_id is not None:
+        ids = [int(target_stock_unit_id)]
+    replacements = issue_warranty_stock_replacements(
+        order_id=order_id,
+        target_stock_unit_ids=ids,
+        ticket_id=ticket_id,
+        actor_staff=actor_staff,
+        actor_telegram_id=actor_telegram_id,
+        note=note,
+        close_ticket=close_ticket,
+    )
+    return replacements[-1]

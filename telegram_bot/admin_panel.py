@@ -827,6 +827,8 @@ def handle_bot_admin_callback(
         support_tickets.ADMIN_CLOSE_PREFIX,
         support_tickets.ADMIN_REOPEN_PREFIX,
         support_tickets.ADMIN_WARRANTY_ASK_PREFIX,
+        support_tickets.ADMIN_WARRANTY_TOGGLE_UNIT_PREFIX,
+        support_tickets.ADMIN_WARRANTY_SELECT_ALL_PREFIX,
         support_tickets.ADMIN_WARRANTY_CONFIRM_PREFIX,
     )):
         if not has_bot_permission(telegram_id, SCOPE_TICKETS):
